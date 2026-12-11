@@ -387,7 +387,13 @@
      Turning a disc by hand plays its music at the speed you turn it: faster, slower,
      or backwards. One full turn is 1.8 seconds of music, the same as a 33 rpm record.
      A disc whose music isn't downloaded makes a DJ-booth spin sound instead. */
-  var scratch = { node: null, ready: null, fallback: null, token: 0, active: false };
+
+  // How loud a held disc plays. The songs during a burn use 0.7. Noise sounds louder than
+  // music at the same level, so the spin sound sits lower.
+  var SCRATCH_MUSIC_LEVEL = 0.5;
+  var SPIN_NOISE_LEVEL = 0.25;
+
+  var scratch = { node: null, ready: null, fallback: null, token: 0, active: false, level: 0 };
 
   function crackle() {
     if (crackleCache) { return crackleCache; }
@@ -399,7 +405,7 @@
         low += (white - low) * 0.06;            // the rumble of vinyl under the needle
         band += (white - band) * 0.5;
         var groove = Math.sin(2 * Math.PI * i / (rate * 0.2)) * 0.25 + 0.75;  // grooves passing
-        var pop = Math.random() < 0.0009 ? (Math.random() * 2 - 1) * 0.9 : 0;  // dust
+        var pop = Math.random() < 0.0003 ? (Math.random() * 2 - 1) * 0.3 : 0;  // dust
         d[i] = (low * 2.2 + (band - low) * 0.5) * groove * 0.7 + pop;
       }
     }
@@ -434,7 +440,9 @@
       for (var i = 0; i < n; i++) {
         s.rate += (s.target - s.rate) * 0.003;
         s.gain += (s.gainTarget - s.gain) * 0.002;
-        var g = s.gain * Math.min(1, Math.abs(s.rate) * (s.noise ? 0.8 : 1.6));
+        // Keep this level the same as in scratch-worklet.js.
+        var a = Math.abs(s.rate);
+        var g = s.gain * Math.min(1, a * (s.noise ? 0.8 : 1.6)) / (1 + 0.3 * Math.max(0, a - 1));
         var i0 = Math.floor(s.pos), f = s.pos - i0, i1 = i0 + 1;
         if (s.loop) { i0 = ((i0 % s.len) + s.len) % s.len; i1 = (i0 + 1) % s.len; }
         var ok = i0 >= 0 && i1 < s.len;
@@ -473,9 +481,15 @@
     grab: function (source) {
       var token = ++scratch.token;
       scratch.active = true;
+      scratch.level = 0;  // silent until the sound has loaded
+      if (!source && !cfg.sounds) {  // Sound effects are off: no spin sound
+        if (scratch.node) { scratch.node.port.postMessage({ type: 'gain', value: 0 }); }
+        return Promise.resolve();
+      }
       return ensureNode().then(function (node) {
         if (token !== scratch.token) { return; }
         node.port.postMessage({ type: 'rate', value: 0 });
+        node.port.postMessage({ type: 'gain', value: 0 });
         var lead = source ? Math.min(source.at || 0, 1.5) : 0;  // a little before the needle, for backwards
         var buffer;
         if (!source) {
@@ -488,11 +502,13 @@
         return buffer.then(function (buf) {
           if (token !== scratch.token) { return; }
           load(node, buf, source ? lead : 0, !source, !source);
-          node.port.postMessage({ type: 'gain', value: source ? 1 : 0.55 });
+          scratch.level = source ? SCRATCH_MUSIC_LEVEL : SPIN_NOISE_LEVEL;
+          node.port.postMessage({ type: 'gain', value: scratch.level });
         }, function () {
-          if (token !== scratch.token) { return; }
+          if (token !== scratch.token || !cfg.sounds) { return; }
           load(node, crackle(), 0, true, true);  // music didn't load: spin sound instead
-          node.port.postMessage({ type: 'gain', value: 0.55 });
+          scratch.level = SPIN_NOISE_LEVEL;
+          node.port.postMessage({ type: 'gain', value: scratch.level });
         });
       }).catch(function () { /* no sound yet: the disc still spins */ });
     },
@@ -508,11 +524,11 @@
         scratch.node.port.postMessage({ type: 'rate', value: 0 });
       }
     },
-    /* while a let-go disc is still coasting, its sound follows it */
+    /* while a let-go disc is still coasting, its sound follows it, never louder than when held */
     coast: function (value, loudness) {
       if (!scratch.node) { return; }
       scratch.node.port.postMessage({ type: 'rate', value: Math.max(-4, Math.min(4, value)) });
-      scratch.node.port.postMessage({ type: 'gain', value: loudness });
+      scratch.node.port.postMessage({ type: 'gain', value: Math.max(0, Math.min(1, loudness)) * scratch.level });
     }
   };
 })(window.BurnIT);
