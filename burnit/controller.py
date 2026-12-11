@@ -44,6 +44,9 @@ BURN_FAILED = "burn_failed"
 
 SPEED_FACTOR = {"max": 24, "24": 24, "16": 16, "8": 8}
 
+LASER_STEPS = ("erase", "burn", "finalise")  # burn steps where stopping would spoil the disc
+CLOSE_AGAIN_SECONDS = 10.0  # closing again this soon after the mid-burn warning closes anyway
+
 
 def looks_like_youtube(url: str) -> bool:
     try:
@@ -115,6 +118,8 @@ class Controller:
         self._rip_tracks: dict[int, DiscTrack] = {}  # the CD being edited: track number -> what was read
         self._rip_drive = ""
         self._watching = False
+        self._burn_thread: threading.Thread | None = None
+        self._close_warned = -CLOSE_AGAIN_SECONDS  # when closing mid-burn was last refused (monotonic)
 
         if not self._setup_complete:
             self._background(self._run_setup)
@@ -131,6 +136,33 @@ class Controller:
     def shutdown(self, *_args) -> None:
         self._closing.set()
         self._burn_cancel.set()
+
+    def request_close(self, *_args) -> bool:
+        """The window is about to close (pywebview's closing event). False keeps it open.
+
+        While the laser is on, closing would ruin the disc, so the first try is refused with a
+        warning. Trying again within a few seconds closes anyway, so a burn that has got stuck
+        can never trap anyone in the app."""
+        now = time.monotonic()
+        with self._lock:
+            step = (self._burn or {}).get("step") if self._phase == BURNING else None
+            laser_on = step in LASER_STEPS and not self._burn_cancel.is_set()
+            refuse_now = laser_on and now - self._close_warned > CLOSE_AGAIN_SECONDS
+            if refuse_now:
+                self._close_warned = now
+        if refuse_now:
+            what = "wiping the CD-RW" if step == "erase" else "burning a disc"
+            self._notify(f"BurnIT is {what}. Closing now would stop it and ruin the disc, "
+                         "so let it finish. To quit anyway, close BurnIT again.", "error")
+            return False
+        self.shutdown()
+        return True
+
+    def wait_for_burn(self, timeout: float = 15.0) -> None:
+        """After the window has gone: give a burn stopped by closing time to stop its burner properly."""
+        thread = self._burn_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
 
     # ------------------------------------------------------------------ state
 
@@ -598,9 +630,12 @@ class Controller:
         with self._lock:
             if self._phase == BURNING:
                 return refuse("Wait for this burn to finish first.")
+            # Downloads and copies off a CD work in the folder that's about to be cleared.
+            if any(t.status in (DOWNLOADING, RIPPING) for t in self._disc.tracks):
+                return refuse("Wait for the songs that are downloading or copying to finish first.")
             keep = {t.key for t in self._disc.tracks if t.key}
-        freed = self._cache.clear(keep)
-        with self._lock:
+            # Still holding the lock, so no download or copy can start while the files go.
+            freed = self._cache.clear(keep)
             self._audio_keys = self._cache.keys()
         self._notify(f"Cleared {freed / 1048576:.0f} MB of downloaded audio. This disc’s tracks were kept.")
         return ok()
@@ -843,7 +878,7 @@ class Controller:
             "started": None,
         }
         self._burning_spans = []
-        self._background(self._run_burn, drive.id, self._skip_failed, erase)
+        self._burn_thread = self._background(self._run_burn, drive.id, self._skip_failed, erase)
         return "burning"
 
     def _watch_for_disc(self) -> None:
@@ -903,18 +938,18 @@ class Controller:
                     return
                 self._set_burn(step="download", percent=0, erased=True)
 
-            # 1. Wait for any downloads (or copying off a CD) that are still going.
-            with self._lock:
-                late = self._queue_saved()
-            for track_id in late:
-                self._background(self._download, track_id)
+            # 1. Wait for any downloads (or copying off a CD) that are still going. A library
+            #    track whose length was only just read turns up as saved, so it's queued here too.
             while True:
                 with self._lock:
+                    late = self._queue_saved()
                     wanted = [t for t in self._disc.tracks if not (skip_failed and t.status == ERROR)]
                     failed = any(t.status == ERROR for t in wanted)
-                    pending = any(t.status in BUSY or t.status == SAVED for t in wanted)
+                    pending = any(t.status in BUSY for t in wanted)
                     if failed:
                         self._phase, self._burn = DOWNLOAD_PROBLEMS, None
+                for track_id in late:
+                    self._background(self._download, track_id)
                 if failed:
                     self._changed()
                     return
@@ -924,10 +959,23 @@ class Controller:
                     self._finish_cancel(ruined=False)
                     return
 
-            # 2. Convert to CD audio (or MP3s), levelling the volume if asked.
+            # 2. Check it all fits, now that every link has been read (Burn can be pressed while
+            #    links are still being read, and those take no space until their length is known).
             with self._lock:
                 ready = [t for t in self._disc.tracks if t.status == READY]
                 mode, label = self._disc.mode, self._disc.name
+                problem = self._why_not_burnable(ready, mode)
+                if problem is not None:
+                    self._burn, self._burning_spans = None, []
+                    self._phase = problem[0]
+                    if problem[1]:
+                        self._notice = {"id": next(self._notice_ids), "tone": "error", "text": problem[1]}
+            if problem is not None:
+                self._changed()
+                return
+
+            # 3. Convert to CD audio (or MP3s), levelling the volume if asked.
+            with self._lock:
                 gap = capacity.GAP_SECONDS if mode == "audio" else 0.0
                 spans, at = [], 0.0
                 for t in ready:
@@ -946,7 +994,7 @@ class Controller:
                 self._finish_failure(e, before_burn=True)
                 return
 
-            # 3. Burn.
+            # 4. Burn.
             speed = self._settings.get("burn_speed")
             with self._lock:
                 total = self._burn["total"]
@@ -982,7 +1030,7 @@ class Controller:
                 self._finish_failure(EngineError("burn", f"The burn stopped unexpectedly ({type(e).__name__})."))
                 return
 
-            # 4. Finalise, then save it to the library.
+            # 5. Finalise, then save it to the library.
             self._set_burn(step="finalise", percent=100, written=self._burn["total"] if self._burn else 0)
             time.sleep(0.6)
             self._finish_done(speed)
@@ -1206,6 +1254,22 @@ class Controller:
 
     def _summary(self) -> dict:
         return capacity.summarize(self._disc.tracks, self._disc.mode, self._settings.get("disc_minutes"))
+
+    def _why_not_burnable(self, ready: list[Track], mode: str) -> tuple[str, str] | None:
+        """Call with the lock held, once every track is in. None if the burn can go ahead, else
+        (the phase to go to, a message for the window or "")."""
+        if not ready:
+            if any(t.status == ERROR for t in self._disc.tracks):
+                return DOWNLOAD_PROBLEMS, ""  # everything left failed: show what went wrong
+            return IDLE, "There’s nothing left to burn, so the disc wasn’t touched."
+        fit = capacity.summarize(ready, mode, self._settings.get("disc_minutes"))
+        if fit["too_many"]:
+            return IDLE, ("Now that every link has been read, that’s more than 99 tracks, the most an audio CD "
+                          "holds, so nothing was burned. Remove a few, or switch to MP3 CD.")
+        if fit["over"]:
+            return IDLE, ("Now that every link has been read, these tracks don’t fit on one disc, so nothing was "
+                          "burned. Remove a few" + (", or switch to MP3 CD." if mode == "audio" else "."))
+        return None
 
     def _background(self, target, *args) -> threading.Thread:
         thread = threading.Thread(target=target, args=args, daemon=True)

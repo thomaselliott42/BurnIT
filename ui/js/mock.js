@@ -581,6 +581,9 @@
       },
       open_data_folder: function () { notify('Preview: this opens the library folder in the real app.'); return ok(); },
       clear_cache: function () {
+        if (s.disc.tracks.some(function (t) { return t.status === 'downloading' || t.status === 'ripping'; })) {
+          return refuse('Wait for the songs that are downloading or copying to finish first.');
+        }
         var keep = {};
         s.disc.tracks.forEach(function (t) { keep[t.key] = true; });
         Object.keys(audioKeys).forEach(function (k) { if (!keep[k]) { delete audioKeys[k]; } });

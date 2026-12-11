@@ -1,6 +1,7 @@
 """Drives the controller through whole journeys with the demo engine running fast."""
 
 import json
+import threading
 import time
 
 import pytest
@@ -42,6 +43,19 @@ def wait_for(controller, check, timeout=15.0):
             return snap
         time.sleep(0.01)
     raise AssertionError(f"timed out: phase={snap['phase']} statuses={statuses(snap)} notice={snap['notice']}")
+
+
+def hold(engine, method):
+    """Make every call to engine.method wait until the returned event is set."""
+    original = getattr(engine, method)
+    release = threading.Event()
+
+    def held(*args, **kwargs):
+        release.wait(20)
+        return original(*args, **kwargs)
+
+    setattr(engine, method, held)
+    return release
 
 
 def all_ready(snap):
@@ -245,6 +259,71 @@ def test_too_much_music_is_refused(tmp_path):
     assert not c.snapshot()["capacity"]["over"]
 
 
+def test_a_burn_started_before_the_links_are_read_still_has_to_fit(tmp_path):
+    c, _, lib = make(tmp_path)
+    reading = hold(c._engines.resolver, "resolve")
+    for i in range(25):
+        c.add_link(f"{YT}song{i:03d}")
+    assert c.start_burn()["step"] == "burning"  # no lengths yet, so nothing counts against the disc
+    reading.set()
+    snap = wait_for(c, lambda s: s["phase"] == "idle", timeout=60)
+    assert snap["capacity"]["over"]
+    assert "nothing was burned" in snap["notice"]["text"]
+    assert c._engines.burner.last_burn == []
+    assert lib.is_empty()
+
+
+def test_skipping_the_broken_tracks_never_burns_an_empty_disc(tmp_path):
+    c, _, lib = make(tmp_path)
+    c.add_link(YT + "private1")
+    wait_for(c, lambda s: statuses(s) == ["error"])
+    reading = hold(c._engines.resolver, "resolve")
+    c.add_link(YT + "flaky1")  # still being read when Burn is pressed; then its download fails
+    assert c.start_burn(skip_failed=True)["step"] == "burning"
+    reading.set()
+    snap = wait_for(c, lambda s: s["phase"] == "download_problems")
+    assert statuses(snap) == ["error", "error"]
+    assert c._engines.burner.last_burn == []
+    assert lib.is_empty()
+
+
+@needs_ffmpeg
+def test_a_library_track_whose_length_arrives_after_burn_is_pressed_still_gets_burnt(tmp_path):
+    c, _, lib = make(tmp_path)
+    lib.add("Old disc", "audio", [{"url": YT + "oldsong", "title": "Old song", "artist": "", "duration": 0,
+                                   "color": 0, "key": "oldsong", "source": "youtube"}], 0)
+    reading = hold(c._engines.resolver, "resolve")
+    c.open_disc(lib.summaries()[0]["id"])
+    assert statuses(c.snapshot()) == ["resolving"]
+    assert c.start_burn()["step"] == "burning"
+    reading.set()  # the length comes in once the burn is already waiting for downloads
+    snap = wait_for(c, done)
+    assert snap["done"]["count"] == 1
+
+
+@needs_ffmpeg
+def test_closing_mid_burn_warns_first_and_closing_again_stops_the_burn(tmp_path):
+    c, _, lib = make(tmp_path)
+    c._engines.burner._pace = 1.0  # a burn that takes long enough to try closing during it
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    c.start_burn()
+    wait_for(c, lambda s: s["burn"] and s["burn"]["step"] == "burn")
+    assert c.request_close() is False  # kept open
+    snap = c.snapshot()
+    assert snap["phase"] == "burning"
+    assert "close BurnIT again" in snap["notice"]["text"]
+    assert c.request_close() is True  # asked again: it closes, and the burn stops
+    c.wait_for_burn(10)
+    assert c.snapshot()["phase"] == "idle"
+    assert lib.is_empty()
+
+
+def test_closing_when_nothing_is_burning_just_closes(tmp_path):
+    c, _, _ = make(tmp_path)
+    assert c.request_close() is True
+
+
 def test_first_launch_runs_setup(tmp_path):
     c, settings, _ = make(tmp_path, setup_done=False)
     assert c.snapshot()["phase"] == "setup"
@@ -353,6 +432,21 @@ def test_clearing_downloads_keeps_the_disc_you_are_working_on(tmp_path):
     assert c.clear_cache()["ok"]
     assert not (tmp_path / "audio" / "oldsong.flac").exists()
     assert c.snapshot()["disc"]["tracks"][0]["has_audio"]
+
+
+def test_clearing_downloads_waits_for_the_ones_in_progress(tmp_path):
+    c, _, _ = make(tmp_path)
+    downloading = hold(c._engines.downloader, "download")
+    c.add_link(YT + "busy1")
+    wait_for(c, lambda s: statuses(s) == ["downloading"])
+    work = tmp_path / "audio" / "work" / "in-use"
+    work.mkdir(parents=True)  # stands in for the download's own folder
+    result = c.clear_cache()
+    assert result["ok"] is False and "downloading" in result["message"]
+    assert work.is_dir()
+    downloading.set()
+    wait_for(c, all_ready)
+    assert c.clear_cache()["ok"]
 
 
 def test_youtube_pages_only_open_for_youtube_tracks(tmp_path):
