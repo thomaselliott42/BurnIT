@@ -1,0 +1,366 @@
+"""The real engines, tested without YouTube or a CD burner: parsing, choices, and fake tools."""
+
+import ctypes
+import os
+import stat
+import sys
+import textwrap
+import threading
+from pathlib import Path
+
+import pytest
+
+from burnit.audio import Ffmpeg, gain_for, parse_duration, parse_ebur128
+from burnit.engines import BurnItem, Cancelled, EngineError, TrackInfo
+from burnit.engines.alternatives import Candidate, choose, judge, queries
+from burnit.engines.burners import linux, macos, overall
+from burnit.engines.burners import windows as win
+from burnit.engines.tools import deno_asset, expected_sum, version_tuple, ytdlp_asset
+from burnit.engines.ytdlp import YtDlp, classify_error, clean_artist, info_from, is_playlist_link, video_id
+
+FFMPEG = Ffmpeg()
+needs_ffmpeg = pytest.mark.skipif(not FFMPEG.available, reason="ffmpeg isn't available")
+posix_only = pytest.mark.skipif(os.name != "posix", reason="fake tools are shell scripts")
+
+
+def fake_tool(folder: Path, name: str, body: str) -> Path:
+    path = folder / name
+    path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+# ---------------------------------------------------------------------- finding another copy
+
+def test_another_copy_skips_music_videos_and_live_versions_and_prefers_lyrics():
+    cands = [
+        Candidate("a", "Rick Astley - Never Gonna Give You Up (Official Music Video)", "Rick Astley", 213),
+        Candidate("b", "Rick Astley - Never Gonna Give You Up (Live at Glastonbury 2023)", "BBC Music", 240),
+        Candidate("c", "Never Gonna Give You Up", "Rick Astley - Topic", 213),
+        Candidate("d", "Rick Astley - Never Gonna Give You Up (Lyrics)", "7clouds", 214),
+        Candidate("e", "Never Gonna Give You Up (Cover)", "Someone", 210),
+    ]
+    best, verdict = choose(cands, "Never Gonna Give You Up", "Rick Astley", 213)
+    assert best.id == "d" and verdict.kind == "lyric"
+    assert choose(cands[:3], "Never Gonna Give You Up", "Rick Astley", 213)[0].id == "c"  # no lyrics: studio audio
+    assert choose(cands[:2], "Never Gonna Give You Up", "Rick Astley", 213) is None  # only bad ones: none
+
+
+@pytest.mark.parametrize("title, verdict", [
+    ("Oasis - Live Forever (Lyrics)", True),                       # "live" is the song's own name
+    ("Oasis - Live Forever (Live at Knebworth 1996)", False),
+    ("Oasis - Live Forever (Official HD Remastered Video)", False),
+    ("Oasis - Live Forever (Remastered)", True),
+    ("Oasis - Live Forever (Sped Up)", False),
+    ("Oasis - Live Forever 10 hours", False),
+    ("Oasis - Wonderwall (Lyrics)", False),                        # a different song
+])
+def test_judging_candidates(title, verdict):
+    assert judge(Candidate("x", title, "Oasis", 276), "Live Forever", "Oasis", 276).ok is verdict
+
+
+def test_another_copy_must_be_about_the_same_length():
+    c = Candidate("x", "Song Name (Lyrics)", "Artist", 400)
+    assert not judge(c, "Song Name", "Artist", 200).ok
+    assert judge(c, "Song Name", "Artist", 390).ok
+
+
+def test_search_queries_ask_for_lyrics_first():
+    q = queries("Rick Astley - Never Gonna Give You Up (Official Video)", "Rick Astley - Topic")
+    assert q[0] == "Rick Astley Never Gonna Give You Up lyrics"
+
+
+# ---------------------------------------------------------------------- yt-dlp
+
+def test_links():
+    assert video_id("https://youtu.be/abcDEF123_-?si=x") == "abcDEF123_-"
+    assert video_id("https://www.youtube.com/watch?v=xyz&list=PL1") == "xyz"
+    assert video_id("https://www.youtube.com/shorts/s1") == "s1"
+    assert is_playlist_link("https://www.youtube.com/playlist?list=PL123")
+    assert not is_playlist_link("https://www.youtube.com/watch?v=x&list=RDx")  # one song from a Mix
+    assert not is_playlist_link("https://youtu.be/x")
+
+
+def test_reading_yt_dlp_metadata():
+    info = info_from({"id": "dQw4w9WgXcQ", "title": "Rick Astley - Never Gonna Give You Up (Official Video)",
+                      "channel": "RickAstleyVEVO", "duration": 213})
+    assert info == TrackInfo("https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                             "Rick Astley - Never Gonna Give You Up (Official Video)", "RickAstley", 213.0, "dQw4w9WgXcQ")
+    music = info_from({"id": "x1", "title": "whatever", "track": "Song", "artist": "Band", "duration": None})
+    assert (music.title, music.artist, music.duration) == ("Song", "Band", 0.0)
+    assert info_from({"id": "x2", "title": "[Private video]"}) is None
+    assert clean_artist("Some Band - Topic") == "Some Band"
+
+
+@pytest.mark.parametrize("stderr, kind", [
+    ("ERROR: [youtube] abc: Private video. Sign in if you've been granted access", "private"),
+    ("ERROR: [youtube] abc: The uploader has not made this video available in your country", "region"),
+    ("ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate", "unavailable"),
+    ("ERROR: [youtube] abc: Sign in to confirm you’re not a bot", "engine"),
+    ("ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader", "unavailable"),
+    ("ERROR: Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>", "network"),
+    ("ERROR: [youtube] abc: Requested format is not available", "engine"),
+    ("WARNING: [youtube] n challenge solving failed\nERROR: something", "engine"),
+])
+def test_yt_dlp_errors_become_problems_the_user_can_fix(stderr, kind):
+    assert classify_error(stderr)[0] == kind
+
+
+class FakeTools:
+    def __init__(self, folder: Path, exe: Path):
+        self.ytdlp = exe
+        self.deno = folder / "deno-missing"
+        self.cache_dir = folder / "cache"
+
+
+@needs_ffmpeg
+@posix_only
+def test_downloading_reports_progress_and_caches_flac(tmp_path):
+    source = tmp_path / "song.wav"
+    FFMPEG.synth(source.with_suffix(".flac"), "x", 6)
+    FFMPEG.to_cd_audio(source.with_suffix(".flac"), source, "wav")
+    exe = fake_tool(tmp_path, "yt-dlp", f"""
+        import shutil, sys, time
+        out = sys.argv[sys.argv.index("-o") + 1].replace("%(ext)s", "wav")
+        for done in (0, 250000, 500000, 1000000):
+            print("BURNIT", done, 1000000, "NA", flush=True)
+            time.sleep(0.02)
+        shutil.copy({str(source)!r}, out)
+    """)
+    yt = YtDlp(FakeTools(tmp_path, exe), FFMPEG, tmp_path / "work")
+    seen = []
+    dest = tmp_path / "abc.flac"
+    meta = yt.download(TrackInfo("https://youtu.be/abc", "T", "A", 6.0, "abc"), dest, seen.append, threading.Event())
+    assert dest.is_file() and FFMPEG.duration(dest) == pytest.approx(6.0, abs=0.1)
+    assert seen[0] == 0 and 0.85 < max(seen) <= 1.0 and seen == sorted(seen)
+    assert meta and "lufs" in meta
+    assert not (tmp_path / "work").exists() or not any((tmp_path / "work").iterdir())
+
+
+@posix_only
+def test_a_failed_download_explains_itself(tmp_path):
+    exe = fake_tool(tmp_path, "yt-dlp", """
+        import sys
+        print("ERROR: [youtube] abc: Private video. Sign in if you've been granted access", file=sys.stderr)
+        sys.exit(1)
+    """)
+    yt = YtDlp(FakeTools(tmp_path, exe), FFMPEG, tmp_path / "work")
+    with pytest.raises(EngineError) as e:
+        yt.download(TrackInfo("https://youtu.be/abc", "T", "A", 6.0, "abc"), tmp_path / "a.flac", lambda f: None,
+                    threading.Event())
+    assert e.value.kind == "private"
+
+
+@posix_only
+def test_resolving_and_searching_use_yt_dlp_json(tmp_path):
+    exe = fake_tool(tmp_path, "yt-dlp", """
+        import json, sys
+        target = sys.argv[-1]
+        if target.startswith("ytsearch"):
+            print(json.dumps({"_type": "playlist", "entries": [
+                {"id": "mv", "title": "Band - Song (Official Music Video)", "channel": "Band", "duration": 200},
+                {"id": "ly", "title": "Band - Song (Lyrics)", "channel": "Lyric Land", "duration": 201}]}))
+        elif "playlist" in target:
+            print(json.dumps({"_type": "playlist", "entries": [
+                {"id": "a", "title": "One", "channel": "X", "duration": 100},
+                {"id": "b", "title": "[Deleted video]"},
+                {"id": "c", "title": "Two", "channel": "X", "duration": 120}]}))
+        else:
+            assert "--no-playlist" in sys.argv
+            print(json.dumps({"id": "v1", "title": "Band - Song", "channel": "BandVEVO", "duration": 200}))
+    """)
+    yt = YtDlp(FakeTools(tmp_path, exe), FFMPEG, tmp_path / "work")
+    assert [i.key for i in yt.resolve("https://www.youtube.com/playlist?list=PL1")] == ["a", "c"]
+    single = yt.resolve("https://www.youtube.com/watch?v=v1&list=RDv1")
+    assert len(single) == 1 and single[0].artist == "Band"
+    alt = yt.find_alternative("Song", "Band", 200, {"v1"})
+    assert alt.key == "ly" and alt.title == "Song"
+
+
+# ---------------------------------------------------------------------- tools
+
+def test_checksums_and_assets():
+    sums = "abc123  other\n" + "a" * 64 + "  yt-dlp_linux\n" + "b" * 64 + "  yt-dlp.exe\n"
+    assert expected_sum(sums, "yt-dlp_linux") == "a" * 64
+    assert expected_sum(sums, "yt-dlp.exe") == "b" * 64
+    assert expected_sum(("C" * 64) + "  deno-x.zip\r\n", "deno-x.zip") == "c" * 64
+    assert expected_sum("nothing here", "x") is None
+    assert version_tuple("deno 2.6.5 (stable, release, x86_64)") == (2, 6, 5)
+    assert ytdlp_asset() and deno_asset()
+
+
+# ---------------------------------------------------------------------- audio
+
+def test_loudness_and_gain():
+    text = "...\n[Parsed_ebur128_0 @ 0x1] Summary:\n\n  Integrated loudness:\n    I:         -19.0 LUFS\n" \
+           "    Threshold: -29.0 LUFS\n\n  Sample peak:\n    Peak:       -9.9 dBFS\n"
+    meta = parse_ebur128(text)
+    assert meta == {"lufs": -19.0, "peak": -9.9}
+    assert gain_for(meta) == 5.0                              # up to -14 LUFS
+    assert gain_for({"lufs": -10.0, "peak": -0.2}) == -4.0     # loud tracks come down
+    assert gain_for({"lufs": -20.0, "peak": -2.0}) == 1.0      # but never clip
+    assert gain_for(None) == 0.0
+    assert parse_duration("  Duration: 00:03:41.93, start: 0") == pytest.approx(221.93)
+
+
+@needs_ffmpeg
+def test_cd_audio_formats(tmp_path):
+    src = tmp_path / "a.flac"
+    FFMPEG.synth(src, "fmt", 3)
+    for fmt in ("wav", "aiff", "raw"):
+        FFMPEG.to_cd_audio(src, tmp_path / f"a.{fmt}", fmt, 2.0)
+    assert (tmp_path / "a.raw").stat().st_size % 2352 == 0
+    assert (tmp_path / "a.raw").stat().st_size == pytest.approx(3 * 44100 * 4, abs=2352)
+    assert macos.aiff_duration(tmp_path / "a.aiff") == pytest.approx(3.0, abs=0.01)
+    FFMPEG.to_mp3(src, tmp_path / "a.mp3", "Title", "Artist", 1, "Album")
+    assert FFMPEG.duration(tmp_path / "a.mp3") == pytest.approx(3.0, abs=0.1)
+
+
+# ---------------------------------------------------------------------- Linux burning
+
+def test_wodim_progress_and_cdparanoia_table():
+    assert linux.parse_progress("Track 03:   12 of   40 MB written (fifo 100%) [buf  98%]  16.1x.") == (3, 0.3)
+    assert linux.parse_progress("Fixating...") is None
+    toc = """
+Table of contents (audio tracks only):
+track        length               begin        copy pre ch
+===========================================================
+  1.    16503 [03:40.03]        0 [00:00.00]    no   no  2
+  2.    20250 [04:30.00]    16503 [03:40.03]    no   no  2
+TOTAL   36753 [08:10.03]    (audio only)
+"""
+    tracks = linux.parse_toc(toc)
+    assert [(t.number, round(t.duration, 2)) for t in tracks] == [(1, 220.04), (2, 270.0)]
+    assert overall([100, 300], 1, 0.5) == pytest.approx(250 / 400)
+
+
+@posix_only
+def test_linux_burner_runs_wodim_and_reports_progress(tmp_path, monkeypatch):
+    log = tmp_path / "args.txt"
+    exe = fake_tool(tmp_path, "wodim", f"""
+        import sys, time
+        open({str(log)!r}, "w").write(" ".join(sys.argv[1:]))
+        for track, size in ((1, 10), (2, 30)):
+            for done in range(0, size + 1, 5):
+                sys.stdout.write(f"Track {{track:02d}}: {{done:4d}} of {{size:4d}} MB written (fifo 100%)\\r")
+                sys.stdout.flush()
+                time.sleep(0.01)
+            print()
+        print("Fixating...")
+    """)
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(exe))
+    items = [BurnItem("t1", 100, tmp_path / "01.wav"), BurnItem("t2", 300, tmp_path / "02.wav")]
+    seen = []
+    linux.LinuxBurner().burn("/dev/sr0", items, "audio", "16", True, True, "Mix", seen.append, threading.Event())
+    args = log.read_text()
+    assert "dev=/dev/sr0" in args and "speed=16" in args and "-audio" in args and "-eject" in args
+    assert args.endswith("01.wav " + str(tmp_path / "02.wav"))
+    assert seen == sorted(seen) and seen[-1] == 1.0
+    assert any(0.2 < s < 0.3 for s in seen)  # track 1 done = 100 of 400 seconds
+
+
+@posix_only
+def test_cancelling_a_linux_burn_stops_the_tool(tmp_path, monkeypatch):
+    exe = fake_tool(tmp_path, "wodim", """
+        import time
+        for i in range(400):
+            print(f"Track 01: {i:4d} of  400 MB written", flush=True)
+            time.sleep(0.02)
+    """)
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(exe))
+    cancel = threading.Event()
+    threading.Timer(0.2, cancel.set).start()
+    with pytest.raises(Cancelled):
+        linux.LinuxBurner().burn("/dev/sr0", [BurnItem("t", 60, tmp_path / "a.wav")], "audio", "max", True,
+                                 False, "x", lambda f: None, cancel)
+
+
+@posix_only
+def test_a_failing_burn_tool_becomes_a_burn_error(tmp_path, monkeypatch):
+    exe = fake_tool(tmp_path, "wodim", """
+        import sys
+        print("wodim: Input/output error. write_g1: scsi sendcmd: no error")
+        print("wodim: A write error occurred.")
+        sys.exit(255)
+    """)
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(exe))
+    with pytest.raises(EngineError) as e:
+        linux.LinuxBurner().burn("/dev/sr0", [BurnItem("t", 60, tmp_path / "a.wav")], "audio", "8", True, False,
+                                 "x", lambda f: None, threading.Event())
+    assert e.value.kind == "burn" and "write error" in e.value.message
+
+
+# ---------------------------------------------------------------------- macOS burning
+
+DRUTIL_LIST = """   Vendor   Product           Rev   Bus       SupportLevel
+1  HL-DT-ST DVDRW  GX40N      RQ00  USB       Unsupported
+"""
+STATUS_BLANK = """ Vendor   Product           Rev
+ HL-DT-ST DVDRW  GX40N      RQ00
+
+           Type: CD-R                 Name: /dev/disk4
+       Sessions: 0                  Tracks: 0
+   Overwritable:   00:00:00         blocks:        0 /   0.00MB /   0.00MiB
+     Space Free:   79:59:72         blocks:   359847 / 736.97MB / 702.83MiB
+    Writability: appendable, blank, overwritable
+"""
+STATUS_RW = STATUS_BLANK.replace("CD-R ", "CD-RW").replace("appendable, blank, overwritable", "appendable, erasable")
+
+
+def test_drutil_listing_and_status():
+    assert macos.parse_list(DRUTIL_LIST) == [("1", "HL-DT-ST DVDRW GX40N")]
+    assert macos.parse_status(STATUS_BLANK) == {"media": "blank", "rewritable": False, "device": "/dev/disk4",
+                                                "type": "CD-R"}
+    used = macos.parse_status(STATUS_RW)
+    assert used["media"] == "used" and used["rewritable"]
+    assert macos.parse_status(" Vendor Product\n No Media Inserted\n")["media"] == "none"
+    assert macos.parse_status(STATUS_BLANK.replace("CD-R ", "DVD-R"))["media"] == "wrong"
+
+
+def test_mac_audio_cd_files(tmp_path):
+    for name in ("1 Audio Track.aiff", "2 Our Song.aiff", "10 Audio Track.aiff", ".DS_Store", "notes.txt"):
+        (tmp_path / name).write_bytes(b"")
+    found = macos.track_files(tmp_path)
+    assert [(n, title) for n, _p, title in found] == [(1, ""), (2, "Our Song"), (10, "")]
+
+
+@posix_only
+def test_mac_burner_runs_drutil(tmp_path, monkeypatch):
+    log = tmp_path / "args.txt"
+    exe = fake_tool(tmp_path, "drutil", f"""
+        import sys, time
+        open({str(log)!r}, "w").write(" ".join(sys.argv[1:]))
+        for p in (0, 10, 50, 100):
+            sys.stdout.write(f"Writing track 1: [####      ] {{p}}%\\r"); sys.stdout.flush(); time.sleep(0.01)
+        print(); print("Closing..."); print("Burn completed.")
+    """)
+    monkeypatch.setattr(macos, "drutil", lambda: str(exe))
+    folder = tmp_path / "disc"
+    folder.mkdir()
+    seen = []
+    macos.MacBurner().burn("1", [BurnItem("t", 60, folder / "01.aiff")], "audio", "max", False, True, "Mix",
+                           seen.append, threading.Event())
+    args = log.read_text()
+    assert args.startswith("-drive 1 burn -audio -noverify") and args.endswith(str(folder))
+    assert "-speed" not in args and seen[-1] == 1.0
+
+
+# ---------------------------------------------------------------------- Windows reading (the parts that aren't COM)
+
+def test_windows_table_of_contents():
+    toc = win.CDROM_TOC()
+    toc.FirstTrack, toc.LastTrack = 1, 3
+
+    def entry(i, number, minute, second, frame, data=False):
+        t = toc.TrackData[i]
+        t.TrackNumber, t.ControlAdr = number, 0x14 if data else 0x10
+        t.Address[1], t.Address[2], t.Address[3] = minute, second, frame
+
+    entry(0, 1, 0, 2, 0)        # starts at sector 0 (00:02:00 including the 2-second lead-in)
+    entry(1, 2, 3, 42, 3)
+    entry(2, 3, 8, 12, 3, True)  # a data track: skipped
+    entry(3, 0xAA, 9, 0, 0)      # lead-out
+    tracks = win.toc_tracks(toc)
+    assert tracks == [(1, 0, 16503), (2, 16503, 20250)]
+    assert win.wav_header(4)[:4] == b"RIFF" and len(win.wav_header(4)) == 44
+    assert ctypes.sizeof(win.CDROM_TOC) == 804

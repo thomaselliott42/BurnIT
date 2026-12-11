@@ -1,0 +1,59 @@
+"""Discs you've burnt, kept in library.json so you can burn them again."""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+from .storage import read_json, write_json
+
+
+class Library:
+    def __init__(self, path: Path):
+        self._path = Path(path)
+        self._lock = threading.Lock()
+        data = read_json(self._path, [])
+        self._entries: list[dict] = [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
+
+    def add(self, name: str, mode: str, tracks: list[dict], total: float, burned_at: str | None = None) -> dict:
+        entry = {
+            "id": uuid.uuid4().hex[:10],
+            "name": name,
+            "mode": mode,
+            "burned_at": burned_at or datetime.now().isoformat(timespec="seconds"),
+            "total": round(total, 1),
+            "tracks": tracks,  # each: url, title, artist, duration, color, key, source
+        }
+        with self._lock:
+            self._entries.insert(0, entry)
+            write_json(self._path, self._entries)
+        return entry
+
+    def get(self, disc_id: str) -> dict | None:
+        with self._lock:
+            return next((dict(e) for e in self._entries if e.get("id") == disc_id), None)
+
+    def is_empty(self) -> bool:
+        with self._lock:
+            return not self._entries
+
+    def summaries(self) -> list[dict]:
+        """What the library screen needs, without every track's details."""
+        with self._lock:
+            return [
+                {
+                    "id": e.get("id"),
+                    "name": e.get("name", "Untitled mix"),
+                    "mode": e.get("mode", "audio"),
+                    "burned_at": e.get("burned_at", ""),
+                    "total": e.get("total", 0),
+                    "count": len(e.get("tracks", [])),
+                    "colors": [t.get("color", i) for i, t in enumerate(e.get("tracks", [])[:4])],
+                    # enough to spin the disc and hear it: which audio, how long, what colour
+                    "tracks": [{"key": str(t.get("key") or ""), "duration": float(t.get("duration") or 0),
+                                "color": t.get("color", i)} for i, t in enumerate(e.get("tracks", []))],
+                }
+                for e in self._entries
+            ]

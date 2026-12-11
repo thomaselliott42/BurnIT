@@ -1,0 +1,1226 @@
+"""The app's brain: holds the disc being built, runs jobs in the background and tells the window what changed.
+
+Every public method is a command from the window (see api.py). Each one checks that it
+makes sense, changes the state, starts any slow work on a background thread and
+returns straight away, so the window never freezes. After every change the whole
+state is published; the window just redraws from it.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import itertools
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from dataclasses import asdict
+from pathlib import Path
+from typing import Callable
+from urllib.parse import urlparse
+
+from . import APP_NAME, __version__, capacity
+from .audio import Ffmpeg, gain_for
+from .cache import AudioCache
+from .engines import BurnItem, Cancelled, DiscTrack, EngineError, Engines, TrackInfo
+from .engines.ytdlp import safe_key, video_id
+from .models import (BUSY, DOWNLOADING, ERROR, PALETTE_SIZE, QUEUED, READY, RESOLVING, RIPPING, SAVED, Disc,
+                     Track, new_id)
+from .settings import CHOICES
+
+# Phases: what the window shows because of something Python is doing.
+IDLE = "idle"
+SETUP = "setup"
+BURNING = "burning"
+DONE = "done"
+NO_DISC = "no_disc"
+DOWNLOAD_PROBLEMS = "download_problems"
+BURN_FAILED = "burn_failed"
+
+SPEED_FACTOR = {"max": 24, "24": 24, "16": 16, "8": 8}
+
+
+def looks_like_youtube(url: str) -> bool:
+    try:
+        parts = urlparse(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return parts.scheme in ("http", "https") and (
+        host in ("youtu.be", "youtube.com", "music.youtube.com") or host.endswith(".youtube.com")
+    )
+
+
+def ok(**extra) -> dict:
+    return {"ok": True, **extra}
+
+
+def refuse(message: str) -> dict:
+    return {"ok": False, "message": message}
+
+
+def file_name(text: str, limit: int = 60) -> str:
+    """Safe on every file system: no slashes, colons, quotes or trailing dots."""
+    text = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", text or "")
+    return " ".join(text.split())[:limit].strip(" .") or "Track"
+
+
+def disc_fingerprint(tracks: list[DiscTrack]) -> str:
+    """Names a CD by its track lengths, so its tracks keep the same cache keys next time."""
+    sig = ",".join(f"{t.number}:{round(t.duration)}" for t in tracks)
+    return hashlib.sha1(sig.encode()).hexdigest()[:8]
+
+
+class Controller:
+    MAX_PARALLEL_DOWNLOADS = 2
+
+    def __init__(self, engines: Engines, settings, library, cache: AudioCache, ffmpeg: Ffmpeg,
+                 data_dir: Path | None = None, media_base: str = ""):
+        self._engines = engines
+        self._settings = settings
+        self._library = library
+        self._cache = cache
+        self._ffmpeg = ffmpeg
+        self._data_dir = data_dir
+        self._media_base = media_base
+        self._lock = threading.RLock()
+        self._publish: Callable[[dict], None] = lambda snapshot: None
+
+        self._disc = Disc(mode=settings.get("default_mode"))
+        self._colors = itertools.count()
+        self._audio_keys = cache.keys()
+        self._burn: dict | None = None
+        self._done: dict | None = None
+        self._failure: dict | None = None
+        self._notice: dict | None = None
+        self._notice_ids = itertools.count(1)
+        self._tools = engines.tools.status()
+        self._tools_busy = False
+        self._setup_complete = bool(settings.get("setup_done")) and self._tools_ready()
+        self._phase = IDLE if self._setup_complete else SETUP
+        self._drives = engines.burner.drives()
+        self._slots = threading.Semaphore(self.MAX_PARALLEL_DOWNLOADS)
+        self._burn_cancel = threading.Event()
+        self._closing = threading.Event()
+        self._burning_ids: list[str] = []
+        self._burning_spans: list[tuple[str, str, float, float]] = []  # (id, key, start, end) seconds
+        self._skip_failed = False
+        self._reading = False
+        self._rip_lock = threading.Lock()
+        self._rip_tracks: dict[int, DiscTrack] = {}  # the CD being edited: track number -> what was read
+        self._rip_drive = ""
+        self._watching = False
+
+        if not self._setup_complete:
+            self._background(self._run_setup)
+        elif settings.get("auto_update") and not engines.demo:
+            self._background(self._run_tools, "update", True)
+        self._background(self._poll_drives)
+
+    # ------------------------------------------------------------------ wiring
+
+    def set_publisher(self, publish: Callable[[dict], None]) -> None:
+        self._publish = publish
+        self._changed()
+
+    def shutdown(self, *_args) -> None:
+        self._closing.set()
+        self._burn_cancel.set()
+
+    # ------------------------------------------------------------------ state
+
+    def snapshot(self) -> dict:
+        """Everything the window needs to draw itself, as plain JSON-friendly data."""
+        with self._lock:
+            summary = self._summary()
+            slots = {s["id"]: s for s in summary.pop("slots")}
+            tracks = []
+            for t in self._disc.tracks:
+                item = t.to_dict()
+                slot = slots.get(t.id)
+                item["fits"] = slot["fits"] if slot else True
+                item["start"] = slot["start"] if slot else None
+                item["end"] = slot["end"] if slot else None
+                item["has_audio"] = t.key in self._audio_keys
+                item["can_open"] = looks_like_youtube(t.url)
+                tracks.append(item)
+            library = self._library.summaries()
+            for entry in library:
+                for t in entry["tracks"]:
+                    t["has_audio"] = t["key"] in self._audio_keys
+            burn = dict(self._burn) if self._burn else None
+            if burn is not None:
+                burn.update(self._current_track(burn.get("written", 0.0)))
+            return {
+                "app": APP_NAME,
+                "version": __version__,
+                "demo": self._engines.demo,
+                "platform": sys.platform,
+                "phase": self._phase,
+                "disc": {"name": self._disc.name, "mode": self._disc.mode, "tracks": tracks,
+                         "origin": self._disc.origin},
+                "capacity": summary,
+                "burn": burn,
+                "done": self._done,
+                "failure": self._failure,
+                "drives": [asdict(d) for d in self._drives],
+                "library": library,
+                "settings": self._settings.to_dict(),
+                "tools": [dict(t) for t in self._tools],
+                "setup_complete": self._setup_complete,
+                "data_folder": str(self._data_dir) if self._data_dir else "",
+                "media": self._media_base,
+                "reading_disc": self._reading,
+                "notice": self._notice,
+            }
+
+    def _current_track(self, written: float) -> dict:
+        for index, (tid, key, start, end) in enumerate(self._burning_spans):
+            if written < end:
+                return {"current": index, "current_id": tid, "current_key": key}
+        return {"current": None, "current_id": None, "current_key": None}
+
+    # ------------------------------------------------------------------ links and tracks
+
+    def add_link(self, url: str) -> dict:
+        url = (url or "").strip()
+        if not url:
+            return refuse("Paste a YouTube link first.")
+        if not looks_like_youtube(url):
+            return refuse("That doesn’t look like a YouTube link.")
+        vid = video_id(url)
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("Wait for this burn to finish first.")
+            if any(t.url == url or (vid and t.key == safe_key(vid)) for t in self._disc.tracks):
+                return refuse("That song is already on this disc.")
+            track = Track(id=new_id(), url=url, title=url, color=self._next_color(),
+                          key=safe_key(vid) if vid else "")
+            self._disc.tracks.append(track)
+        self._changed()
+        self._background(self._resolve, track.id)
+        return ok(id=track.id)
+
+    def remove_track(self, track_id: str) -> dict:
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("The tracks can’t change while the disc is burning.")
+            track = self._find(track_id)
+            if track is None:
+                return refuse("That track is already gone.")
+            self._disc.tracks.remove(track)
+        self._changed()
+        return ok()
+
+    def move_track(self, track_id: str, to_index: int) -> dict:
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("The tracks can’t change while the disc is burning.")
+            track = self._find(track_id)
+            if track is None:
+                return refuse("That track is already gone.")
+            tracks = self._disc.tracks
+            tracks.remove(track)
+            tracks.insert(max(0, min(len(tracks), int(to_index))), track)
+        self._changed()
+        return ok()
+
+    def rename_track(self, track_id: str, title: str) -> dict:
+        title = " ".join(str(title or "").split())[:120]
+        if not title:
+            return refuse("Give the track a name.")
+        with self._lock:
+            track = self._find(track_id)
+            if track is None:
+                return refuse("That track is already gone.")
+            track.title = title
+        self._changed()
+        return ok(title=title)
+
+    def open_source(self, track_id: str) -> dict:
+        """Open the track's YouTube page in the normal web browser."""
+        with self._lock:
+            track = self._find(track_id)
+            url = track.url if track else ""
+        if not looks_like_youtube(url):
+            return refuse("This track didn’t come from YouTube.")
+        try:
+            webbrowser.open(url)
+        except Exception:
+            return refuse("Couldn’t open the web browser.")
+        return ok()
+
+    def retry_track(self, track_id: str) -> dict:
+        with self._lock:
+            track = self._find(track_id)
+            if track is None or track.status != ERROR:
+                return refuse("There’s nothing to retry for that track.")
+            track.error_kind = track.error = ""
+            if track.source == "disc":
+                track.status = QUEUED
+                job = (self._rip_queue,)
+            elif track.duration > 0 and track.key:
+                track.status = QUEUED
+                job = (self._download, track_id)
+            else:
+                track.status = RESOLVING
+                job = (self._resolve, track_id)
+        self._changed()
+        self._background(*job)
+        return ok()
+
+    def find_another(self, track_id: str) -> dict:
+        with self._lock:
+            track = self._find(track_id)
+            if track is None:
+                return refuse("That track is already gone.")
+            if track.source == "disc":
+                return refuse("This one was copied off a CD, so there’s nothing to search for.")
+            if not track.title or track.title == track.url:
+                return refuse("There’s no song name to search for, so remove this one instead.")
+            title, artist, duration = track.title, track.artist, track.duration
+            exclude = {track.key}
+            track.status, track.error_kind, track.error = RESOLVING, "", ""
+        self._changed()
+        self._background(self._find_alternative, track_id, title, artist, duration, exclude)
+        return ok()
+
+    def show_problems(self) -> dict:
+        with self._lock:
+            if not any(t.status == ERROR for t in self._disc.tracks):
+                return refuse("Every track is fine.")
+            if self._phase != BURNING:
+                self._phase = DOWNLOAD_PROBLEMS
+        self._changed()
+        return ok()
+
+    # ------------------------------------------------------------------ the disc
+
+    def set_mode(self, mode: str) -> dict:
+        if mode not in ("audio", "mp3"):
+            return refuse("Unknown disc type.")
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("The disc type can’t change while burning.")
+            self._disc.mode = mode
+        self._changed()
+        return ok()
+
+    def rename_disc(self, name: str) -> dict:
+        name = " ".join(str(name or "").split())[:60] or "Untitled mix"
+        with self._lock:
+            self._disc.name = name
+        self._changed()
+        return ok(name=name)
+
+    def new_disc(self) -> dict:
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("Wait for this burn to finish first.")
+            self._disc = Disc(mode=self._settings.get("default_mode"))
+            self._phase, self._done, self._failure = IDLE, None, None
+        self._changed()
+        return ok()
+
+    def open_disc(self, disc_id: str) -> dict:
+        """Put a library disc back on the table. Nothing downloads until you burn it."""
+        entry = self._library.get(disc_id)
+        if entry is None:
+            return refuse("That disc isn’t in your library any more.")
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("Wait for this burn to finish first.")
+            disc = Disc(name=str(entry.get("name") or "Untitled mix"), mode=entry.get("mode", "audio"))
+            for item in entry.get("tracks", []):
+                url = str(item.get("url") or "")
+                key = str(item.get("key") or "") or (safe_key(video_id(url)) if url else "")
+                source = item.get("source") or ("youtube" if url else "disc")
+                if any((url and t.url == url) or (key and t.key == key) for t in disc.tracks):
+                    continue
+                track = Track(id=new_id(), url=url, title=str(item.get("title") or url or "Track"),
+                              artist=str(item.get("artist") or ""), duration=float(item.get("duration") or 0),
+                              color=int(item.get("color") or 0) % PALETTE_SIZE, key=key, source=source)
+                if key in self._audio_keys:
+                    track.status = READY
+                elif source == "disc":
+                    track.status, track.error_kind = ERROR, "disc"
+                    track.error = "This one was copied off a CD, and that copy was cleared. Use Edit a disc with the original CD."
+                elif track.duration > 0:
+                    track.status = SAVED
+                else:
+                    track.status = RESOLVING
+                disc.tracks.append(track)
+            self._disc = disc
+            self._phase, self._done, self._failure = IDLE, None, None
+            unread = [t.id for t in disc.tracks if t.status == RESOLVING]
+        self._changed()
+        for track_id in unread:  # only links whose length was never known need a quick look
+            self._background(self._resolve, track_id, False)
+        return ok()
+
+    def edit_disc(self) -> dict:
+        """Read the CD in the burner and lay its tracks out to edit. Copying them happens after."""
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("Wait for this burn to finish first.")
+            if self._reading:
+                return refuse("Already reading the disc.")
+            self._reading = True
+        self._changed()
+        try:
+            drives = self._engines.burner.drives()
+            drive = drives[0] if drives else None
+            if drive is None:
+                return refuse("No CD drive found. Plug one in and try again.")
+            if drive.media == "none":
+                return refuse("Put the CD you want to edit in the drive first.")
+            if drive.media == "blank":
+                return refuse("That disc is blank, so there’s nothing on it to edit.")
+            if drive.media == "wrong":
+                return refuse("That isn’t an audio CD.")
+            ok_reader, why = self._engines.reader.available()
+            if not ok_reader:
+                return refuse(why)
+            try:
+                found = self._engines.reader.read(drive.id)
+            except EngineError as e:
+                return refuse(e.message)
+            except Exception:
+                return refuse("Couldn’t read that disc. Clean it, put it back in and try again.")
+            match = self._match_library(found)
+            fp = disc_fingerprint(found)
+            with self._lock:
+                disc = Disc(name=(match or {}).get("name") or "Edited disc", mode="audio",
+                            origin={"drive": drive.id, "drive_name": drive.name,
+                                    "matched": (match or {}).get("name", ""), "tracks": len(found)})
+                known = (match or {}).get("tracks", [])
+                for i, dt in enumerate(found):
+                    info = known[i] if i < len(known) else {}
+                    key = f"cd-{fp}-{dt.number:02d}"
+                    track = Track(id=new_id(), url=str(info.get("url") or ""),
+                                  title=str(info.get("title") or dt.title or f"Track {dt.number}"),
+                                  artist=str(info.get("artist") or dt.artist or ""), duration=dt.duration,
+                                  color=self._next_color(), key=key, source="disc", disc_track=dt.number)
+                    track.status = READY if key in self._audio_keys else QUEUED
+                    disc.tracks.append(track)
+                self._disc = disc
+                self._phase, self._done, self._failure = IDLE, None, None
+                self._rip_tracks = {t.number: t for t in found}
+                self._rip_drive = drive.id
+            self._changed()
+            self._background(self._rip_queue)
+            name = (match or {}).get("name")
+            return ok(tracks=len(found), matched=name or "")
+        finally:
+            with self._lock:
+                self._reading = False
+            self._changed()
+
+    def _match_library(self, found: list[DiscTrack]) -> dict | None:
+        """A library disc with the same number of tracks and the same lengths (to a second or two)."""
+        for summary in self._library.summaries():
+            entry = self._library.get(summary["id"]) or {}
+            tracks = entry.get("tracks", [])
+            if len(tracks) != len(found):
+                continue
+            if all(abs(float(t.get("duration") or 0) - d.duration) <= 2.5 for t, d in zip(tracks, found)):
+                return entry
+        return None
+
+    # ------------------------------------------------------------------ burning
+
+    def start_burn(self, skip_failed: bool = False) -> dict:
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("Already burning.")
+            summary = self._summary()
+            if summary["count"] == 0 and summary["waiting"] == 0:
+                return refuse("Add some tracks first.")
+            if summary["over"]:
+                return refuse("These tracks are too long for one disc.")
+            if summary["failed"] and not skip_failed:
+                self._phase = DOWNLOAD_PROBLEMS
+                result = "problems"
+                saved = []
+            else:
+                self._skip_failed = bool(skip_failed)
+                saved = self._queue_saved()
+                result = self._check_disc_and_begin()
+        self._changed()
+        for track_id in saved:  # library tracks download now, while you find a blank disc
+            self._background(self._download, track_id)
+        return ok(step=result)
+
+    def _queue_saved(self) -> list[str]:
+        ids = []
+        for t in self._disc.tracks:
+            if t.status == SAVED:
+                t.status, t.progress = QUEUED, 0.0
+                ids.append(t.id)
+        return ids
+
+    def continue_burn(self) -> dict:
+        """The user says a blank disc is in: close the tray and go."""
+        with self._lock:
+            if self._phase != NO_DISC:
+                return refuse("Nothing is waiting for a disc.")
+            drive = self._drives[0] if self._drives else None
+        if drive is not None:
+            self._engines.burner.close_tray(drive.id)
+        with self._lock:
+            if self._phase != NO_DISC:
+                return ok(step="burning")
+            result = self._check_disc_and_begin()
+        if result == "no_disc":
+            self._notify("There’s still no blank disc in the drive.", "error")
+        else:
+            self._changed()
+        return ok(step=result)
+
+    def erase_and_burn(self) -> dict:
+        """Wipe the CD-RW in the drive, then burn onto it."""
+        with self._lock:
+            if self._phase != NO_DISC:
+                return refuse("Nothing is waiting for a disc.")
+            drive = self._drives[0] if self._drives else None
+            if drive is None or drive.media != "used" or not drive.rewritable:
+                return refuse("Only a CD-RW can be wiped.")
+            result = self._begin(drive, erase=True)
+        self._changed()
+        return ok(step=result)
+
+    def retry_burn(self, speed: str = "8") -> dict:
+        if speed in CHOICES["burn_speed"]:
+            self._settings.set("burn_speed", speed)
+        with self._lock:
+            if self._phase != BURN_FAILED:
+                return refuse("There’s no failed burn to retry.")
+            self._failure = None
+            result = self._check_disc_and_begin()
+        self._changed()
+        return ok(step=result)
+
+    def cancel_burn(self) -> dict:
+        with self._lock:
+            if self._phase != BURNING:
+                return refuse("Nothing is burning.")
+        self._burn_cancel.set()
+        return ok()
+
+    def dismiss(self) -> dict:
+        """Leave a result or problem screen and go back to editing the disc."""
+        with self._lock:
+            if self._phase in (DONE, NO_DISC, DOWNLOAD_PROBLEMS, BURN_FAILED):
+                self._phase, self._done, self._failure = IDLE, None, None
+        self._changed()
+        return ok()
+
+    def export_folder(self, folder: str) -> dict:
+        with self._lock:
+            ready = [t for t in self._disc.tracks if t.status == READY and t.key in self._audio_keys]
+            mode, name = self._disc.mode, self._disc.name
+        if not ready:
+            return refuse("No tracks are ready to save yet.")
+        target = Path(folder) / file_name(name)
+        self._background(self._run_export, ready, mode, name, target)
+        return ok()
+
+    def _run_export(self, tracks: list[Track], mode: str, name: str, target: Path) -> None:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            lines = [name, ""]
+            for n, t in enumerate(tracks, 1):
+                src = self._cache.path(t.key)
+                gain = gain_for(self._cache.meta(t.key)) if self._settings.get("level_volume") else 0.0
+                base = f"{n:02d} {file_name(t.title)}"
+                if mode == "mp3":
+                    self._ffmpeg.to_mp3(src, target / f"{base}.mp3", t.title, t.artist, n, name, gain, t.duration)
+                else:
+                    self._ffmpeg.to_cd_audio(src, target / f"{base}.wav", "wav", gain, t.duration)
+                lines.append(f"{n}. {t.title}" + (f" – {t.artist}" if t.artist else "") + f" ({fmt_time(t.duration)})")
+            (target / "Tracklist.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except (EngineError, OSError) as e:
+            self._notify(f"Couldn’t save the folder: {getattr(e, 'message', e)}", "error")
+            return
+        self._notify(f"Saved {len(tracks)} tracks to {target}")
+
+    # ------------------------------------------------------------------ setup, engine, settings
+
+    def finish_setup(self) -> dict:
+        with self._lock:
+            if self._phase == SETUP:
+                self._phase = IDLE
+        self._changed()
+        return ok()
+
+    def update_engine(self) -> dict:
+        with self._lock:
+            if self._tools_busy:
+                return refuse("The download engine is already updating.")
+            self._tools_busy = True
+        self._background(self._run_tools, "update", False, True)
+        return ok()
+
+    def save_setting(self, key: str, value) -> dict:
+        try:
+            self._settings.set(key, value)
+        except (KeyError, ValueError) as e:
+            return refuse(str(e))
+        with self._lock:
+            if key == "default_mode" and not self._disc.tracks:
+                self._disc.mode = value
+        if key.startswith("demo_"):
+            self._refresh_drives()
+        self._changed()
+        return ok()
+
+    def open_data_folder(self) -> dict:
+        folder = self._data_dir
+        if folder is None:
+            return refuse("There’s no data folder to open.")
+        try:
+            if sys.platform == "win32":
+                os.startfile(folder)  # noqa: S606 - opens Explorer on our own folder
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except OSError:
+            return refuse(f"Couldn’t open {folder}")
+        return ok()
+
+    def clear_cache(self) -> dict:
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("Wait for this burn to finish first.")
+            keep = {t.key for t in self._disc.tracks if t.key}
+        freed = self._cache.clear(keep)
+        with self._lock:
+            self._audio_keys = self._cache.keys()
+        self._notify(f"Cleared {freed / 1048576:.0f} MB of downloaded audio. This disc’s tracks were kept.")
+        return ok()
+
+    def refresh_drives(self) -> dict:
+        self._refresh_drives()
+        self._changed()
+        return ok()
+
+    # ------------------------------------------------------------------ media for the window
+
+    def audio_path(self, key: str) -> Path | None:
+        with self._lock:
+            known = key in self._audio_keys
+        return self._cache.path(key) if known and self._cache.has(key) else None
+
+    # ------------------------------------------------------------------ background jobs
+
+    def _resolve(self, track_id: str, download: bool = True) -> None:
+        with self._lock:
+            track = self._find(track_id)
+            if track is None:
+                return
+            url = track.url
+        try:
+            infos = self._engines.resolver.resolve(url)
+            if not infos:
+                raise EngineError("unavailable", "There’s nothing to download at this link.")
+        except EngineError as e:
+            self._fail(track_id, e)
+            return
+        except Exception:
+            self._fail(track_id, EngineError("unavailable", "This link couldn’t be read."))
+            return
+        with self._lock:
+            track = self._find(track_id)
+            if track is None:
+                return
+            if not download and track.status != RESOLVING:
+                return
+            self._apply(track, infos[0])
+            known = {t.key for t in self._disc.tracks if t.key} | {t.url for t in self._disc.tracks}
+            extra = []
+            for info in infos[1:]:  # a playlist: every video becomes a track
+                if info.key in known or info.url in known:
+                    continue
+                known.update({info.key, info.url})
+                new = Track(id=new_id(), url=info.url, color=self._next_color())
+                self._apply(new, info)
+                extra.append(new)
+            at = self._disc.tracks.index(track) + 1
+            self._disc.tracks[at:at] = extra
+            ids = [track.id] + [t.id for t in extra]
+            if not download:
+                for t in [track, *extra]:
+                    t.status = READY if t.key in self._audio_keys else SAVED
+        self._changed()
+        if download:
+            for tid in ids:
+                self._background(self._download, tid)
+
+    def _find_alternative(self, track_id: str, title: str, artist: str, duration: float, exclude: set[str]) -> None:
+        try:
+            info = self._engines.resolver.find_alternative(title, artist, duration, exclude)
+        except EngineError as e:
+            self._fail(track_id, e)
+            return
+        except Exception:
+            self._fail(track_id, EngineError("unavailable", "No other copy turned up."))
+            return
+        with self._lock:
+            track = self._find(track_id)
+            if track is None:
+                return
+            self._apply(track, info)
+        self._changed()
+        self._download(track_id)
+
+    def _download(self, track_id: str) -> None:
+        with self._slots:
+            with self._lock:
+                track = self._find(track_id)
+                if track is None or track.status != QUEUED:
+                    return
+                if track.key and track.key in self._audio_keys:  # already downloaded once
+                    track.status, track.progress = READY, 1.0
+                    self._changed()
+                    return
+                track.status, track.progress = DOWNLOADING, 0.0
+                info = TrackInfo(track.url, track.title, track.artist, track.duration,
+                                 track.key or safe_key(video_id(track.url)))
+                track.key = info.key
+            self._changed()
+
+            def progress(fraction: float) -> None:
+                with self._lock:
+                    current = self._find(track_id)
+                    if current is None or current.status != DOWNLOADING:
+                        raise Cancelled()  # removed while downloading
+                    current.progress = max(0.0, min(1.0, float(fraction)))
+                self._changed()
+
+            dest = self._cache.path(info.key)
+            try:
+                meta = self._engines.downloader.download(info, dest, progress, self._closing)
+            except Cancelled:
+                return
+            except EngineError as e:
+                self._fail(track_id, e)
+                return
+            except Exception:
+                self._fail(track_id, EngineError("network", "The download stopped unexpectedly."))
+                return
+            self._cached(info.key, meta, info.duration)
+            with self._lock:
+                track = self._find(track_id)
+                if track is None or track.status != DOWNLOADING:
+                    return
+                track.status, track.progress = READY, 1.0
+                if track.duration <= 0:
+                    track.duration = self._cache.meta(info.key).get("duration", 0.0)
+            self._changed()
+
+    def _cached(self, key: str, meta: dict | None, duration: float) -> None:
+        """Note a newly cached track: its loudness and length go next to the audio."""
+        record = dict(meta or {})
+        record["duration"] = self._ffmpeg.duration(self._cache.path(key)) or duration  # the file's real length
+        self._cache.save_meta(key, record)
+        with self._lock:
+            self._audio_keys.add(key)
+
+    def _rip_queue(self) -> None:
+        """Copy queued tracks off the CD, one at a time (there's one drive)."""
+        if not self._rip_lock.acquire(blocking=False):
+            return  # already copying; it'll pick up anything newly queued
+        try:
+            while not self._closing.is_set():
+                with self._lock:
+                    track = next((t for t in self._disc.tracks if t.source == "disc" and t.status == QUEUED), None)
+                    if track is None:
+                        return
+                    disc_track = self._rip_tracks.get(track.disc_track)
+                    drive_id = self._rip_drive
+                    track.status, track.progress = RIPPING, 0.0
+                    track_id, key = track.id, track.key
+                self._changed()
+                if disc_track is None:
+                    self._fail(track_id, EngineError("disc", "Read the disc again with Edit a disc to copy this one."))
+                    continue
+                self._rip_one(track_id, key, drive_id, disc_track)
+        finally:
+            self._rip_lock.release()
+
+    def _rip_one(self, track_id: str, key: str, drive_id: str, disc_track: DiscTrack) -> None:
+        def progress(fraction: float) -> None:
+            with self._lock:
+                current = self._find(track_id)
+                if current is None or current.status != RIPPING:
+                    raise Cancelled()
+                current.progress = max(0.0, min(1.0, float(fraction)))
+            self._changed()
+
+        work = self._cache.scratch_dir(f"rip-{key}")
+        try:
+            source = self._engines.reader.extract(drive_id, disc_track, work, lambda f: progress(0.75 * f), self._closing)
+            meta = self._ffmpeg.to_flac(source, self._cache.path(key), disc_track.duration,
+                                        lambda f: progress(0.75 + 0.25 * f), self._closing)
+        except Cancelled:
+            return
+        except EngineError as e:
+            self._fail(track_id, EngineError("disc", e.message))
+            return
+        except Exception:
+            self._fail(track_id, EngineError("disc", "Couldn’t copy this track off the disc. Clean it and retry."))
+            return
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        self._cached(key, meta, disc_track.duration)
+        with self._lock:
+            track = self._find(track_id)
+            if track is not None and track.status == RIPPING:
+                track.status, track.progress = READY, 1.0
+        self._changed()
+
+    def _poll_drives(self, every: float = 6.0) -> None:
+        """Notice a disc going in or coming out, so the screens (and Edit a disc) stay current.
+
+        Skipped while burning or copying off a CD, so the drive is never asked two things at once."""
+        while not self._closing.wait(every):
+            with self._lock:
+                busy = self._phase in (BURNING, NO_DISC) or self._reading or any(
+                    t.status == RIPPING for t in self._disc.tracks)
+            if busy:
+                continue
+            try:
+                drives = self._engines.burner.drives()
+            except Exception:
+                continue
+            with self._lock:
+                if self._phase in (BURNING, NO_DISC):
+                    continue
+                changed = [asdict(d) for d in drives] != [asdict(d) for d in self._drives]
+                self._drives = drives
+            if changed:
+                self._changed()
+
+    def _refresh_drives(self) -> None:
+        drives = self._engines.burner.drives()
+        with self._lock:
+            self._drives = drives
+
+    def _check_disc_and_begin(self) -> str:
+        """Call with the lock held. Starts the burn if a blank disc is in, else asks for one."""
+        self._drives = self._engines.burner.drives()
+        drive = self._drives[0] if self._drives else None
+        if drive is None:
+            self._phase = IDLE
+            ok_burner, why = self._engines.burner.available()
+            self._notice = {"id": next(self._notice_ids), "tone": "error",
+                            "text": why if not ok_burner else "No CD burner found. Plug one in and try again."}
+            return "no_drive"
+        if drive.media != "blank":
+            self._phase = NO_DISC
+            self._watch_for_disc()
+            return "no_disc"
+        return self._begin(drive, erase=False)
+
+    def _begin(self, drive, erase: bool) -> str:
+        self._phase = BURNING
+        self._burn_cancel.clear()
+        self._burn = {
+            "step": "erase" if erase else "download",
+            "drive": drive.id,
+            "speed": self._settings.get("burn_speed"),
+            "written": 0.0,
+            "total": 0.0,
+            "percent": 0,
+            "converted": 0,
+            "eta": None,
+            "started": None,
+        }
+        self._burning_spans = []
+        self._background(self._run_burn, drive.id, self._skip_failed, erase)
+        return "burning"
+
+    def _watch_for_disc(self) -> None:
+        """While asking for a disc, look for one every few seconds and start by itself if allowed."""
+        if self._watching:
+            return
+        self._watching = True
+
+        def watch() -> None:
+            try:
+                while not self._closing.wait(3):
+                    with self._lock:
+                        if self._phase != NO_DISC:
+                            return
+                    drives = self._engines.burner.drives()
+                    with self._lock:
+                        if self._phase != NO_DISC:
+                            return
+                        changed = [asdict(d) for d in drives] != [asdict(d) for d in self._drives]
+                        self._drives = drives
+                        go = bool(drives) and drives[0].media == "blank" and self._settings.get("auto_start")
+                        if go:
+                            self._begin(drives[0], erase=False)
+                    if go or changed:
+                        self._changed()
+                    if go:
+                        return
+            finally:
+                self._watching = False
+
+        self._background(watch)
+
+    def _run_burn(self, drive_id: str, skip_failed: bool, erase: bool) -> None:
+        cancel = self._burn_cancel
+        work: Path | None = None
+        try:
+            # 0. Wipe a CD-RW first, if asked.
+            if erase:
+                try:
+                    self._engines.burner.erase(drive_id, lambda f: self._set_burn(percent=int(100 * f)), cancel)
+                except Cancelled:
+                    self._finish_cancel(ruined=False)
+                    return
+                except EngineError as e:
+                    self._finish_failure(e)
+                    return
+                self._refresh_drives()
+                with self._lock:
+                    drive = self._drives[0] if self._drives else None
+                    if drive is None or drive.media != "blank":
+                        self._phase, self._burn = NO_DISC, None
+                        self._notice = {"id": next(self._notice_ids), "tone": "info",
+                                        "text": "The disc is wiped. Put it back in to burn."}
+                        self._watch_for_disc()
+                if self._phase != BURNING:
+                    self._changed()
+                    return
+                self._set_burn(step="download", percent=0, erased=True)
+
+            # 1. Wait for any downloads (or copying off a CD) that are still going.
+            with self._lock:
+                late = self._queue_saved()
+            for track_id in late:
+                self._background(self._download, track_id)
+            while True:
+                with self._lock:
+                    wanted = [t for t in self._disc.tracks if not (skip_failed and t.status == ERROR)]
+                    failed = any(t.status == ERROR for t in wanted)
+                    pending = any(t.status in BUSY or t.status == SAVED for t in wanted)
+                    if failed:
+                        self._phase, self._burn = DOWNLOAD_PROBLEMS, None
+                if failed:
+                    self._changed()
+                    return
+                if not pending:
+                    break
+                if cancel.wait(0.25):
+                    self._finish_cancel(ruined=False)
+                    return
+
+            # 2. Convert to CD audio (or MP3s), levelling the volume if asked.
+            with self._lock:
+                ready = [t for t in self._disc.tracks if t.status == READY]
+                mode, label = self._disc.mode, self._disc.name
+                gap = capacity.GAP_SECONDS if mode == "audio" else 0.0
+                spans, at = [], 0.0
+                for t in ready:
+                    spans.append((t.id, t.key, at, at + t.duration + gap))
+                    at += t.duration + gap
+                self._burning_spans = spans
+                self._burning_ids = [t.id for t in ready]
+            self._set_burn(step="convert", converted=0, total=at)
+            work = self._cache.scratch_dir("burn")
+            try:
+                items = self._convert(ready, mode, label, work, cancel)
+            except Cancelled:
+                self._finish_cancel(ruined=False)
+                return
+            except EngineError as e:
+                self._finish_failure(e, before_burn=True)
+                return
+
+            # 3. Burn.
+            speed = self._settings.get("burn_speed")
+            with self._lock:
+                total = self._burn["total"]
+                self._burn.update(step="burn", written=0.0, percent=0, started=time.monotonic(), speed=speed,
+                                  eta=total / SPEED_FACTOR.get(speed, 16))
+            self._changed()
+
+            def progress(fraction: float) -> None:
+                with self._lock:
+                    b = self._burn
+                    if b is None:
+                        return
+                    b["written"] = max(b["written"], min(float(fraction), 1.0) * b["total"])
+                    b["percent"] = int(100 * b["written"] / b["total"]) if b["total"] else 100
+                    elapsed = time.monotonic() - b["started"]
+                    remaining = b["total"] - b["written"]
+                    if b["written"] > 0.02 * b["total"] and elapsed > 0:
+                        b["eta"] = remaining * elapsed / b["written"]  # based on the real pace so far
+                    else:
+                        b["eta"] = remaining / SPEED_FACTOR.get(speed, 16)
+                self._changed()
+
+            try:
+                self._engines.burner.burn(drive_id, items, mode, speed, bool(self._settings.get("verify")),
+                                          bool(self._settings.get("eject")), label, progress, cancel)
+            except Cancelled:
+                self._finish_cancel(ruined=True)
+                return
+            except EngineError as e:
+                self._finish_failure(e)
+                return
+            except Exception as e:
+                self._finish_failure(EngineError("burn", f"The burn stopped unexpectedly ({type(e).__name__})."))
+                return
+
+            # 4. Finalise, then save it to the library.
+            self._set_burn(step="finalise", percent=100, written=self._burn["total"] if self._burn else 0)
+            time.sleep(0.6)
+            self._finish_done(speed)
+        finally:
+            if work is not None:
+                shutil.rmtree(work, ignore_errors=True)
+
+    def _convert(self, tracks: list[Track], mode: str, label: str, work: Path, cancel) -> list[BurnItem]:
+        fmt = self._engines.burner.audio_format
+        level = bool(self._settings.get("level_volume"))
+        folder = work / "disc"
+        folder.mkdir(parents=True, exist_ok=True)
+        done = itertools.count(1)
+        abort = threading.Event()
+
+        def one(n: int, t: Track) -> BurnItem:
+            if abort.is_set():
+                raise Cancelled()
+            src = self._cache.path(t.key)
+            if not src.is_file():
+                raise EngineError("burn", f"The audio for “{t.title}” has gone missing. Remove it and add it again.")
+            meta = self._cache.meta(t.key)
+            if level and "lufs" not in meta:
+                meta.update(self._ffmpeg.measure(src, abort) or {})
+                self._cache.save_meta(t.key, meta)
+            gain = gain_for(meta) if level else 0.0
+            if mode == "mp3":
+                dest = folder / f"{n:02d} {file_name(t.title, 48)}.mp3"
+                self._ffmpeg.to_mp3(src, dest, t.title, t.artist, n, label, gain, t.duration, cancel=abort)
+            else:
+                ext = {"wav": "wav", "aiff": "aiff", "raw": "pcm"}[fmt]
+                dest = folder / f"{n:02d}.{ext}"
+                self._ffmpeg.to_cd_audio(src, dest, fmt, gain, t.duration, cancel=abort)
+            count = next(done)
+            self._set_burn(converted=count, percent=int(100 * count / len(tracks)))
+            return BurnItem(t.id, t.duration, dest, t.title, t.artist)
+
+        # A few at a time: each ffmpeg uses one core, and slow disks don't like more.
+        workers = max(1, min(4, (os.cpu_count() or 2) - 1))
+        stop = threading.Event()  # set if one fails, so the others stop early
+
+        def relay() -> None:  # the user's Cancel stops the conversions too
+            while not stop.is_set():
+                if cancel.wait(0.2):
+                    abort.set()
+                    return
+
+        threading.Thread(target=relay, daemon=True).start()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+                futures = [pool.submit(one, n, t) for n, t in enumerate(tracks, 1)]
+                concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_EXCEPTION)
+                if any(f.done() and f.exception() for f in futures):
+                    abort.set()
+                    for f in futures:
+                        f.cancel()
+                concurrent.futures.wait(futures)
+        finally:
+            stop.set()
+        errors = [f.exception() for f in futures if not f.cancelled() and f.exception()]
+        real = next((e for e in errors if isinstance(e, EngineError)), None)
+        if real is not None:
+            raise real
+        if errors or any(f.cancelled() for f in futures):
+            raise Cancelled()
+        return [f.result() for f in futures]
+
+    def _finish_done(self, speed: str) -> None:
+        with self._lock:
+            written = [t for t in self._disc.tracks if t.id in set(self._burning_ids)]
+            tracks = [{"url": t.url, "title": t.title, "artist": t.artist, "duration": t.duration,
+                       "color": t.color, "key": t.key, "source": t.source} for t in written]
+            name, mode = self._disc.name, self._disc.mode
+            total = self._burn["total"] if self._burn else 0.0
+            took = time.monotonic() - (self._burn or {}).get("started", time.monotonic())
+        entry = self._library.add(name, mode, tracks, total)
+        if not self._settings.get("keep_audio"):  # downloads can come back; copies of CDs can't
+            for t in written:
+                if t.source != "disc":
+                    self._cache.remove(t.key)
+            with self._lock:
+                self._audio_keys = self._cache.keys()
+                for t in written:
+                    if t.source != "disc" and t.status == READY:
+                        t.status = SAVED
+        with self._lock:
+            self._done = {
+                "id": entry["id"], "name": name, "mode": mode, "count": len(tracks),
+                "total": total, "took": took, "speed": speed, "tracks": tracks,
+                "colors": [t["color"] for t in tracks[:4]],
+            }
+            self._phase, self._burn = DONE, None
+            self._burning_spans = []
+        self._refresh_drives()
+        self._changed()
+
+    def _finish_cancel(self, ruined: bool) -> None:
+        with self._lock:
+            self._phase, self._burn = IDLE, None
+            self._burning_spans = []
+        self._refresh_drives()
+        if ruined:
+            self._notify("Burn stopped. That CD-R can’t be used now, so grab a fresh one.")
+        else:
+            self._notify("Burn cancelled. The disc wasn’t touched.")
+
+    def _finish_failure(self, error: EngineError, before_burn: bool = False) -> None:
+        with self._lock:
+            b = self._burn or {}
+            written, total = b.get("written", 0.0), b.get("total", 0.0)
+            number = len(self._burning_spans)
+            for n, (_tid, _key, _start, end) in enumerate(self._burning_spans, 1):
+                if written < end:
+                    number = n
+                    break
+            self._failure = {
+                "percent": int(100 * written / total) if total else 0,
+                "track_number": number,
+                "written": written,
+                "total": total,
+                "speed": b.get("speed"),
+                "drive": b.get("drive"),
+                "message": error.message,
+                "before_burn": before_burn,
+            }
+            self._phase, self._burn = BURN_FAILED, None
+            self._burning_spans = []
+        self._refresh_drives()
+        self._changed()
+
+    def _run_setup(self) -> None:
+        with self._lock:
+            if self._tools_busy:
+                return
+            self._tools_busy = True
+        self._run_tools("install", False, True)
+
+    def _run_tools(self, action: str, quiet: bool = False, claimed: bool = False) -> None:
+        if not claimed:
+            with self._lock:
+                if self._tools_busy:
+                    return
+                self._tools_busy = True
+
+        def progress(items: list[dict]) -> None:
+            with self._lock:
+                self._tools = items
+            self._changed()
+
+        changed = False
+        try:
+            if action == "install":
+                self._engines.tools.install(progress)
+            else:
+                changed = self._engines.tools.update(progress)
+        except EngineError as e:
+            with self._lock:
+                self._tools = self._engines.tools.status()
+            if not quiet:
+                self._notify(e.message, "error")
+            else:
+                self._changed()
+            return
+        finally:
+            with self._lock:
+                self._tools_busy = False
+
+        with self._lock:
+            self._tools = self._engines.tools.status()
+        if action == "install":
+            self._settings.set("setup_done", True)
+            with self._lock:
+                self._setup_complete = True
+                still_on_setup = self._phase == SETUP
+            if still_on_setup:
+                self._changed()
+            else:
+                self._notify("All set: the download engine is ready.")
+        elif changed or not quiet:
+            self._notify("Download engine updated." if changed else "The download engine is up to date.")
+        else:
+            self._changed()
+
+    # ------------------------------------------------------------------ helpers
+
+    def _tools_ready(self) -> bool:
+        ready = getattr(self._engines.tools, "ready", None)
+        return ready() if callable(ready) else True
+
+    def _set_burn(self, **changes) -> None:
+        with self._lock:
+            if self._burn is not None:
+                self._burn.update(changes)
+        self._changed()
+
+    def _fail(self, track_id: str, error: EngineError) -> None:
+        with self._lock:
+            track = self._find(track_id)
+            if track is None:
+                return
+            if error.info is not None and (not track.title or track.title == track.url):
+                track.title, track.artist = error.info.title, error.info.artist
+                track.duration = track.duration or float(error.info.duration or 0)
+                track.key = track.key or error.info.key
+            track.status, track.progress = ERROR, 0.0
+            track.error_kind, track.error = error.kind, error.message
+        self._changed()
+
+    @staticmethod
+    def _apply(track: Track, info: TrackInfo) -> None:
+        track.url, track.title, track.artist = info.url, info.title, info.artist
+        track.duration = float(info.duration)
+        track.key = info.key or track.key
+        track.status, track.progress, track.error_kind, track.error = QUEUED, 0.0, "", ""
+
+    def _next_color(self) -> int:
+        return next(self._colors) % PALETTE_SIZE
+
+    def _find(self, track_id: str) -> Track | None:
+        return next((t for t in self._disc.tracks if t.id == track_id), None)
+
+    def _summary(self) -> dict:
+        return capacity.summarize(self._disc.tracks, self._disc.mode, self._settings.get("disc_minutes"))
+
+    def _background(self, target, *args) -> threading.Thread:
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        thread.start()
+        return thread
+
+    def _changed(self) -> None:
+        self._publish(self.snapshot())
+
+    def _notify(self, text: str, tone: str = "info") -> None:
+        with self._lock:
+            self._notice = {"id": next(self._notice_ids), "text": text, "tone": tone}
+        self._changed()
+
+
+def fmt_time(seconds: float) -> str:
+    seconds = int(round(seconds or 0))
+    return f"{seconds // 60}:{seconds % 60:02d}"

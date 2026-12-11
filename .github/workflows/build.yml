@@ -1,0 +1,96 @@
+# Builds BurnIT for Windows, macOS (Apple silicon and Intel) and Linux.
+# Every push gets downloadable builds under the run's "Artifacts". Pushing a tag like v0.2.0
+# also makes a GitHub Release with all four attached, ready to hand out.
+# You can also start a build by hand: Actions tab > Build BurnIT > Run workflow.
+name: Build BurnIT
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A newer push to the same branch cancels the build still running for the older one.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-15
+            name: macOS-arm64
+          - os: macos-15-intel
+            name: macOS-x86_64
+          # Needs Ubuntu 24.04 or newer (or Mint 22, Debian 13, Fedora 40...) to run.
+          - os: ubuntu-24.04
+            name: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Linux libraries Qt needs while packaging
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3 libnss3 \
+            libxcomposite1 libxdamage1 libxrandr2 libxtst6 libxkbfile1 libasound2t64 libfontconfig1 libxcb-cursor0
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller pytest
+
+      - name: Test
+        run: python -m pytest -q
+
+      - name: Build
+        run: python -m PyInstaller --noconfirm BurnIT.spec
+
+      - name: Pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist\BurnIT -DestinationPath dist\BurnIT-${{ matrix.name }}.zip
+
+      - name: Pack (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --deep --sign - dist/BurnIT.app
+          ditto -c -k --keepParent dist/BurnIT.app dist/BurnIT-${{ matrix.name }}.zip
+
+      - name: Pack (Linux)
+        if: runner.os == 'Linux'
+        run: tar -czf dist/BurnIT-${{ matrix.name }}.tar.gz -C dist BurnIT
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BurnIT-${{ matrix.name }}
+          path: dist/BurnIT-${{ matrix.name }}.*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: out/*
+          generate_release_notes: true

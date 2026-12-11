@@ -1,0 +1,136 @@
+"""Everything the window is allowed to ask Python to do.
+
+pywebview turns every public method here into pywebview.api.<name>() in JavaScript,
+and each call runs on its own thread. Keep it that way:
+  * Only methods are public. Anything stored on the object starts with an underscore,
+    otherwise pywebview would expose it (and everything inside it) to the page too.
+  * Treat every argument as untrusted: coerce it to the type you expect.
+  * Keep commands narrow ("remove track t7"), never "delete this path".
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .controller import Controller
+
+
+def _text(value: Any, limit: int = 2000) -> str:
+    return str(value if value is not None else "")[:limit]
+
+
+def _int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class Api:
+    def __init__(self, controller: Controller):
+        self._controller = controller
+        self._window = None
+
+    def _attach(self, window) -> None:
+        self._window = window
+
+    # The whole state, for when the page first loads.
+    def get_state(self) -> dict:
+        return self._controller.snapshot()
+
+    # Links and tracks
+    def add_link(self, url: Any) -> dict:
+        return self._controller.add_link(_text(url))
+
+    def remove_track(self, track_id: Any) -> dict:
+        return self._controller.remove_track(_text(track_id, 40))
+
+    def move_track(self, track_id: Any, to_index: Any) -> dict:
+        return self._controller.move_track(_text(track_id, 40), _int(to_index))
+
+    def retry_track(self, track_id: Any) -> dict:
+        return self._controller.retry_track(_text(track_id, 40))
+
+    def find_another(self, track_id: Any) -> dict:
+        return self._controller.find_another(_text(track_id, 40))
+
+    def rename_track(self, track_id: Any, title: Any) -> dict:
+        return self._controller.rename_track(_text(track_id, 40), _text(title, 300))
+
+    def open_source(self, track_id: Any) -> dict:
+        return self._controller.open_source(_text(track_id, 40))
+
+    def show_problems(self) -> dict:
+        return self._controller.show_problems()
+
+    # The disc
+    def set_mode(self, mode: Any) -> dict:
+        return self._controller.set_mode(_text(mode, 10))
+
+    def rename_disc(self, name: Any) -> dict:
+        return self._controller.rename_disc(_text(name, 200))
+
+    def new_disc(self) -> dict:
+        return self._controller.new_disc()
+
+    def open_disc(self, disc_id: Any) -> dict:
+        return self._controller.open_disc(_text(disc_id, 40))
+
+    def edit_disc(self) -> dict:
+        return self._controller.edit_disc()
+
+    # Burning
+    def start_burn(self, skip_failed: Any = False) -> dict:
+        return self._controller.start_burn(skip_failed is True)
+
+    def continue_burn(self) -> dict:
+        return self._controller.continue_burn()
+
+    def erase_and_burn(self) -> dict:
+        return self._controller.erase_and_burn()
+
+    def refresh_drives(self) -> dict:
+        return self._controller.refresh_drives()
+
+    def retry_burn(self, speed: Any = "8") -> dict:
+        return self._controller.retry_burn(_text(speed, 4))
+
+    def cancel_burn(self) -> dict:
+        return self._controller.cancel_burn()
+
+    def dismiss(self) -> dict:
+        return self._controller.dismiss()
+
+    def export_folder(self) -> dict:
+        folder = self._choose_folder()
+        if not folder:
+            return {"ok": False, "message": ""}  # the user closed the picker
+        return self._controller.export_folder(folder)
+
+    # Setup, engine and settings
+    def finish_setup(self) -> dict:
+        return self._controller.finish_setup()
+
+    def update_engine(self) -> dict:
+        return self._controller.update_engine()
+
+    def save_setting(self, key: Any, value: Any) -> dict:
+        if not isinstance(value, (bool, int, str)):
+            return {"ok": False, "message": "That setting value isn't allowed."}
+        return self._controller.save_setting(_text(key, 40), value)
+
+    def open_data_folder(self) -> dict:
+        return self._controller.open_data_folder()
+
+    def clear_cache(self) -> dict:
+        return self._controller.clear_cache()
+
+    def _choose_folder(self) -> str:
+        if self._window is None:
+            return ""
+        import webview  # imported here so the tests don't need a GUI
+
+        picked = self._window.create_file_dialog(webview.FileDialog.FOLDER)
+        if not picked:
+            return ""
+        return str(picked[0] if isinstance(picked, (list, tuple)) else picked)

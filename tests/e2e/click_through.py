@@ -1,0 +1,344 @@
+"""Click through every screen of the real window code, in headless Chrome.
+
+    python tests/e2e/click_through.py                    # against the real Python backend (demo engine)
+    python tests/e2e/click_through.py --backend preview  # against the browser preview (mock.js)
+    python tests/e2e/click_through.py --shots shots/     # also save a screenshot of each screen
+
+Needs Playwright:  pip install playwright  then  python -m playwright install chromium
+(or pass --chrome with the path to an installed Chrome).
+
+pywebview needs a desktop, so for the Python backend the app's own local server runs the
+same Api object main.py uses, and fake_pywebview.js plays pywebview's part in the page.
+The script fails on any console error or on any screen that doesn't show up.
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import bottle
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from burnit.api import Api  # noqa: E402
+from burnit.app import create  # noqa: E402
+from burnit.publisher import StatePublisher  # noqa: E402
+
+
+class Shim:
+    """The real controller and Api, with the state kept for the page to collect."""
+
+    def __init__(self, app):
+        self.api = Api(app.controller)
+        self.version, self.app = 0, None
+        self.changed = threading.Condition()
+        app.controller.set_publisher(StatePublisher(self._push).publish)
+        server = app.server.app
+        server.route("/__methods", "GET", lambda: json.dumps(self.methods()))
+        server.route("/__state", "GET", self._state)
+        server.route("/__call", "POST", self._call)
+
+    def _push(self, snapshot: dict) -> None:
+        with self.changed:
+            self.version += 1
+            self.app = json.loads(json.dumps(snapshot))  # what pywebview would send
+            self.changed.notify_all()
+
+    def methods(self) -> list[str]:
+        # The same rule pywebview uses: public methods become pywebview.api.<name>.
+        return [n for n in dir(self.api) if not n.startswith("_") and inspect.ismethod(getattr(self.api, n))]
+
+    def _state(self):
+        version = int(bottle.request.query.get("v") or 0)
+        with self.changed:
+            self.changed.wait_for(lambda: self.version > version, timeout=1.0)
+            bottle.response.content_type = "application/json"
+            return json.dumps({"v": self.version, "app": self.app})
+
+    def _call(self):
+        body = bottle.request.json
+        bottle.response.content_type = "application/json"
+        if body["name"] not in self.methods():
+            bottle.response.status = 500
+            return json.dumps({"error": "no such command"})
+        try:
+            return json.dumps({"result": getattr(self.api, body["name"])(*body["args"])})
+        except Exception as e:  # the promise rejects, like pywebview
+            bottle.response.status = 500
+            return json.dumps({"error": f"{type(e).__name__}: {e}"})
+
+
+def shim_script() -> str:
+    import webview  # pywebview's own shared-state code, so the test uses the real thing
+
+    state_js = (Path(webview.__file__).parent / "js" / "state.js").read_text(encoding="utf-8")
+    state_js = state_js.replace("'%(state)s'", "'{}'")
+    return (Path(__file__).parent / "fake_pywebview.js").read_text(encoding="utf-8").replace("/*STATE_JS*/", state_js)
+
+
+def click_through(page, shot, problems: list[str], python: bool) -> None:
+    def wait_text(text: str, timeout: float = 30):
+        page.get_by_text(text, exact=False).first.wait_for(timeout=timeout * 1000)
+
+    def expect(cond: bool, what: str):
+        if not cond:
+            problems.append(what)
+            print("  FAIL:", what)
+
+    def add(link: str):
+        page.fill("#url", link)
+        page.press("#url", "Enter")
+        time.sleep(0.2)
+
+    def drag_disc(selector: str, turns: float = 1.2, steps: int = 30):
+        box = page.locator(selector).first.bounding_box()
+        cx, cy, r = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, box["width"] * 0.36
+        import math
+        page.mouse.move(cx + r, cy)
+        page.mouse.down()
+        for i in range(1, steps + 1):
+            a = 2 * math.pi * turns * i / steps
+            page.mouse.move(cx + r * math.cos(a), cy + r * math.sin(a))
+            time.sleep(0.012)
+        for i in range(steps, 0, -1):  # and back again: backwards
+            a = 2 * math.pi * turns * i / steps
+            page.mouse.move(cx + r * math.cos(a), cy + r * math.sin(a))
+            time.sleep(0.012)
+        page.mouse.up()
+
+    def rotation(selector: str) -> str:
+        return page.evaluate(f"() => document.querySelector({json.dumps(selector)}).style.transform")
+
+    # First run
+    wait_text("Welcome to BurnIT")
+    shot("01-setup")
+    wait_text("All set", 60)
+    page.click("text=Continue to library")
+    wait_text("Previously burnt")
+    expect(page.locator(".disc-card").count() == 4, "library shows the 4 seeded discs")
+    expect(page.locator("[data-action=editDisc]").count() == 1, "the library offers Edit a disc")
+    page.mouse.click(5, 300)  # a first click lets the page make sound
+
+    # The hero disc speeds up on hover and coasts back down, rather than jumping
+    before = rotation("[data-spin=hero]")
+    page.hover(".hero h1")
+    time.sleep(0.6)
+    page.mouse.move(5, 5)
+    time.sleep(0.2)
+    expect(rotation("[data-spin=hero]") != before, "the hero disc turns")
+    shot("02-library")
+
+    # Holding and spinning a shelf disc scratches it instead of opening it
+    drag_disc(".disc-card [data-spin=shelf]")
+    time.sleep(0.3)
+    expect(page.locator(".shelf").count() == 1, "scratching a library disc doesn't open it")
+
+    # Opening a library disc downloads nothing until you burn
+    page.locator(".disc-card").first.click()
+    wait_text("Music URLs")
+    time.sleep(0.6)
+    chips = page.locator(".track .chip").all_inner_texts()
+    expect(chips and all("when you burn" in c for c in chips), f"reopened tracks wait to download ({chips[:3]})")
+    page.click("[data-nav=library]")
+    page.click("[data-action=newDisc]")
+    wait_text("Music URLs")
+    expect(page.locator(".track").count() == 0, "starting a new disc clears the list")
+
+    # Fill a disc: a normal link, one that fails once, a private video, a playlist, a blocked one
+    for link in ["https://www.youtube.com/watch?v=abc123", "https://youtu.be/flaky1",
+                 "https://www.youtube.com/watch?v=private9", "https://www.youtube.com/playlist?list=PL1",
+                 "https://www.youtube.com/watch?v=region7"]:
+        add(link)
+    add("not a link")
+    expect(page.inner_text("[data-bind=addError]").strip() != "", "a bad link shows an error")
+    add("https://youtu.be/abc123")
+    expect("already" in page.inner_text("[data-bind=addError]").lower(), "the same video by another link is refused")
+    page.fill("#url", "")
+    page.evaluate("""() => {  // paste anywhere, and drop a link on the window
+        const dt = new DataTransfer(); dt.setData('text/plain', 'https://youtu.be/pasted01');
+        document.body.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true}));
+        const dd = new DataTransfer(); dd.setData('text/uri-list', 'https://youtu.be/dropped01');
+        document.body.dispatchEvent(new DragEvent('drop', {dataTransfer: dd, bubbles: true}));
+    }""")
+    page.fill("#disc-name", "Road trip '26 <b>bold</b>")
+    page.press("#disc-name", "Enter")
+    time.sleep(0.8)
+    shot("03-burn-filling")
+    page.wait_for_function("() => document.querySelectorAll('.track').length === 9", timeout=20000)
+    page.wait_for_function("() => !document.body.innerText.match(/Downloading|Queued|Reading/)", timeout=60000)
+    expect(page.locator(".track b").count() == 0, "titles and names are shown as text, not HTML")
+
+    # Listen to a downloaded song, then stop it
+    page.locator("button.badge.play").first.click()
+    time.sleep(0.5)
+    expect(page.locator("button.badge.play.on").count() == 1, "a ready track can be played")
+    shot("04-burn-listening")
+    page.locator("button.badge.play.on").first.click()
+    time.sleep(0.2)
+    expect(page.locator("button.badge.play.on").count() == 0, "clicking again stops it")
+
+    # Rename a track
+    page.locator(".track [data-action=rename]").first.click()
+    page.wait_for_selector("[data-input=trackTitle]")
+    page.fill("[data-input=trackTitle]", "Our song")
+    page.press("[data-input=trackTitle]", "Enter")
+    page.wait_for_function("() => [...document.querySelectorAll('.track .title')].some(e => e.textContent === 'Our song')", timeout=5000)
+
+    # Scratch the capacity disc
+    drag_disc("[data-spin=capacity]")
+
+    # Over capacity: audio CD vs MP3 CD
+    page.click("[data-mode=mp3]")
+    time.sleep(0.4)
+    expect("MP3" in page.inner_text("[data-bind=cap]"), "switching to MP3 CD changes the capacity")
+    page.click("[data-mode=audio]")
+    time.sleep(0.4)
+
+    # Burn with problems -> the problems screen
+    page.click("[data-action=burn]")
+    wait_text("didn’t download")
+    shot("05-problems")
+    page.click("[data-action=retry]")
+    page.click("[data-action=findAnother]")
+    page.locator(".problem:not(.fixed) [data-action=remove]").first.click()
+    wait_text("All sorted", 40)
+
+    # The demo drive has a music CD in it, so it asks for a blank one
+    page.click("[data-action=burnWithout]")
+    wait_text("Pop in a blank CD-R")
+    expect("isn’t blank" in page.inner_text("[data-bind=status]").lower(), "a used disc is called out")
+    shot("06-no-disc")
+    page.click("[data-action=continueBurn]")
+    page.wait_for_selector("text=Laser on", timeout=40000)
+    time.sleep(0.5)
+    shot("07-burning")
+    page.click("[data-action=cancelAsk]")
+    page.click("[data-action=cancelYes]")
+    wait_text("Music URLs")
+    toast = page.inner_text("#toast")
+    expect("stopped" in toast.lower() or "cancel" in toast.lower(), "cancelling says what happened")
+    page.click("[data-action=burn]")  # the last disc is ruined, so it asks for a new one
+    wait_text("Pop in a blank CD-R")
+    page.click("[data-action=continueBurn]")
+    wait_text("is ready", 90)
+    time.sleep(0.8)
+    shot("08-done")
+    drag_disc("[data-spin=done]")
+    page.click("text=Back to library")
+    wait_text("Previously burnt")
+    expect(page.locator(".disc-card").count() == 5, "the new disc is on the shelf")
+
+    # Edit the disc that's still in the drive
+    page.click("[data-action=editDisc]")
+    wait_text("Edit disc", 30)
+    expect("Road trip" in page.inner_text("[data-region=origin]"), "the disc is recognised from the library")
+    page.wait_for_function("() => !document.body.innerText.match(/Copying from CD|Waiting to copy/)", timeout=60000)
+    shot("09-edit-disc")
+    count = page.locator(".track").count()
+    expect(count == 8, f"editing reads back every track ({count})")
+    page.locator(".track [data-action=remove]").first.click()
+    time.sleep(0.4)
+    page.click("[data-action=burn]")
+    wait_text("Pop in a blank CD-R")
+    page.click("[data-action=continueBurn]")
+    wait_text("is ready", 90)
+    page.click("text=Back to library")
+    wait_text("Previously burnt")
+
+    # Settings, then a failed burn
+    page.click("[data-nav=settings]")
+    wait_text("Demo engine")
+    page.click("[data-bind=\"pick_accent__#D6246E\"]")
+    page.locator("label.switch-row:has-text('Make burns fail') input").check()
+    time.sleep(0.4)
+    shot("10-settings")
+    page.click("[data-nav=library]")
+    page.locator(".disc-card").first.click()  # burn the new disc again from the library
+    wait_text("Music URLs")
+    page.click("[data-action=burn]")
+    wait_text("Pop in a blank CD-R")
+    page.click("[data-action=continueBurn]")
+    wait_text("That disc didn’t make it", 90)
+    time.sleep(0.6)
+    shot("11-burn-failed")
+    page.click("[data-action=retryBurn]")
+    wait_text("Pop in a blank CD-R")
+
+    accent = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
+    expect(accent.lower() == "#d6246e", f"the accent colour applies (got {accent})")
+    safe = page.evaluate("() => { const d = document.createElement('div'); d.innerHTML = BurnIT.esc('<img src=x onerror=alert(1)>'); return d.children.length === 0; }")
+    expect(safe, "escaping turns HTML into text")
+    state = page.evaluate("() => document.documentElement.getAttribute('data-backend')")
+    expect(state == ("pywebview" if python else "mock"), f"the page used the {state} backend")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--backend", choices=["python", "preview"], default="python")
+    parser.add_argument("--chrome", help="path to a Chrome or Chromium to use")
+    parser.add_argument("--shots", help="folder for screenshots")
+    parser.add_argument("--pace", type=float, default=0.15, help="demo engine speed (python backend)")
+    args = parser.parse_args()
+
+    from playwright.sync_api import sync_playwright
+
+    python = args.backend == "python"
+    problems: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create(data=Path(tmp), demo=True, pace=args.pace)
+        if python:
+            Shim(app)
+        url = app.server.url + "/index.html" + ("#app" if python else "")
+        shots = Path(args.shots) if args.shots else None
+        if shots:
+            shots.mkdir(parents=True, exist_ok=True)
+        with sync_playwright() as p:
+            launch = {"args": ["--disable-background-networking", "--disable-sync", "--no-first-run",
+                               "--disable-component-update", "--disable-default-apps", "--autoplay-policy=no-user-gesture-required"]}
+            if args.chrome:
+                launch["executable_path"] = args.chrome
+            browser = p.chromium.launch(**launch)
+            page = browser.new_page(viewport={"width": 1280, "height": 860})
+            page.on("console", lambda m: problems.append(f"console {m.type}: {m.text}") if m.type == "error" else None)
+            page.on("pageerror", lambda e: problems.append(f"page error: {e}"))
+            if python:
+                page.add_init_script(shim_script())
+            page.goto(url)
+
+            def shot(name: str):
+                print(" ", name)
+                if shots:
+                    page.evaluate("window.scrollTo(0, 0)")
+                    time.sleep(0.3)  # let switches and bars finish moving
+                    page.screenshot(path=str(shots / f"{name}.png"), full_page=True)
+
+            print(f"Clicking through with the {args.backend} backend")
+            try:
+                click_through(page, shot, problems, python)
+            except Exception as e:
+                problems.append(f"stopped: {e}")
+                if shots:
+                    page.screenshot(path=str(shots / "error.png"), full_page=True)
+            browser.close()
+        app.controller.shutdown()
+        app.server.stop()
+
+    if problems:
+        print("\nProblems:")
+        for item in problems:
+            print(" -", item)
+        return 1
+    print("\nAll screens worked.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

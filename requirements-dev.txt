@@ -1,0 +1,6 @@
+-r requirements.txt
+pytest
+playwright
+websocket-client
+pyinstaller
+pillow

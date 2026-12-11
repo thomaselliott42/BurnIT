@@ -1,0 +1,77 @@
+"""The local server that gives the window its page and its audio."""
+
+import http.client
+import urllib.error
+import urllib.request
+
+import pytest
+
+from burnit.audio import Ffmpeg
+from burnit.cache import AudioCache
+from burnit.server import AppServer
+
+FFMPEG = Ffmpeg()
+pytestmark = pytest.mark.skipif(not FFMPEG.available, reason="ffmpeg isn't available")
+
+
+@pytest.fixture()
+def server(tmp_path):
+    ui = tmp_path / "ui"
+    (ui / "js").mkdir(parents=True)
+    (ui / "index.html").write_text("<!doctype html><title>BurnIT</title>")
+    (ui / "js" / "app.js").write_text("console.log(1)")
+    (tmp_path / "secret.txt").write_text("not for the page")
+    cache = AudioCache(tmp_path / "audio")
+    FFMPEG.synth(cache.path("song1"), "song", 20)
+    cache.save_meta("song1", {"duration": 20.0})
+    s = AppServer(ui, cache, FFMPEG)
+    s.start()
+    yield s
+    s.stop()
+
+
+def get(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, dict(r.headers), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def test_the_page_and_scripts_come_with_the_right_types(server):
+    status, headers, body = get(server.url + "/index.html")
+    assert status == 200 and headers["Content-Type"].startswith("text/html") and b"BurnIT" in body
+    status, headers, _ = get(server.url + "/js/app.js")
+    assert headers["Content-Type"].startswith("text/javascript")  # worklets refuse anything else
+    assert headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_nothing_outside_the_ui_folder_is_served(server):
+    for path in ("/../secret.txt", "/%2e%2e/secret.txt", "/js/../../secret.txt"):
+        conn = http.client.HTTPConnection("127.0.0.1", int(server.url.rsplit(":", 1)[1]), timeout=10)
+        conn.request("GET", path)
+        response = conn.getresponse()
+        assert response.status in (403, 404) and b"not for the page" not in response.read()
+
+
+def test_audio_needs_the_secret_token(server):
+    assert get(server.url + "/media/wrongtoken/track/song1")[0] == 404
+    assert get(server.url + server.media_base + "/track/nosuchsong")[0] == 404
+    assert get(server.url + server.media_base + "/track/..%2Fsecret")[0] == 404
+
+
+def test_tracks_can_be_seeked(server):
+    status, headers, body = get(server.url + server.media_base + "/track/song1", {"Range": "bytes=0-99"})
+    assert status == 206 and len(body) == 100 and headers["Content-Type"] == "audio/flac"
+    assert body[:4] == b"fLaC"
+
+
+def test_clips_and_snippets_are_wav(server):
+    status, headers, body = get(server.url + server.media_base + "/clip/song1")
+    assert status == 200 and body[:4] == b"RIFF" and server.cache.clip("song1").is_file()
+    assert FFMPEG.duration(server.cache.clip("song1")) == pytest.approx(14.0, abs=0.1)
+    status, headers, body = get(server.url + server.media_base + "/snippet/song1?at=5&len=8")
+    assert status == 200 and body[:4] == b"RIFF"
+    assert len(body) == pytest.approx(8 * 22050 * 2 + 44, abs=200)  # mono, 22 kHz, 8 seconds
+    assert get(server.url + server.media_base + "/snippet/song1?at=nope")[0] == 400

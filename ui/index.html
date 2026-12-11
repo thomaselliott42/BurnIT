@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Only this app's own files may load. 'unsafe-eval' is there because pywebview builds
+     its bridge with new Function(); inline scripts and outside scripts stay blocked. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>BurnIT</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div id="app" class="app">
+  <header class="topbar">
+    <button class="brand" data-nav-home data-action="go" data-to="library" aria-label="BurnIT: go to the library"><span class="brand-disc" aria-hidden="true"></span><span class="word">Burn<b>IT</b></span></button>
+    <nav class="nav" aria-label="Main">
+      <button data-nav="library" data-action="go" data-to="library">Library</button>
+      <button data-nav="burn" data-action="go" data-to="burn">Burn</button>
+    </nav>
+    <div class="top-right">
+      <span class="pill"><span class="dot" id="engine-dot"></span><span id="engine-text">Starting…</span></span>
+      <button class="icon-btn" data-nav="settings" data-action="go" data-to="settings" aria-label="Settings">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+      </button>
+    </div>
+  </header>
+  <main id="screen" class="screen" tabindex="-1"></main>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</div>
+<script src="js/util.js"></script>
+<script src="js/disc.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/spin.js"></script>
+<script src="js/mock.js"></script>
+<script src="js/bridge.js"></script>
+<script src="js/screens.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

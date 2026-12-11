@@ -1,0 +1,8 @@
+pywebview>=6.1
+bottle>=0.12
+imageio-ffmpeg>=0.5
+certifi
+pywin32>=306; sys_platform == "win32"
+PyQt6>=6.5; sys_platform == "linux"
+PyQt6-WebEngine>=6.5; sys_platform == "linux"
+qtpy>=2.4; sys_platform == "linux"

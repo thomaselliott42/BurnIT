@@ -1,0 +1,64 @@
+"""Works out what fits on a disc.
+
+Audio CDs are measured in time: 74 or 80 minutes, at most 99 tracks, and burning
+track-at-once leaves about 2 seconds between tracks. MP3 CDs are measured in
+megabytes, so time depends on the bitrate.
+"""
+
+from __future__ import annotations
+
+from typing import Iterable
+
+from .models import BUSY, ERROR, READY, SAVED, Track
+
+GAP_SECONDS = 2.0
+MAX_AUDIO_TRACKS = 99
+MP3_KBPS = 320
+MP3_BYTES = 700 * 1024 * 1024
+BYTES_PER_SECOND = MP3_KBPS * 1000 / 8
+
+
+def capacity_seconds(mode: str, disc_minutes: int = 80) -> float:
+    if mode == "mp3":
+        return MP3_BYTES / BYTES_PER_SECOND
+    return disc_minutes * 60.0
+
+
+def summarize(tracks: Iterable[Track], mode: str = "audio", disc_minutes: int = 80) -> dict:
+    """Lay the tracks out from the centre of the disc outwards.
+
+    Each counted track gets a slot with its start and end in seconds. Tracks with
+    an error, or whose length isn't known yet, take no space.
+    """
+    tracks = list(tracks)
+    cap = capacity_seconds(mode, disc_minutes)
+    gap = GAP_SECONDS if mode == "audio" else 0.0
+    used = 0.0
+    count = 0
+    slots = []
+    for t in tracks:
+        if t.status == ERROR or t.duration <= 0:
+            continue
+        start = used
+        used += t.duration + gap
+        count += 1
+        fits = used <= cap + 1e-6 and (mode != "audio" or count <= MAX_AUDIO_TRACKS)
+        slots.append({"id": t.id, "start": start, "end": start + t.duration, "fits": fits})
+
+    too_many = mode == "audio" and count > MAX_AUDIO_TRACKS
+    return {
+        "mode": mode,
+        "capacity": cap,
+        "used": used,
+        "left": cap - used,
+        "over": used > cap + 1e-6 or too_many,
+        "too_many": too_many,
+        "count": count,
+        "used_mb": used * BYTES_PER_SECOND / (1024 * 1024),
+        "capacity_mb": MP3_BYTES / (1024 * 1024),
+        "ready": sum(1 for t in tracks if t.status == READY),
+        "waiting": sum(1 for t in tracks if t.status in BUSY),
+        "saved": sum(1 for t in tracks if t.status == SAVED),
+        "failed": sum(1 for t in tracks if t.status == ERROR),
+        "slots": slots,
+    }

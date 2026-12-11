@@ -1,0 +1,604 @@
+/* A pretend backend for opening the screens in an ordinary browser.
+
+   It answers the same commands as burnit/api.py and produces state in the same shape as
+   Controller.snapshot(), with timers instead of real work. It's only for designing and
+   testing the screens: the app itself always talks to Python. The same magic words work
+   as in the Python demo engine: links containing "private", "region" or "flaky", and
+   playlist links (/playlist?list=...). The drive starts with a music CD in it, so
+   "Edit a disc" has something to read. */
+(function (B) {
+  'use strict';
+
+  B.createMock = function () {
+    var SAMPLES = [
+      ['Neon Rain', 'Coastline Arcade', 222], ['Glass Summer', 'Mira Holt', 245], ['Midnight Laundromat', 'The Velvet Tapes', 318],
+      ['Slow Orbit', 'Juniper Lane', 431], ['Backseat Static', 'Polaroid Club', 236], ['Golden Hour Again', 'Sunny Okafor', 267],
+      ['Lighthouse Radio', 'Fern & Fable', 393], ['Cassette Heart', 'Low Tide Social', 288], ['Paper Moons', 'Ada & the Satellites', 362],
+      ['Night Ferry', 'Harbour Lights', 295], ['Velvet Highway', 'Night Bus Choir', 344], ['Static Bloom', 'Kite Season', 342],
+      ['Afterglow Arcade', 'Pixel Harbour', 381], ['Sunday Satellite', 'Willa Grey', 279], ['Tidal Postcard', 'Coastline Arcade', 250]
+    ];
+    var GAP = 2, MAX_TRACKS = 99, MP3_BYTES = 700 * 1024 * 1024, BYTES_PER_SECOND = 320000 / 8;
+    var SPEED = { max: 24, '24': 24, '16': 16, '8': 8 };
+    var CHOICES = { default_mode: ['audio', 'mp3'], disc_minutes: [74, 80], burn_speed: ['max', '24', '16', '8'], accent: ['#2D4BFF', '#7A3CFF', '#D6246E'] };
+    var BUSY = ['resolving', 'queued', 'downloading', 'ripping'];
+
+    var settings = {
+      default_mode: 'audio', disc_minutes: 80, burn_speed: '16', level_volume: true, verify: true, eject: true,
+      auto_start: true, auto_update: true, keep_audio: true, sounds: true, burn_preview: true, animations: true,
+      accent: '#2D4BFF', setup_done: false, demo_no_disc: false, demo_fail_burn: false
+    };
+    var listeners = [];
+    var ids = 1, colorSeq = 0, noticeIds = 1;
+    var audioKeys = {};  // what's "downloaded" in this session
+    var s = {
+      phase: 'setup', burn: null, done: null, failure: null, notice: null, setupComplete: false, toolsBusy: false,
+      media: 'used', inserted: false, burning: [], spans: [], skipFailed: false, attempts: {}, reading: false, lastBurn: null,
+      tools: [
+        { id: 'yt-dlp', name: 'yt-dlp', purpose: 'Downloads the audio from YouTube links', status: 'waiting', progress: 0, version: '', note: '' },
+        { id: 'deno', name: 'Deno', purpose: 'Solves YouTube’s JavaScript checks for yt-dlp', status: 'waiting', progress: 0, version: '', note: '' },
+        { id: 'ffmpeg', name: 'ffmpeg', purpose: 'Turns downloads into CD-quality audio (built in)', status: 'waiting', progress: 0, version: '', note: '' },
+        { id: 'burner', name: 'Disc burning', purpose: 'Writes the CD (pretend, in the preview)', status: 'waiting', progress: 0, version: '', note: '' },
+        { id: 'reader', name: 'Reading discs', purpose: 'Copies music off a CD so you can edit it', status: 'waiting', progress: 0, version: '', note: '' }
+      ]
+    };
+    s.disc = { name: 'Untitled mix', mode: settings.default_mode, tracks: [], origin: null };
+    var library = seedLibrary();
+    var stopBurn = null;
+
+    function hash(text) { var h = 5381; for (var i = 0; i < text.length; i++) { h = ((h * 33) ^ text.charCodeAt(i)) >>> 0; } return h; }
+    function pick(url) { return SAMPLES[hash(url) % SAMPLES.length]; }
+    function ok(extra) { return Object.assign({ ok: true }, extra || {}); }
+    function refuse(message) { return { ok: false, message: message }; }
+    function find(id) { return s.disc.tracks.filter(function (t) { return t.id === id; })[0] || null; }
+    function busy(t) { return BUSY.indexOf(t.status) >= 0; }
+    function videoId(url) {
+      try {
+        var u = new URL(url);
+        if (/youtu\.be$/i.test(u.hostname)) { return u.pathname.replace(/^\//, '').split('/')[0]; }
+        return u.searchParams.get('v') || '';
+      } catch (e) { return ''; }
+    }
+    function safeKey(v) { return String(v || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64); }
+    function isPlaylist(url) {
+      try { var u = new URL(url); return u.searchParams.has('list') && !u.searchParams.has('v') && !/youtu\.be$/i.test(u.hostname); }
+      catch (e) { return false; }
+    }
+    function makeTrack(url) {
+      var v = videoId(url);
+      return { id: 'm' + (ids++), url: url, title: url, artist: '', duration: 0, status: 'resolving', progress: 0,
+               error_kind: '', error: '', color: (colorSeq++) % 8, key: v ? safeKey(v) : '', source: 'youtube', disc_track: 0 };
+    }
+    function apply(t, info) {
+      t.url = info.url; t.title = info.title; t.artist = info.artist; t.duration = info.duration;
+      t.key = info.key || t.key;
+      t.status = 'queued'; t.progress = 0; t.error_kind = ''; t.error = '';
+    }
+    function info(url, index) {
+      var p = index === undefined ? pick(url) : SAMPLES[index];
+      return { url: url, title: p[0], artist: p[1], duration: p[2], key: safeKey(videoId(url)) || 'demo' + (hash(url) % 100000) };
+    }
+    function isYouTube(url) {
+      try {
+        var u = new URL(url), host = u.hostname.toLowerCase();
+        return (u.protocol === 'http:' || u.protocol === 'https:') && (host === 'youtu.be' || host === 'youtube.com' || /\.youtube\.com$/.test(host));
+      } catch (e) { return false; }
+    }
+
+    function seedLibrary() {
+      var shelf = [
+        ['Summer drive mix', '2026-11-14T16:12:00', [1, 3, 0, 2, 6, 4, 9, 7, 10, 5, 8, 14]],
+        ['Gym bangers vol. 2', '2026-11-02T07:40:00', [11, 14, 4, 8, 1, 12, 0, 6, 9, 3, 10, 2]],
+        ['Rainy Sunday', '2026-10-18T11:05:00', [5, 2, 7, 0, 9, 3, 11, 13, 6]],
+        ['Mum’s birthday', '2026-09-30T18:20:00', [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]]
+      ];
+      return shelf.map(function (row, n) {
+        var tracks = row[2].map(function (i) {
+          var key = 'demo' + ('0000' + i).slice(-5);
+          return { url: 'https://www.youtube.com/watch?v=' + key, title: SAMPLES[i][0], artist: SAMPLES[i][1], duration: SAMPLES[i][2],
+                   color: i % 8, key: key, source: 'youtube' };
+        });
+        var total = tracks.reduce(function (a, t) { return a + t.duration + GAP; }, 0);
+        return { id: 'seed' + n, name: row[0], mode: 'audio', burned_at: row[1], total: total, tracks: tracks };
+      });
+    }
+
+    function capacitySeconds(mode) { return mode === 'mp3' ? MP3_BYTES / BYTES_PER_SECOND : settings.disc_minutes * 60; }
+
+    function summarize() {
+      var mode = s.disc.mode, cap = capacitySeconds(mode), gap = mode === 'audio' ? GAP : 0;
+      var used = 0, count = 0, slots = {};
+      s.disc.tracks.forEach(function (t) {
+        if (t.status === 'error' || t.duration <= 0) { return; }
+        var start = used;
+        used += t.duration + gap;
+        count += 1;
+        slots[t.id] = { start: start, end: start + t.duration, fits: used <= cap + 1e-6 && (mode !== 'audio' || count <= MAX_TRACKS) };
+      });
+      var tooMany = mode === 'audio' && count > MAX_TRACKS;
+      return {
+        slots: slots,
+        summary: {
+          mode: mode, capacity: cap, used: used, left: cap - used, over: used > cap + 1e-6 || tooMany, too_many: tooMany,
+          count: count, used_mb: used * BYTES_PER_SECOND / 1048576, capacity_mb: MP3_BYTES / 1048576,
+          ready: s.disc.tracks.filter(function (t) { return t.status === 'ready'; }).length,
+          waiting: s.disc.tracks.filter(busy).length,
+          saved: s.disc.tracks.filter(function (t) { return t.status === 'saved'; }).length,
+          failed: s.disc.tracks.filter(function (t) { return t.status === 'error'; }).length
+        }
+      };
+    }
+
+    function drives() {
+      var media = s.media;
+      if (settings.demo_no_disc && !s.inserted) { media = 'none'; }
+      return [{ id: 'D:', name: 'DVD-RW drive (pretend)', media: media, rewritable: false }];
+    }
+
+    function current() {
+      var w = s.burn ? s.burn.written : 0;
+      for (var i = 0; i < s.spans.length; i++) {
+        if (w < s.spans[i].end) { return { current: i, current_id: s.spans[i].id, current_key: s.spans[i].key }; }
+      }
+      return { current: null, current_id: null, current_key: null };
+    }
+
+    function snapshot() {
+      var lay = summarize();
+      return JSON.parse(JSON.stringify({
+        app: 'BurnIT', version: '0.2.0 (browser preview)', demo: true, platform: 'browser', phase: s.phase,
+        disc: {
+          name: s.disc.name, mode: s.disc.mode, origin: s.disc.origin,
+          tracks: s.disc.tracks.map(function (t) {
+            var slot = lay.slots[t.id];
+            return Object.assign({}, t, { fits: slot ? slot.fits : true, start: slot ? slot.start : null, end: slot ? slot.end : null,
+              has_audio: !!audioKeys[t.key], can_open: isYouTube(t.url) });
+          })
+        },
+        capacity: lay.summary, burn: s.burn ? Object.assign({}, s.burn, current()) : null, done: s.done, failure: s.failure, drives: drives(),
+        library: library.map(function (e) {
+          return { id: e.id, name: e.name, mode: e.mode, burned_at: e.burned_at, total: e.total, count: e.tracks.length,
+                   colors: e.tracks.slice(0, 4).map(function (t) { return t.color; }),
+                   tracks: e.tracks.map(function (t) { return { key: t.key, duration: t.duration, color: t.color, has_audio: !!audioKeys[t.key] }; }) };
+        }),
+        settings: settings, tools: s.tools, setup_complete: s.setupComplete, notice: s.notice, media: '', reading_disc: s.reading,
+        data_folder: 'C:\\Users\\you\\AppData\\Roaming\\BurnIT\\demo'
+      }));
+    }
+
+    function emit() { var snap = snapshot(); listeners.forEach(function (cb) { cb(snap); }); }
+    function notify(text, tone) { s.notice = { id: noticeIds++, text: text, tone: tone || 'info' }; emit(); }
+
+    /* ---------- background jobs ---------- */
+    function fail(id, kind, message) {
+      var t = find(id);
+      if (!t) { return; }
+      t.status = 'error'; t.progress = 0; t.error_kind = kind; t.error = message;
+      emit();
+    }
+
+    function resolve(id, download) {
+      setTimeout(function () {
+        var t = find(id);
+        if (!t) { return; }
+        var low = t.url.toLowerCase();
+        if (low.indexOf('private') >= 0) { fail(id, 'private', 'This video is private, so only its owner can play it.'); return; }
+        if (low.indexOf('region') >= 0) {
+          var p = info(t.url);
+          t.title = p.title; t.artist = p.artist; t.duration = p.duration; t.key = t.key || p.key;
+          fail(id, 'region', 'This upload isn’t available in your country.');
+          return;
+        }
+        var infos = isPlaylist(t.url)
+          ? [0, 1, 2].map(function (i) { return info('https://www.youtube.com/watch?v=demo' + (hash(t.url + i) % 100000)); })
+          : [info(t.url)];
+        apply(t, infos[0]);
+        var known = {}, extra = [];
+        s.disc.tracks.forEach(function (x) { known[x.url] = true; known[x.key] = true; });
+        infos.slice(1).forEach(function (inf) {
+          if (known[inf.url] || known[inf.key]) { return; }
+          known[inf.url] = known[inf.key] = true;
+          var n = makeTrack(inf.url);
+          apply(n, inf);
+          extra.push(n);
+        });
+        var at = s.disc.tracks.indexOf(t) + 1;
+        Array.prototype.splice.apply(s.disc.tracks, [at, 0].concat(extra));
+        emit();
+        [t].concat(extra).forEach(function (x) { queueDownload(x.id); });
+      }, 800);
+    }
+
+    var active = 0, waiting = [];
+    function queueDownload(id) { waiting.push(id); pump(); }
+    function pump() {
+      while (active < 2 && waiting.length) {
+        var t = find(waiting.shift());
+        if (t && t.status === 'queued') { active += 1; download(t.id); }
+      }
+    }
+    function download(id) {
+      var t = find(id);
+      if (audioKeys[t.key]) { t.status = 'ready'; t.progress = 1; active -= 1; emit(); pump(); return; }
+      t.status = 'downloading'; t.progress = 0;
+      var attempt = (s.attempts[t.url] || 0) + 1;
+      s.attempts[t.url] = attempt;
+      emit();
+      var step = 0;
+      var timer = setInterval(function () {
+        var cur = find(id);
+        function stop() { clearInterval(timer); active -= 1; pump(); }
+        if (!cur || cur.status !== 'downloading') { stop(); return; }
+        step += 1;
+        if (cur.url.toLowerCase().indexOf('flaky') >= 0 && attempt === 1 && step === 10) {
+          stop(); fail(id, 'network', 'The connection dropped halfway through the download.'); return;
+        }
+        cur.progress = step / 20;
+        if (step >= 20) { cur.status = 'ready'; cur.progress = 1; audioKeys[cur.key] = true; stop(); }
+        emit();
+      }, 90);
+    }
+
+    function ripAll() {
+      var t = s.disc.tracks.filter(function (x) { return x.source === 'disc' && x.status === 'queued'; })[0];
+      if (!t) { return; }
+      t.status = 'ripping'; t.progress = 0;
+      emit();
+      var step = 0;
+      var timer = setInterval(function () {
+        var cur = find(t.id);
+        if (!cur || cur.status !== 'ripping') { clearInterval(timer); ripAll(); return; }
+        step += 1;
+        cur.progress = step / 12;
+        if (step >= 12) { clearInterval(timer); cur.status = 'ready'; cur.progress = 1; audioKeys[cur.key] = true; emit(); ripAll(); return; }
+        emit();
+      }, 90);
+    }
+
+    function usedUp() { s.media = 'used'; s.inserted = false; }
+    function speedFactor() { return SPEED[settings.burn_speed] || 16; }
+
+    function queueSaved() {
+      s.disc.tracks.forEach(function (t) {
+        if (t.status === 'saved') { t.status = 'queued'; t.progress = 0; queueDownload(t.id); }
+      });
+    }
+
+    function checkDiscAndBegin() {
+      var drive = drives()[0];
+      if (drive.media !== 'blank') { s.phase = 'no_disc'; return 'no_disc'; }
+      s.phase = 'burning';
+      s.burn = { step: 'download', drive: drive.id, speed: settings.burn_speed, written: 0, total: 0, percent: 0, converted: 0, eta: null, started: null };
+      s.spans = [];
+      runBurn();
+      return 'burning';
+    }
+
+    function runBurn() {
+      var timers = [];
+      function later(fn, ms) { timers.push(setTimeout(fn, ms)); }
+      function every(fn, ms) { var t = setInterval(fn, ms); timers.push(t); return t; }
+      function clearAll() { timers.forEach(function (t) { clearTimeout(t); clearInterval(t); }); timers = []; }
+
+      stopBurn = function () {
+        var ruined = s.burn && s.burn.step === 'burn';
+        clearAll();
+        if (ruined) { usedUp(); }
+        s.phase = 'idle'; s.burn = null; s.spans = [];
+        notify(ruined ? 'Burn stopped. That CD-R can’t be used now, so grab a fresh one.' : 'Burn cancelled. The disc wasn’t touched.');
+      };
+
+      queueSaved();
+      var wait = every(function () {
+        var wanted = s.disc.tracks.filter(function (t) { return !(s.skipFailed && t.status === 'error'); });
+        if (wanted.some(function (t) { return t.status === 'error'; })) {
+          clearAll(); s.phase = 'download_problems'; s.burn = null; emit(); return;
+        }
+        if (wanted.some(function (t) { return busy(t) || t.status === 'saved'; })) { return; }
+        clearInterval(wait);
+        var ready = s.disc.tracks.filter(function (t) { return t.status === 'ready'; });
+        var gap = s.disc.mode === 'audio' ? GAP : 0, at = 0;
+        s.spans = ready.map(function (t) { var span = { id: t.id, key: t.key, start: at, end: at + t.duration + gap }; at = span.end; return span; });
+        s.burning = ready.map(function (t) { return t.id; });
+        s.burn.step = 'convert'; s.burn.total = at; emit();
+        var n = 0;
+        var conv = every(function () {
+          n += 1; s.burn.converted = Math.min(ready.length, n); s.burn.percent = Math.round(100 * s.burn.converted / ready.length); emit();
+          if (n >= ready.length) { clearInterval(conv); later(write, 200); }
+        }, 120);
+      }, 250);
+
+      function write() {
+        var total = s.burn.total;
+        Object.assign(s.burn, { step: 'burn', written: 0, percent: 0, started: Date.now(), eta: total / speedFactor(), speed: settings.burn_speed });
+        emit();
+        var step = 0, steps = 220;
+        var t = every(function () {
+          step += 1;
+          var fraction = step / steps, b = s.burn;
+          if (settings.demo_fail_burn && fraction >= 0.43) { clearAll(); usedUp(); failBurn('The drive reported a write error and stopped.'); return; }
+          b.written = total * fraction;
+          b.percent = Math.floor(100 * fraction);
+          var elapsed = (Date.now() - b.started) / 1000;
+          b.eta = b.written > total * 0.02 ? (total - b.written) * elapsed / b.written : (total - b.written) / speedFactor();
+          if (step >= steps) {
+            clearInterval(t); usedUp();
+            b.step = 'finalise'; b.percent = 100;
+            later(finish, 600);
+          }
+          emit();
+        }, 100);
+      }
+
+      function finish() {
+        var b = s.burn, written = s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; });
+        var tracks = written.map(function (t) {
+          return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source };
+        });
+        var entry = { id: 'mock' + Date.now(), name: s.disc.name, mode: s.disc.mode, burned_at: new Date().toISOString(), total: b.total, tracks: tracks };
+        library.unshift(entry);
+        s.lastBurn = tracks;
+        s.done = { id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: b.total, took: (Date.now() - b.started) / 1000,
+                   speed: b.speed, tracks: tracks, colors: tracks.slice(0, 4).map(function (t) { return t.color; }) };
+        s.phase = 'done'; s.burn = null; s.spans = []; stopBurn = null;
+        emit();
+      }
+    }
+
+    function failBurn(message) {
+      var b = s.burn || {}, written = b.written || 0, number = s.spans.length;
+      for (var i = 0; i < s.spans.length; i++) { if (written < s.spans[i].end) { number = i + 1; break; } }
+      s.failure = { percent: b.total ? Math.floor(100 * written / b.total) : 0, track_number: number, written: written, total: b.total || 0,
+                    speed: b.speed, drive: b.drive, message: message, before_burn: false };
+      s.phase = 'burn_failed'; s.burn = null; s.spans = []; stopBurn = null;
+      emit();
+    }
+
+    function runTools(action) {
+      s.toolsBusy = true;
+      var i = 0, step = 0, steps = action === 'install' ? 12 : 5, label = action === 'install' ? 'downloading' : 'updating';
+      var timer = setInterval(function () {
+        var tool = s.tools[i];
+        if (step === 0) { tool.status = label; tool.progress = 0; }
+        step += 1;
+        tool.progress = step / steps;
+        if (step >= steps) { tool.status = 'ready'; tool.progress = 1; tool.version = 'preview'; i += 1; step = 0; }
+        if (i >= s.tools.length) {
+          clearInterval(timer);
+          s.toolsBusy = false;
+          if (action === 'install') {
+            settings.setup_done = true; s.setupComplete = true;
+            if (s.phase === 'setup') { emit(); } else { notify('All set: the download engine is ready.'); }
+          } else {
+            notify('The download engine is up to date.');
+          }
+          return;
+        }
+        emit();
+      }, 90);
+    }
+
+    /* ---------- commands (same names and answers as burnit/api.py) ---------- */
+    var api = {
+      get_state: function () { return snapshot(); },
+
+      add_link: function (url) {
+        url = String(url || '').trim();
+        if (!url) { return refuse('Paste a YouTube link first.'); }
+        if (!isYouTube(url)) { return refuse('That doesn’t look like a YouTube link.'); }
+        if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
+        var v = safeKey(videoId(url));
+        if (s.disc.tracks.some(function (t) { return t.url === url || (v && t.key === v); })) { return refuse('That song is already on this disc.'); }
+        var t = makeTrack(url);
+        s.disc.tracks.push(t);
+        emit();
+        resolve(t.id);
+        return ok({ id: t.id });
+      },
+      remove_track: function (id) {
+        if (s.phase === 'burning') { return refuse('The tracks can’t change while the disc is burning.'); }
+        var t = find(id);
+        if (!t) { return refuse('That track is already gone.'); }
+        s.disc.tracks.splice(s.disc.tracks.indexOf(t), 1);
+        emit();
+        return ok();
+      },
+      move_track: function (id, to) {
+        if (s.phase === 'burning') { return refuse('The tracks can’t change while the disc is burning.'); }
+        var t = find(id);
+        if (!t) { return refuse('That track is already gone.'); }
+        s.disc.tracks.splice(s.disc.tracks.indexOf(t), 1);
+        s.disc.tracks.splice(Math.max(0, Math.min(s.disc.tracks.length, Number(to) || 0)), 0, t);
+        emit();
+        return ok();
+      },
+      rename_track: function (id, title) {
+        title = String(title === null || title === undefined ? '' : title).split(/\s+/).filter(Boolean).join(' ').slice(0, 120);
+        if (!title) { return refuse('Give the track a name.'); }
+        var t = find(id);
+        if (!t) { return refuse('That track is already gone.'); }
+        t.title = title; emit();
+        return ok({ title: title });
+      },
+      open_source: function (id) {
+        var t = find(id);
+        return t && isYouTube(t.url) ? ok() : refuse('This track didn’t come from YouTube.');
+      },
+      retry_track: function (id) {
+        var t = find(id);
+        if (!t || t.status !== 'error') { return refuse('There’s nothing to retry for that track.'); }
+        t.error_kind = ''; t.error = '';
+        if (t.source === 'disc') { t.status = 'queued'; emit(); ripAll(); return ok(); }
+        var known = t.duration > 0;
+        t.status = known ? 'queued' : 'resolving';
+        emit();
+        if (known) { queueDownload(id); } else { resolve(id); }
+        return ok();
+      },
+      find_another: function (id) {
+        var t = find(id);
+        if (!t) { return refuse('That track is already gone.'); }
+        if (t.source === 'disc') { return refuse('This one was copied off a CD, so there’s nothing to search for.'); }
+        if (!t.title || t.title === t.url) { return refuse('There’s no song name to search for, so remove this one instead.'); }
+        var length = t.duration;
+        t.status = 'resolving'; t.error_kind = ''; t.error = '';
+        emit();
+        setTimeout(function () {
+          var cur = find(id);
+          if (!cur) { return; }
+          var key = 'alt' + (hash(cur.title) % 100000);
+          apply(cur, { url: 'https://www.youtube.com/watch?v=' + key, title: cur.title, artist: cur.artist, duration: length + 2, key: key });
+          emit();
+          queueDownload(id);
+        }, 1000);
+        return ok();
+      },
+      show_problems: function () {
+        if (!s.disc.tracks.some(function (t) { return t.status === 'error'; })) { return refuse('Every track is fine.'); }
+        if (s.phase !== 'burning') { s.phase = 'download_problems'; }
+        emit();
+        return ok();
+      },
+      set_mode: function (mode) {
+        if (mode !== 'audio' && mode !== 'mp3') { return refuse('Unknown disc type.'); }
+        if (s.phase === 'burning') { return refuse('The disc type can’t change while burning.'); }
+        s.disc.mode = mode; emit();
+        return ok();
+      },
+      rename_disc: function (name) {
+        name = String(name || '').split(/\s+/).filter(Boolean).join(' ').slice(0, 60) || 'Untitled mix';
+        s.disc.name = name; emit();
+        return ok({ name: name });
+      },
+      new_disc: function () {
+        if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
+        s.disc = { name: 'Untitled mix', mode: settings.default_mode, tracks: [], origin: null };
+        s.phase = 'idle'; s.done = null; s.failure = null;
+        emit();
+        return ok();
+      },
+      open_disc: function (id) {
+        var entry = library.filter(function (e) { return e.id === id; })[0];
+        if (!entry) { return refuse('That disc isn’t in your library any more.'); }
+        if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
+        s.disc = { name: entry.name, mode: entry.mode, tracks: [], origin: null };
+        entry.tracks.forEach(function (item) {
+          if (s.disc.tracks.some(function (t) { return t.url === item.url && item.url; })) { return; }
+          var t = makeTrack(item.url);
+          apply(t, item);
+          t.source = item.source || 'youtube';
+          t.status = audioKeys[t.key] ? 'ready' : 'saved';  // nothing downloads until you burn
+          s.disc.tracks.push(t);
+        });
+        s.phase = 'idle'; s.done = null; s.failure = null;
+        emit();
+        return ok();
+      },
+      edit_disc: function () {
+        if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
+        var d = drives()[0];
+        if (d.media === 'none') { return refuse('Put the CD you want to edit in the drive first.'); }
+        if (d.media === 'blank') { return refuse('That disc is blank, so there’s nothing on it to edit.'); }
+        s.reading = true; emit();
+        return new Promise(function (done) {
+          setTimeout(function () {
+            var last = s.lastBurn;
+            var matched = last ? library[0].name : '';
+            var source = last || [4, 7, 1, 12, 9].map(function (i, n) { return { title: 'Track ' + (n + 1), artist: '', duration: SAMPLES[i][2] }; });
+            var fp = (hash(source.map(function (x) { return Math.round(x.duration); }).join(',')) % 1e8).toString(16);
+            s.disc = { name: matched || 'Edited disc', mode: 'audio', origin: { drive: d.id, drive_name: d.name, matched: matched, tracks: source.length }, tracks: [] };
+            source.forEach(function (x, n) {
+              var t = makeTrack('');
+              t.title = x.title; t.artist = x.artist; t.duration = x.duration; t.source = 'disc'; t.disc_track = n + 1;
+              t.key = 'cd-' + fp + '-' + ('0' + (n + 1)).slice(-2);
+              t.status = audioKeys[t.key] ? 'ready' : 'queued';
+              s.disc.tracks.push(t);
+            });
+            s.phase = 'idle'; s.done = null; s.failure = null; s.reading = false;
+            emit();
+            ripAll();
+            done(ok({ tracks: source.length, matched: matched }));
+          }, 700);
+        });
+      },
+      start_burn: function (skipFailed) {
+        if (s.phase === 'burning') { return refuse('Already burning.'); }
+        var sum = summarize().summary;
+        if (sum.count === 0 && sum.waiting === 0) { return refuse('Add some tracks first.'); }
+        if (sum.over) { return refuse('These tracks are too long for one disc.'); }
+        var step;
+        if (sum.failed && skipFailed !== true) { s.phase = 'download_problems'; step = 'problems'; }
+        else { s.skipFailed = skipFailed === true; queueSaved(); step = checkDiscAndBegin(); }
+        emit();
+        return ok({ step: step });
+      },
+      continue_burn: function () {
+        if (s.phase !== 'no_disc') { return refuse('Nothing is waiting for a disc.'); }
+        s.media = 'blank'; s.inserted = true;
+        var step = checkDiscAndBegin();
+        emit();
+        return ok({ step: step });
+      },
+      erase_and_burn: function () { return refuse('Only a CD-RW can be wiped.'); },
+      refresh_drives: function () { emit(); return ok(); },
+      retry_burn: function (speed) {
+        if (CHOICES.burn_speed.indexOf(speed) >= 0) { settings.burn_speed = speed; }
+        if (s.phase !== 'burn_failed') { return refuse('There’s no failed burn to retry.'); }
+        s.failure = null;
+        var step = checkDiscAndBegin();
+        emit();
+        return ok({ step: step });
+      },
+      cancel_burn: function () {
+        if (s.phase !== 'burning' || !stopBurn) { return refuse('Nothing is burning.'); }
+        var stop = stopBurn; stopBurn = null; stop();
+        return ok();
+      },
+      dismiss: function () {
+        if (['done', 'no_disc', 'download_problems', 'burn_failed'].indexOf(s.phase) >= 0) { s.phase = 'idle'; s.done = null; s.failure = null; }
+        emit();
+        return ok();
+      },
+      export_folder: function () {
+        var ready = s.disc.tracks.filter(function (t) { return t.status === 'ready'; }).length;
+        if (!ready) { return refuse('No tracks are ready to save yet.'); }
+        notify('Preview: ' + ready + ' WAV files and a track list would be saved to a folder you pick.');
+        return ok();
+      },
+      finish_setup: function () { if (s.phase === 'setup') { s.phase = 'idle'; } emit(); return ok(); },
+      update_engine: function () {
+        if (s.toolsBusy) { return refuse('The download engine is already updating.'); }
+        runTools('update');
+        return ok();
+      },
+      save_setting: function (key, value) {
+        if (!(key in settings)) { return refuse('Unknown setting: ' + key); }
+        var good = CHOICES[key] ? CHOICES[key].indexOf(value) >= 0 : typeof value === typeof settings[key];
+        if (!good) { return refuse('Bad value for ' + key); }
+        settings[key] = value;
+        if (key === 'default_mode' && !s.disc.tracks.length) { s.disc.mode = value; }
+        emit();
+        return ok();
+      },
+      open_data_folder: function () { notify('Preview: this opens the library folder in the real app.'); return ok(); },
+      clear_cache: function () {
+        var keep = {};
+        s.disc.tracks.forEach(function (t) { keep[t.key] = true; });
+        Object.keys(audioKeys).forEach(function (k) { if (!keep[k]) { delete audioKeys[k]; } });
+        notify('Cleared the downloaded audio. This disc’s tracks were kept.');
+        return ok();
+      }
+    };
+
+    runTools('install');
+
+    return {
+      kind: 'mock',
+      call: function (name) {
+        var args = Array.prototype.slice.call(arguments, 1);
+        if (typeof api[name] !== 'function') { return Promise.reject(new Error('No command called ' + name)); }
+        return Promise.resolve(api[name].apply(null, args));
+      },
+      onState: function (cb) { listeners.push(cb); }
+    };
+  };
+})(window.BurnIT);

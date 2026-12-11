@@ -1,0 +1,767 @@
+/* The screens, from concept A ("Y2K Chrome").
+
+   Each screen has:
+     shell(state, ui)   HTML drawn once when the screen opens (inputs live here, so typing
+                        isn't interrupted by updates)
+     regions[name]      HTML for <... data-region="name">, redrawn when it changes
+     binds[name]        small updates for <... data-bind="name">: text, value, style, etc.
+   Anything that came from outside goes through esc(). */
+(function (B) {
+  'use strict';
+
+  var esc = B.esc, fmt = B.fmt, I = B.icon;
+  var S = B.screens = {};
+
+  var ERROR_LABEL = {
+    private: 'Private video', region: 'Not in your country', network: 'Download failed',
+    unavailable: 'Unavailable', engine: 'Needs an update', disc: 'Couldn’t copy'
+  };
+  var MEDIA = { blank: 'blank CD-R', none: 'no disc', used: 'disc isn’t blank', wrong: 'not a CD' };
+
+  function stars() {
+    return B.icon.star(28, '#FF4FA3', 'left:6%;top:4%') + B.icon.star(18, '#2D4BFF', 'right:8%;top:14%') +
+      B.icon.star(14, '#FF4FA3', 'right:14%;bottom:6%');
+  }
+
+  function trackNumbers(tracks) {
+    var n = 0, map = {};
+    tracks.forEach(function (t) { if (t.start !== null && t.start !== undefined) { n += 1; map[t.id] = n; } });
+    return map;
+  }
+
+  function chipFor(t) {
+    if (t.status === 'error') { return ['bad', ERROR_LABEL[t.error_kind] || 'Problem']; }
+    if (!t.fits) { return ['bad', 'Won’t fit']; }
+    if (t.status === 'ready') { return ['ok', 'Ready']; }
+    if (t.status === 'saved') { return ['', 'Gets downloaded when you burn']; }
+    if (t.status === 'downloading') { return ['info', 'Downloading ' + Math.round(t.progress * 100) + '%']; }
+    if (t.status === 'ripping') { return ['info', 'Copying from CD ' + Math.round(t.progress * 100) + '%']; }
+    if (t.status === 'queued') { return ['', t.source === 'disc' ? 'Waiting to copy' : 'Queued']; }
+    return ['', 'Reading link…'];
+  }
+
+  function speedLabel(speed) { return speed === 'max' ? 'full speed' : speed + '×'; }
+
+  function capacityFor(mode, state) { return mode === 'mp3' ? 734003200 / 40000 : state.settings.disc_minutes * 60; }
+
+  function capText(state) {
+    var c = state.capacity, audio = c.mode === 'audio';
+    var by = audio ? fmt(c.used - c.capacity) : B.mb(c.used_mb - c.capacity_mb);
+    return {
+      used: audio ? fmt(c.used) : B.mb(c.used_mb),
+      cap: audio ? 'of ' + fmt(c.capacity) + ' on an audio CD' : 'of ' + B.mb(c.capacity_mb) + ' on an MP3 CD',
+      left: c.over ? (c.too_many ? 'Over 99 tracks' : 'Over by ' + by) : (audio ? fmt(c.left) + ' left' : B.mb(c.capacity_mb - c.used_mb) + ' left'),
+      tone: c.over ? 'bad' : 'info',
+      overMsg: c.too_many ? 'Audio CDs hold 99 tracks at most. Remove a few, or switch to MP3 CD.' : 'Too long by ' + by + '. Remove a track or switch to MP3 CD.',
+      summary: B.plural(c.count, 'track') + ' · ' + (audio ? fmt(c.used) + ' with 2 s gaps' : B.mb(c.used_mb) + ' at 320 kbps')
+    };
+  }
+
+  function chip(tone, text, extra) {
+    return '<span class="chip ' + tone + (extra ? ' ' + extra : '') + '">' + text + '</span>';
+  }
+
+  function switchRow(key, title, sub) {
+    return '<label class="switch-row"><span class="t"><span class="row-title">' + title + '</span><span class="row-sub">' + sub + '</span></span>' +
+      '<input class="sw" type="checkbox" role="switch" data-setting="' + key + '" data-bind="set_' + key + '"></label>';
+  }
+
+  /* A track can be listened to once its audio is here. In the browser preview every ready
+     track has made-up audio. */
+  function audible(st, t) { return t.status === 'ready' && (t.has_audio || !st.media); }
+
+  function drive(st) { return st.drives[0] || null; }
+
+  /* ------------------------------------------------------------------ Library */
+  S.library = {
+    title: 'Library', nav: 'library',
+    shell: function () {
+      return '<div class="page">' +
+        '<section class="card hero" aria-labelledby="hero-h">' +
+          '<div class="hero-text">' +
+            '<p class="chip caps pink" data-bind="driveChip"></p>' +
+            '<h1 class="h1-xl" id="hero-h">Burn a new CD</h1>' +
+            '<p class="lede">Paste YouTube links, watch the disc fill up, then burn it. Eighty minutes of whatever you want.</p>' +
+            '<div class="choices">' +
+              '<button class="btn" data-action="go" data-to="burn"><span data-bind="heroLabel"></span>' + I.right + '</button>' +
+              '<button class="btn-ghost" data-action="editDisc" data-bind="editBtn">' + I.pencil + '<span data-bind="editLabel"></span></button>' +
+            '</div>' +
+            '<p class="muted small" data-region="heroNote"></p>' +
+          '</div>' +
+          '<div class="hero-art" aria-hidden="true">' + stars() +
+            '<div class="disc bright hero-disc" data-spin="hero" data-grab><div class="ring-line"></div><div class="hub"></div></div>' +
+          '</div>' +
+        '</section>' +
+        '<section class="stack" aria-labelledby="shelf-h">' +
+          '<div class="section-head"><h2 id="shelf-h">Previously burnt</h2><p class="muted small" data-bind="shelfNote"></p></div>' +
+          '<div data-region="shelf"></div>' +
+        '</section>' +
+      '</div>';
+    },
+    binds: {
+      driveChip: function (st) {
+        var d = drive(st);
+        if (!d) { return { text: 'No CD burner found' }; }
+        if (d.media === 'blank') { return { text: 'Blank CD-R ready · ' + st.settings.disc_minutes + ' min' }; }
+        if (d.media === 'used') { return { text: 'There’s a CD in drive ' + d.id }; }
+        if (d.media === 'wrong') { return { text: 'The disc in ' + d.id + ' isn’t a CD' }; }
+        return { text: 'No disc in drive ' + d.id };
+      },
+      heroLabel: function (st) { return { text: st.disc.tracks.length ? 'Back to ' + st.disc.name : 'Start a new disc' }; },
+      editLabel: function (st, ui) { return { text: st.reading_disc || ui.editing ? 'Reading the disc…' : 'Edit a disc' }; },
+      editBtn: function (st, ui) { return { disabled: !!(st.reading_disc || ui.editing), attrs: { 'aria-busy': String(!!(st.reading_disc || ui.editing)) } }; },
+      shelfNote: function (st) { return { text: st.library.length ? B.plural(st.library.length, 'disc') + ' · click one to burn it again, or hold and spin it' : '' }; }
+    },
+    regions: {
+      heroNote: function (st) {
+        var note = 'Edit a disc reads the CD in your drive, so you can drop songs, add new ones and burn a fresh copy.';
+        if (!st.disc.tracks.length) { return note; }
+        return esc(note) + ' <button class="link-btn" data-action="newDisc">Or start a new disc</button>';
+      },
+      shelf: function (st) {
+        if (!st.library.length) {
+          return '<div class="empty"><strong>Nothing burnt yet</strong><span>Discs you burn show up here, so you can make another copy later.</span></div>';
+        }
+        return '<div class="shelf">' + st.library.map(function (e) {
+          var fill = Math.min(100, Math.round(100 * e.total / capacityFor(e.mode, st)));
+          return '<button class="disc-card" data-action="openDisc" data-id="' + esc(e.id) + '">' +
+            '<span class="spinner" data-spin="shelf" data-grab data-id="' + esc(e.id) + '">' + B.disc.collage(e.colors, null, e.id) + '</span>' +
+            '<span class="col"><span class="name">' + esc(e.name) + '</span>' +
+            '<span class="muted small">' + esc(B.plural(e.count, 'track') + ' · ' + fmt(e.total) + ' · ' + B.date(e.burned_at)) + '</span></span>' +
+            '<span class="fill-bar" aria-hidden="true"><span style="width:' + fill + '%"></span></span></button>';
+        }).join('') + '</div>';
+      }
+    }
+  };
+
+  /* ------------------------------------------------------------------ Burn new CD */
+  function trackRow(st, ui, t, i, count, numbers) {
+    var c = chipFor(t);
+    var error = t.status === 'error';
+    var title = t.title || t.url;
+    var sub = error ? t.error : (t.status === 'resolving' ? 'Reading the link…' : (t.artist || (t.source === 'disc' ? 'From the CD' : t.url)));
+    var playing = ui.playing === t.id;
+    var canPlay = audible(st, t);
+    var badgeStyle = 'background:' + (error ? '#FFE4E6;color:#B4232F' : B.color(t.color) + (t.status === 'ready' ? '' : ';opacity:.6'));
+    var bar = (t.status === 'downloading' || t.status === 'ripping')
+      ? '<span class="mini-bar" aria-hidden="true"><span style="width:' + Math.round(t.progress * 100) + '%"></span></span>'
+      : (playing ? '<span class="mini-bar play" aria-hidden="true"><span data-play-bar style="width:0"></span></span>' : '');
+    var id = esc(t.id), name = esc(title);
+    var badge = canPlay
+      ? '<button class="badge play' + (playing ? ' on' : '') + '" style="' + badgeStyle + '" data-action="play" data-id="' + id + '" aria-label="' + (playing ? 'Stop ' : 'Listen to ') + name + '" aria-pressed="' + playing + '">' +
+          '<span class="n">' + (numbers[t.id] || '·') + '</span>' + (playing ? I.pause : I.play) + '</button>'
+      : '<span class="badge" aria-hidden="true" style="' + badgeStyle + '">' + (error ? '!' : (numbers[t.id] || '·')) + '</span>';
+    var titleHtml = ui.renaming === t.id
+      ? '<input class="input title-edit" data-input="trackTitle" data-id="' + id + '" value="' + name + '" maxlength="120" aria-label="Track name" spellcheck="false">'
+      : '<span class="title" title="' + name + '">' + name + '</span>';
+    return '<li class="track' + (t.fits ? '' : ' over') + (playing ? ' current' : '') + '">' + badge +
+      '<span class="text">' + titleHtml + '<span class="sub">' + esc(sub) + '</span>' + bar + '</span>' +
+      '<span class="time">' + (t.duration ? fmt(t.duration) : '—') + '</span>' +
+      chip(c[0], esc(c[1])) +
+      '<span class="tools">' +
+        (error ? '<button class="btn-ghost btn-small" data-action="showProblems">Fix</button>' : '') +
+        '<span class="extra">' +
+          '<button class="icon-btn plain" data-action="rename" data-id="' + id + '" aria-label="Rename ' + name + '">' + I.pencil + '</button>' +
+          (t.can_open ? '<button class="icon-btn plain" data-action="openSource" data-id="' + id + '" aria-label="Watch ' + name + ' on YouTube">' + I.external + '</button>' : '') +
+        '</span>' +
+        '<button class="icon-btn plain" data-action="move" data-id="' + id + '" data-to="' + (i - 1) + '" aria-label="Move ' + name + ' up"' + (i === 0 ? ' disabled' : '') + '>' + I.up + '</button>' +
+        '<button class="icon-btn plain" data-action="move" data-id="' + id + '" data-to="' + (i + 1) + '" aria-label="Move ' + name + ' down"' + (i === count - 1 ? ' disabled' : '') + '>' + I.down + '</button>' +
+        '<button class="icon-btn plain" data-action="remove" data-id="' + id + '" aria-label="Remove ' + name + '">' + I.x + '</button>' +
+      '</span></li>';
+  }
+
+  S.burn = {
+    title: 'Burn new CD', nav: 'burn',
+    shell: function () {
+      return '<div class="page">' +
+        '<div class="title-row"><div class="title-block">' +
+          '<button class="link-back" data-action="go" data-to="library">' + I.left + 'Library</button>' +
+          '<h1 data-bind="pageTitle"></h1></div>' +
+          '<div class="seg" role="group" aria-label="Disc type">' +
+            '<button data-action="setMode" data-mode="audio" data-bind="modeAudio"></button>' +
+            '<button data-action="setMode" data-mode="mp3" data-bind="modeMp3">MP3 CD · 700 MB</button>' +
+          '</div></div>' +
+        '<div data-region="origin"></div>' +
+        '<div class="row">' +
+          '<section class="card side" aria-label="Disc capacity">' +
+            '<div class="field"><label class="label" for="disc-name">Disc name</label>' +
+              '<input id="disc-name" class="input display" data-input="rename" data-bind="discName" maxlength="60" autocomplete="off" spellcheck="false"></div>' +
+            '<div class="disc capacity" aria-hidden="true" data-bind="capDisc" data-spin="capacity" data-grab><div class="layer" data-bind="grooves"></div><div class="hub"></div></div>' +
+            '<div class="readout"><div><span class="big-num" data-bind="used"></span><span class="muted small" data-bind="cap"></span></div>' +
+              '<span class="chip big" data-bind="left"></span></div>' +
+            '<div data-region="overMsg"></div>' +
+            '<p class="muted small">A CD is written from the centre out, so each ring is one track. Outer rings look thinner because every lap out there holds more music. Faint rings aren’t downloaded yet.</p>' +
+            '<p class="muted small tip">' + I.disc + 'Press and drag the disc to scratch through the music.</p>' +
+          '</section>' +
+          '<section class="card grow" aria-labelledby="urls-h">' +
+            '<div class="section-head"><h2 id="urls-h">Music URLs</h2><span class="muted small" data-bind="summary"></span></div>' +
+            '<form class="form-row" data-form="addLink" novalidate>' +
+              '<label class="sr-only" for="url">YouTube link</label>' +
+              '<input id="url" name="url" class="input" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a YouTube link or playlist…">' +
+              '<button class="btn add" type="submit">Add</button>' +
+            '</form>' +
+            '<p class="error-text" role="alert" data-bind="addError"></p>' +
+            '<p class="muted small">Playlist links work too, and every video becomes a track. You can also press Ctrl+V anywhere, or drop a link onto this window. Once a song is downloaded, click its number to listen.</p>' +
+            '<ul class="tracks" data-region="tracks"></ul>' +
+            '<div class="burn-bar">' +
+              '<div class="field"><label class="label" for="drive">Burner</label><select id="drive" class="select" data-region="drives"></select></div>' +
+              '<button class="btn display" data-action="burn" data-bind="burnBtn">' + I.disc + '<span data-bind="burnLabel"></span></button>' +
+            '</div>' +
+          '</section>' +
+        '</div></div>';
+    },
+    binds: {
+      pageTitle: function (st) { return { text: st.disc.origin ? 'Edit disc' : 'Burn new CD' }; },
+      modeAudio: function (st) { return { text: 'Audio CD · ' + st.settings.disc_minutes + ' min', attrs: { 'aria-pressed': String(st.disc.mode === 'audio') } }; },
+      modeMp3: function (st) { return { attrs: { 'aria-pressed': String(st.disc.mode === 'mp3') } }; },
+      discName: function (st) { return { value: st.disc.name }; },
+      capDisc: function (st) { return { toggle: { over: st.capacity.over } }; },
+      grooves: function (st) {
+        return { style: { background: B.disc.grooves(B.disc.segmentsFor(st.disc.tracks, { paleUnlessReady: true }), st.capacity.capacity) } };
+      },
+      used: function (st) { return { text: capText(st).used }; },
+      cap: function (st) { return { text: capText(st).cap }; },
+      left: function (st) { var c = capText(st); return { text: c.left, attrs: { class: 'chip big ' + c.tone } }; },
+      summary: function (st) { return { text: capText(st).summary }; },
+      addError: function (st, ui) { return { text: ui.addError || '' }; },
+      burnBtn: function (st) {
+        var c = st.capacity;
+        return { disabled: c.over || (c.count === 0 && c.waiting === 0 && c.failed === 0) };
+      },
+      burnLabel: function (st) { return { text: st.capacity.over ? 'Too long to burn' : 'Burn CD' }; }
+    },
+    regions: {
+      origin: function (st) {
+        var o = st.disc.origin;
+        if (!o) { return ''; }
+        var copying = st.disc.tracks.filter(function (t) { return t.source === 'disc' && (t.status === 'ripping' || t.status === 'queued'); }).length;
+        var head = o.matched ? 'This is “' + o.matched + '” from your library' : 'Read from the CD in drive ' + o.drive;
+        var sub = copying
+          ? 'Copying ' + B.plural(copying, 'track') + ' off the disc. Leave it in until that’s done.'
+          : 'Everything’s copied. Make your changes, then swap in a blank CD-R and burn the new version.';
+        if (!o.matched) { sub += ' CDs don’t store song names, so click a pencil to name a track.'; }
+        return '<div class="banner info-banner"><span class="tile info" aria-hidden="true">' + I.disc + '</span>' +
+          '<span class="t2"><span class="row-title" style="font-size:15px">' + esc(head) + '</span><span class="small">' + esc(sub) + '</span></span></div>';
+      },
+      overMsg: function (st) { return st.capacity.over ? '<p class="alert" role="status">' + esc(capText(st).overMsg) + '</p>' : ''; },
+      tracks: function (st, ui) {
+        var tracks = st.disc.tracks;
+        if (!tracks.length) { return '<li class="empty-row">No tracks yet. Paste a YouTube link above and the disc starts filling up.</li>'; }
+        var numbers = trackNumbers(tracks);
+        return tracks.map(function (t, i) { return trackRow(st, ui, t, i, tracks.length, numbers); }).join('');
+      },
+      drives: function (st) {
+        if (!st.drives.length) { return '<option>No CD burner found</option>'; }
+        return st.drives.map(function (d) {
+          return '<option value="' + esc(d.id) + '">' + esc(d.name + ' · ' + (MEDIA[d.media] || d.media)) + '</option>';
+        }).join('');
+      }
+    }
+  };
+
+  /* ------------------------------------------------------------------ Burning */
+  var STEPS = [['download', 'Download'], ['convert', 'Convert'], ['burn', 'Burn'], ['finalise', 'Finalise']];
+
+  function burnInfo(st) {
+    var b = st.burn || { step: 'download', written: 0, total: 0, percent: 0, eta: null, speed: st.settings.burn_speed, converted: 0 };
+    var name = st.disc.name;
+    var count = st.disc.tracks.filter(function (t) { return t.status !== 'error'; }).length;
+    var text = {
+      erase: ['Wiping', 'warn', 'Wiping the CD-RW', 'Clearing the old music off, so the new version can go on. This takes a minute or two.'],
+      download: ['Getting ready', 'info', 'Getting the tracks ready', 'A few downloads are still finishing. Burning starts as soon as they’re done.'],
+      convert: ['Getting ready', 'info', 'Preparing the audio', (st.settings.level_volume ? 'Evening out the volume and t' : 'T') + 'urning the songs into CD audio: ' + (b.converted || 0) + ' of ' + count + ' done.'],
+      burn: ['Laser on · ' + speedLabel(b.speed), 'pink', 'Burning “' + name + '”', 'Keep your computer awake and leave the tray shut. Sleep or logging off mid-burn ruins the disc.'],
+      finalise: ['Finalising', 'pink', 'Finishing the disc', 'Closing the disc so it plays in any CD player, car stereos included.']
+    }[b.step] || ['', 'info', '', ''];
+    return { b: b, chip: text[0], tone: text[1], headline: text[2], subline: text[3] };
+  }
+
+  S.burning = {
+    title: 'Burning', nav: 'burn',
+    shell: function () {
+      return '<div class="page">' +
+        '<div class="title-row"><div class="title-block" style="flex:1 1 520px">' +
+          '<p data-bind="chip"></p><h1 data-bind="headline"></h1><p class="lede" data-bind="subline"></p></div>' +
+          '<ol class="steps" aria-label="Burn steps" data-region="steps"></ol></div>' +
+        '<div class="row">' +
+          '<section class="card side" aria-label="Burn progress" style="padding:32px;gap:22px">' +
+            '<div class="burn-disc" aria-hidden="true">' +
+              '<div class="disc" data-spin="burning"><div class="layer" data-bind="grooves"></div><div class="hub"></div></div>' +
+              '<span class="laser" data-bind="laser"></span></div>' +
+            '<p class="muted small center" data-bind="laserNote"></p>' +
+            '<div class="readout"><div><span class="big-num" data-bind="pct"></span><span class="muted small" data-bind="eta"></span></div>' +
+              '<span class="chip big info" data-bind="written"></span></div>' +
+            '<div class="progress" role="progressbar" aria-label="Burn progress" aria-valuemin="0" aria-valuemax="100" data-bind="bar"><span data-bind="barFill"></span></div>' +
+            '<div class="burn-bar" style="align-items:center;justify-content:space-between">' +
+              '<label class="check"><input type="checkbox" data-setting="eject" data-bind="set_eject">Eject when done</label>' +
+              '<label class="check"><input type="checkbox" data-setting="burn_preview" data-bind="set_burn_preview">Play each song</label>' +
+              '<div data-region="cancel"></div></div>' +
+          '</section>' +
+          '<section class="card grow" aria-labelledby="writing-h">' +
+            '<div class="section-head"><h2 id="writing-h">Tracks</h2><span class="muted small" data-bind="count"></span></div>' +
+            '<ol class="tracks" data-region="rows"></ol>' +
+          '</section>' +
+        '</div></div>';
+    },
+    binds: {
+      chip: function (st) { var i = burnInfo(st); return { text: i.chip, attrs: { class: 'chip caps ' + i.tone } }; },
+      headline: function (st) { return { text: burnInfo(st).headline }; },
+      subline: function (st) { return { text: burnInfo(st).subline }; },
+      grooves: function (st) {
+        var b = burnInfo(st).b, writing = b.step === 'burn' || b.step === 'finalise';
+        var tracks = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+        var segs = B.disc.segmentsFor(tracks, writing ? { upTo: b.written } : { paleUnlessReady: true });
+        return { style: { background: B.disc.grooves(segs, st.capacity.capacity) } };
+      },
+      laser: function (st) {
+        var b = burnInfo(st).b;
+        return { hidden: b.step !== 'burn', style: { left: B.disc.laserLeft(b.written, st.capacity.capacity).toFixed(2) + '%' } };
+      },
+      laserNote: function (st) {
+        var step = burnInfo(st).b.step;
+        return { text: step === 'burn' ? 'The pink dot is the laser, working its way out from the centre.' : step === 'finalise' ? 'Writing the table of contents.' : step === 'erase' ? 'Wiping from the centre out.' : 'Faint rings are still being got ready.' };
+      },
+      pct: function (st) { return { text: burnInfo(st).b.percent + '%' }; },
+      eta: function (st) {
+        var b = burnInfo(st).b;
+        if (b.step === 'finalise') { return { text: 'Almost done' }; }
+        if (b.step === 'erase') { return { text: 'Wiping…' }; }
+        if (b.step !== 'burn' || b.eta === null) { return { text: b.step === 'convert' ? 'Converting…' : 'Waiting for downloads' }; }
+        return { text: 'About ' + B.fmtWords(b.eta) + ' left' };
+      },
+      written: function (st) { var b = burnInfo(st).b; return { text: fmt(b.written) + ' of ' + fmt(b.total || st.capacity.used) }; },
+      bar: function (st) { return { attrs: { 'aria-valuenow': String(burnInfo(st).b.percent) } }; },
+      barFill: function (st) { return { style: { width: burnInfo(st).b.percent + '%' } }; },
+      count: function (st) {
+        var b = burnInfo(st).b, tracks = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+        if (b.step !== 'burn' && b.step !== 'finalise') {
+          return { text: tracks.filter(function (t) { return t.status === 'ready'; }).length + ' of ' + tracks.length + ' ready' };
+        }
+        return { text: tracks.filter(function (t) { return t.end !== null && t.end <= b.written; }).length + ' of ' + tracks.length + ' written' };
+      }
+    },
+    regions: {
+      steps: function (st) {
+        var b = burnInfo(st).b;
+        var steps = b.step === 'erase' || st.burn && st.burn.erased ? [['erase', 'Wipe']].concat(STEPS) : STEPS;
+        var at = steps.map(function (s) { return s[0]; }).indexOf(b.step);
+        return steps.map(function (s, i) {
+          var cls = i < at ? 'done' : (i === at ? 'current' : '');
+          return '<li class="' + cls + '"' + (i === at ? ' aria-current="step"' : '') + '>' + (i < at ? I.check : '') + s[1] + '</li>';
+        }).join('');
+      },
+      rows: function (st) {
+        var b = burnInfo(st).b, writing = b.step === 'burn' || b.step === 'finalise';
+        var tracks = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+        return tracks.map(function (t, i) {
+          var state, label, pct = 0;
+          if (!writing) {
+            var c = chipFor(t);
+            state = t.status === 'ready' ? 'done' : 'wait';
+            label = [c[0], c[1]];
+          } else if (t.end !== null && b.written >= t.end) {
+            state = 'done'; label = ['ok', 'Written'];
+          } else if (t.start !== null && b.written > t.start) {
+            state = 'current'; pct = Math.floor(100 * (b.written - t.start) / (t.end - t.start)); label = ['info', 'Writing ' + pct + '%'];
+          } else {
+            state = 'wait'; label = ['', 'Waiting'];
+          }
+          var bar = state === 'current' ? '<span class="mini-bar" aria-hidden="true"><span style="width:' + pct + '%"></span></span>' : '';
+          return '<li class="track' + (state === 'current' ? ' current' : '') + '">' +
+            '<span class="badge" aria-hidden="true" style="width:36px;height:36px;font-size:12px;background:' + B.color(t.color) + (state === 'done' ? '' : ';opacity:.45') + '">' +
+              (state === 'current' ? I.note : (i + 1)) + '</span>' +
+            '<span class="text"><span class="title">' + esc(t.title) + '</span>' + bar + '</span>' +
+            '<span class="time">' + fmt(t.duration) + '</span>' + chip(label[0], esc(label[1])) + '</li>';
+        }).join('');
+      },
+      cancel: function (st, ui) {
+        var step = burnInfo(st).b.step;
+        if (step === 'finalise') { return ''; }
+        if (!ui.confirmCancel) { return '<button class="btn-ghost btn-small btn-danger" data-action="cancelAsk">Cancel burn</button>'; }
+        var warning = step === 'burn' ? 'Stop now? This CD-R won’t be usable afterwards.' : 'Stop? The disc hasn’t been touched yet.';
+        return '<div class="confirm" role="alertdialog" aria-label="Stop burning?"><p>' + warning + '</p><div class="btn-row">' +
+          '<button class="btn-ghost btn-small" data-action="cancelNo">Keep burning</button>' +
+          '<button class="btn-ghost btn-small btn-danger" data-action="cancelYes">Stop</button></div></div>';
+      }
+    }
+  };
+
+  /* ------------------------------------------------------------------ Burn complete */
+  function actionRow(tone, icon, title, sub, action, label) {
+    return '<div class="action-row"><span class="tile ' + tone + '" aria-hidden="true">' + icon + '</span>' +
+      '<span class="t2"><span class="row-title" style="font-size:15px">' + title + '</span><span class="muted small">' + sub + '</span></span>' +
+      '<button class="btn-ghost btn-small" data-action="' + action + '">' + label + '</button></div>';
+  }
+
+  S.done = {
+    title: 'Burn complete', nav: 'burn',
+    shell: function (st) {
+      var d = st.done || { name: '', tracks: [], colors: [], total: 0, took: 0, count: 0, speed: '16', mode: 'audio' };
+      var rows = d.tracks.map(function (t, i) {
+        return '<tr><td><span class="badge" style="background:' + B.color(t.color) + '">' + (i + 1) + '</span></td>' +
+          '<th scope="row"><div class="col"><strong>' + esc(t.title) + '</strong><span class="muted small">' + esc(t.artist) + '</span></div></th>' +
+          '<td class="num">' + fmt(t.duration) + '</td></tr>';
+      }).join('');
+      var badges = 'Burnt' + (st.settings.verify ? ' · verified' : '') + (st.settings.eject ? ' · ejected' : '');
+      var stats = B.plural(d.count, 'track') + ', ' + fmt(d.total) + ', burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) +
+        '. It’s saved in your library with this cover, made from ' + (d.count >= 4 ? 'the first four tracks.' : 'its tracks.');
+      return '<div class="page">' +
+        '<section class="card hero" style="gap:48px">' +
+          '<div class="hero-art">' + stars() +
+            '<div class="pop" style="width:300px;height:300px"><div class="spinner" style="width:100%;height:100%" data-spin="done" data-grab>' + B.disc.collage(d.colors, null, d.id) + '</div></div></div>' +
+          '<div class="hero-text" style="gap:16px">' +
+            '<p class="chip caps ok">' + I.check + badges + '</p>' +
+            '<h1 class="h1-xl" style="font-size:48px">' + esc(d.name) + ' is ready</h1>' +
+            '<p class="lede">' + esc(stats) + '</p>' +
+            '<div class="btn-row"><button class="btn" data-action="anotherCopy">' + I.disc + 'Burn another copy</button>' +
+              '<button class="btn-ghost" data-action="finish">Back to library</button></div>' +
+            '<p class="muted small">Grab the cover and spin it to hear what’s on the disc.</p>' +
+          '</div>' +
+        '</section>' +
+        '<div class="row">' +
+          '<section class="card grow" aria-labelledby="ondisc-h"><h2 id="ondisc-h">On this disc</h2>' +
+            '<table class="t"><thead><tr><th scope="col" style="width:9%">#</th><th scope="col" style="width:75%">Track</th><th scope="col" class="num" style="width:16%">Length</th></tr></thead>' +
+            '<tbody>' + rows + '</tbody>' +
+            '<tfoot><tr><td><br></td><th scope="row">Total' + (d.mode === 'audio' ? ', with 2-second gaps' : '') + '</th><td class="num">' + fmt(d.total) + '</td></tr></tfoot></table>' +
+          '</section>' +
+          '<section class="card side" aria-labelledby="extras-h"><h2 id="extras-h">Make it official</h2><div>' +
+            actionRow('pink', I.image, 'Save the cover', 'The collage as an image, to print or share', 'notYet', 'Save') +
+            actionRow('info', I.printer, 'Print a case insert', 'Cover and tracklist that fold into a jewel case', 'notYet', 'Print') +
+            actionRow('ok', I.copy, 'Copy the tracklist', 'Paste it into a message or a post', 'copyTracklist', 'Copy') +
+          '</div></section>' +
+        '</div></div>';
+    }
+  };
+
+  /* ------------------------------------------------------------------ First-run setup */
+  var TOOL_ICON = { 'yt-dlp': I.download, deno: I.code, ffmpeg: I.wave, burner: I.disc, reader: I.folder };
+
+  function checkRow(tool) {
+    var right, busy = tool.status === 'downloading' || tool.status === 'updating';
+    if (tool.status === 'ready') {
+      right = chip('ok', I.check + 'Ready');
+    } else if (busy) {
+      var p = Math.round((tool.progress || 0) * 100);
+      right = chip('info', (tool.status === 'updating' ? 'Updating ' : 'Downloading ') + p + '%') +
+        '<span class="mini-bar" style="width:100%"><span style="width:' + p + '%"></span></span>';
+    } else if (tool.status === 'missing') {
+      right = chip(tool.optional ? 'warn' : 'bad', tool.optional ? 'Optional' : 'Not found');
+    } else if (tool.status === 'error') {
+      right = chip('bad', 'Didn’t download');
+    } else {
+      right = chip('', 'Waiting');
+    }
+    var sub = esc(tool.purpose) + (tool.version && tool.status === 'ready' ? ' · ' + esc(tool.version) : '');
+    var note = tool.note ? '<span class="row-sub note">' + esc(tool.note) + '</span>' : '';
+    return '<li class="' + (busy ? 'busy' : '') + '"><span class="tile plain" aria-hidden="true">' + (TOOL_ICON[tool.id] || I.download) + '</span>' +
+      '<span class="t2"><span class="row-title">' + esc(tool.name) + '</span><span class="row-sub">' + sub + '</span>' + note + '</span>' +
+      '<span class="state">' + right + '</span></li>';
+  }
+
+  S.setup = {
+    title: 'Welcome', nav: null,
+    shell: function () {
+      return '<div class="page narrow"><section class="card hero" style="flex-direction:column;align-items:stretch;gap:28px">' +
+        '<div class="row" style="align-items:center;gap:32px">' +
+          '<div class="hero-art" style="flex:none;padding:0" aria-hidden="true">' + stars() +
+            '<div class="disc bright" data-spin="deco" style="width:168px;height:168px"><div class="hub" style="inset:30%"></div></div></div>' +
+          '<div class="stack" style="flex:1 1 360px;gap:12px"><h1 style="font-size:44px">Welcome to BurnIT</h1>' +
+            '<p class="lede">Before your first CD, BurnIT fetches two free tools it relies on. They go in your user folder, so nothing is installed system-wide and you won’t need an admin password.</p></div>' +
+        '</div>' +
+        '<ul class="checklist" data-region="checks"></ul>' +
+        '<div class="burn-bar" style="align-items:center;justify-content:space-between">' +
+          '<p class="muted small" style="flex:1 1 260px">Takes a minute or two. BurnIT checks for updates every time it starts, because YouTube changes often.</p>' +
+          '<div class="stack" style="align-items:flex-end;gap:8px"><div class="btn-row" data-region="setupButtons"></div>' +
+            '<span class="muted small" data-bind="setupNote"></span></div>' +
+        '</div></section></div>';
+    },
+    binds: {
+      setupNote: function (st) { return { text: st.setup_complete ? 'All set' : 'Setup keeps going in the background' }; }
+    },
+    regions: {
+      checks: function (st) { return st.tools.map(checkRow).join(''); },
+      setupButtons: function (st) {
+        var failed = st.tools.some(function (t) { return t.status === 'error'; });
+        return (failed ? '<button class="btn-ghost" data-action="updateEngine">' + I.refresh + 'Try again</button>' : '') +
+          '<button class="btn" data-action="finishSetup">Continue to library' + I.right + '</button>';
+      }
+    }
+  };
+
+  /* ------------------------------------------------------------------ Settings */
+  S.settings = {
+    title: 'Settings', nav: 'settings',
+    shell: function (st) {
+      var seg = function (key, value, label) {
+        return '<button data-action="setting" data-key="' + key + '" data-value="' + value + '"' + (typeof value === 'number' ? ' data-type="int"' : '') +
+          ' data-bind="pick_' + key + '__' + value + '">' + label + '</button>';
+      };
+      var demo = !st.demo ? '' :
+        '<section class="card demo-card" aria-labelledby="set-demo"><h2 id="set-demo">Demo engine</h2>' +
+          '<p class="muted small">Nothing is really downloaded or burned: songs are little made-up tunes. Links containing <strong>private</strong>, <strong>region</strong> or <strong>flaky</strong> act up on purpose, and a <strong>/playlist?list=</strong> link acts like a playlist.</p>' +
+          '<div class="switch-list">' +
+            switchRow('demo_no_disc', 'Pretend there’s no disc', 'The next burn asks for a blank CD-R first') +
+            switchRow('demo_fail_burn', 'Make burns fail', 'Burns stop at 43%, to show the failure screen') +
+          '</div></section>';
+      return '<div class="page">' +
+        '<div class="title-block"><button class="link-back" data-action="go" data-to="library">' + I.left + 'Library</button><h1>Settings</h1></div>' +
+        '<div class="settings-grid">' +
+          '<section class="card" aria-labelledby="set-discs"><h2 id="set-discs">Discs</h2>' +
+            '<div class="field"><span class="label" id="lbl-type">Default disc type</span><div class="seg sunk" role="group" aria-labelledby="lbl-type" style="align-self:flex-start">' +
+              seg('default_mode', 'audio', 'Audio CD') + seg('default_mode', 'mp3', 'MP3 CD') + '</div></div>' +
+            '<div class="field"><span class="label" id="lbl-len">Blank discs</span><div class="seg sunk" role="group" aria-labelledby="lbl-len" style="align-self:flex-start">' +
+              seg('disc_minutes', 80, '80 min') + seg('disc_minutes', 74, '74 min') + '</div></div>' +
+            '<div class="field"><label class="label" for="speed">Burn speed</label>' +
+              '<select id="speed" class="select" data-setting="burn_speed" data-bind="val_burn_speed">' +
+                '<option value="max">Fastest the drive allows</option><option value="24">24×</option><option value="16">16×</option><option value="8">8×</option>' +
+              '</select><span class="muted small">Slower burns tend to play better in older car stereos.</span></div>' +
+            '<div class="switch-list">' +
+              switchRow('level_volume', 'Even out volume', 'Brings quiet and loud uploads closer together') +
+              switchRow('verify', 'Check the disc after burning', 'Reads it back to catch a bad burn (macOS)') +
+              switchRow('eject', 'Eject when done', 'Pops the tray so you know it’s finished') +
+              switchRow('auto_start', 'Start as soon as a disc goes in', 'When BurnIT is waiting for a blank disc') +
+            '</div></section>' +
+          '<section class="card" aria-labelledby="set-engine"><h2 id="set-engine">Download engine and burning</h2>' +
+            '<div data-region="toolRows"></div>' +
+            '<div data-region="toolStatus"></div>' +
+            '<div class="switch-list">' + switchRow('auto_update', 'Update automatically', 'Checks every time BurnIT starts') + '</div>' +
+            '<div class="btn-row"><button class="btn-ghost btn-small" data-action="updateEngine">Check for updates now</button></div>' +
+          '</section>' +
+          '<section class="card" aria-labelledby="set-lib"><h2 id="set-lib">Library</h2>' +
+            '<div class="field"><span class="label">Library folder</span><div class="form-row">' +
+              '<span class="path">' + esc(st.data_folder || 'Not set') + '</span>' +
+              '<button class="btn-ghost btn-small" data-action="openFolder">Open folder</button></div></div>' +
+            '<div class="switch-list">' + switchRow('keep_audio', 'Keep downloaded audio', 'Burning again is instant and discs can be spun to hear them, but it uses disk space') + '</div>' +
+            '<div class="btn-row"><button class="btn-ghost btn-small btn-danger" data-action="clearCache">Clear downloaded audio</button></div>' +
+          '</section>' +
+          '<section class="card" aria-labelledby="set-look"><h2 id="set-look">Look and sound</h2>' +
+            '<div class="switch-list">' +
+              switchRow('sounds', 'Sound effects', 'Clicks, the tray, the laser and a chime at the end') +
+              switchRow('burn_preview', 'Play each song while it burns', 'A few seconds of the track the laser is on') +
+              switchRow('animations', 'Spinning discs', 'Also stops if your system is set to reduce motion') +
+            '</div>' +
+            '<div class="field"><span class="label" id="lbl-accent">Accent colour</span><div class="swatches" role="group" aria-labelledby="lbl-accent">' +
+              ['#2D4BFF|Electric blue', '#7A3CFF|Violet', '#D6246E|Raspberry'].map(function (pair) {
+                var p = pair.split('|');
+                return '<button class="swatch" style="background:' + p[0] + '" aria-label="' + p[1] + '" data-action="setting" data-key="accent" data-value="' + p[0] + '" data-bind="pick_accent__' + p[0] + '"></button>';
+              }).join('') +
+            '</div></div>' +
+          '</section>' +
+          demo +
+        '</div></div>';
+    },
+    regions: {
+      toolRows: function (st) {
+        return st.tools.map(function (t) {
+          var status = t.status === 'ready' ? chip('ok', I.check + (t.version ? esc(t.version) : 'Ready'))
+            : t.status === 'missing' ? chip(t.optional ? 'warn' : 'bad', t.optional ? 'Optional' : 'Missing')
+            : t.status === 'error' ? chip('bad', 'Didn’t download')
+            : (t.status === 'downloading' || t.status === 'updating') ? chip('info', Math.round((t.progress || 0) * 100) + '%')
+            : chip('', 'Waiting');
+          return '<div class="tool-row"><span class="tile plain" aria-hidden="true">' + (TOOL_ICON[t.id] || I.download) + '</span>' +
+            '<span class="t2"><span class="row-title">' + esc(t.name) + '</span><span class="row-sub">' + esc(t.purpose) + '</span>' +
+            (t.note ? '<span class="row-sub note">' + esc(t.note) + '</span>' : '') + '</span>' + status + '</div>';
+        }).join('');
+      },
+      toolStatus: function (st) {
+        var busy = st.tools.filter(function (t) { return t.status === 'downloading' || t.status === 'updating'; })[0];
+        if (busy) { return '<p class="chip info">' + esc((busy.status === 'updating' ? 'Updating ' : 'Downloading ') + busy.name + ' ' + Math.round(busy.progress * 100) + '%') + '</p>'; }
+        var needed = st.tools.filter(function (t) { return !t.optional && t.id !== 'burner'; });
+        var ready = needed.length && needed.every(function (t) { return t.status === 'ready'; });
+        return ready ? '<p class="chip ok">' + I.check + 'Ready to download</p>' : '<p class="chip warn">Not set up yet</p>';
+      }
+    }
+  };
+
+  /* ------------------------------------------------------------------ No disc */
+  S.nodisc = {
+    title: 'Insert a disc', nav: 'burn',
+    shell: function () {
+      var list = function (tone, icon, title, sub) {
+        return '<li class="action-row" style="padding:4px 0;border:0"><span class="tile ' + tone + '" aria-hidden="true" style="width:36px;height:36px;border-radius:11px">' + icon + '</span>' +
+          '<span class="t2"><span class="row-title" style="font-size:15px">' + title + '</span><span class="row-sub">' + sub + '</span></span></li>';
+      };
+      return '<div class="page">' +
+        '<button class="link-back" data-action="backToTracks">' + I.left + 'Tracks</button>' +
+        '<section class="card hero" style="gap:48px">' +
+          '<div class="hero-art" style="flex:1 1 380px" aria-hidden="true"><div class="drive-art">' +
+            '<div class="tray"><div class="well"></div><div class="ghost"></div><div class="spindle"></div></div>' +
+            '<div class="drive-face"><span class="led"></span><span class="eject"></span></div>' +
+            '<div class="floating"><div class="disc bright" data-spin="deco" style="width:100%;height:100%"><div class="hub"></div></div></div>' +
+            B.icon.star(26, '#FF4FA3', 'right:18px;top:120px') + B.icon.star(16, '#2D4BFF', 'left:6px;top:230px') +
+          '</div></div>' +
+          '<div class="hero-text" style="gap:16px">' +
+            '<p class="chip caps info" role="status" data-bind="status"></p>' +
+            '<h1 style="font-size:44px">Pop in a blank CD-R</h1>' +
+            '<p class="lede" data-bind="lede"></p>' +
+            '<ul class="checklist" style="gap:2px;align-self:stretch">' +
+              list('ok', I.check, 'CD-R, 80 minutes', 'The best choice for car and home stereos') +
+              list('info', I.refresh, 'CD-RW', 'Works too. BurnIT can wipe one that’s been used') +
+              list('bad', I.x, 'DVDs, or CDs that already have music on', 'These can’t become a new audio CD') +
+            '</ul>' +
+            '<div class="switch-list" style="align-self:stretch;border-top:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft)">' +
+              switchRow('auto_start', 'Start as soon as a disc goes in', 'BurnIT checks the drive every few seconds') + '</div>' +
+            '<div class="btn-row" data-region="discButtons"></div>' +
+          '</div>' +
+        '</section></div>';
+    },
+    binds: {
+      status: function (st) {
+        var d = drive(st);
+        var text = !d ? 'No burner found' : d.media === 'used' ? 'That disc isn’t blank' : d.media === 'wrong' ? 'That’s not a CD' : 'Waiting for a disc';
+        return { text: text };
+      },
+      lede: function (st) {
+        var d = drive(st), n = st.disc.tracks.filter(function (t) { return t.status !== 'error'; }).length;
+        if (d && d.media === 'used') {
+          return { text: 'The disc in drive ' + d.id + ' already has something on it. Swap in a blank CD-R' + (d.rewritable ? ', or wipe this CD-RW,' : '') + ' to carry on.' };
+        }
+        if (d && d.media === 'wrong') { return { text: 'DVDs and Blu-rays can’t be audio CDs. Swap in a blank CD-R to carry on.' }; }
+        return { text: 'Your ' + B.plural(n, 'track') + ' ' + (n === 1 ? 'is' : 'are') + ' lined up. Burning starts as soon as there’s a blank disc in drive ' + (d ? d.id : '') + '.' };
+      }
+    },
+    regions: {
+      discButtons: function (st) {
+        var d = drive(st);
+        var wipe = d && d.media === 'used' && d.rewritable
+          ? '<button class="btn-ghost btn-danger" data-action="eraseBurn">' + I.refresh + 'Wipe this CD-RW and burn</button>' : '';
+        return '<button class="btn" data-action="continueBurn">' + I.eject + 'Disc’s in, close the tray</button>' + wipe +
+          '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button>';
+      }
+    }
+  };
+
+  /* ------------------------------------------------------------------ Download problems */
+  function problemRow(t) {
+    var fixed = t.status !== 'error';
+    var why = fixed ? (t.status === 'ready' ? 'Sorted: downloaded and ready.' : 'Working on it…') : t.error;
+    var id = esc(t.id), name = esc(t.title || t.url), actions = '';
+    if (!fixed) {
+      if (t.error_kind === 'network' || t.error_kind === 'engine' || t.error_kind === 'disc') { actions += '<button class="btn btn-small" data-action="retry" data-id="' + id + '">Retry</button>'; }
+      if (t.error_kind === 'engine') { actions += '<button class="btn-ghost btn-small" data-action="updateEngine">Update engine</button>'; }
+      if (t.source !== 'disc' && (t.error_kind === 'region' || t.error_kind === 'unavailable')) { actions += '<button class="btn btn-small" data-action="findAnother" data-id="' + id + '">Find another copy</button>'; }
+      actions += '<button class="btn-ghost btn-small" data-action="remove" data-id="' + id + '" aria-label="Remove ' + name + '">Remove</button>';
+    } else {
+      actions = t.status === 'ready' ? chip('ok', I.check + 'Sorted') : chip('info', esc(chipFor(t)[1]));
+    }
+    return '<li class="problem' + (fixed ? ' fixed' : '') + '">' +
+      '<span class="tile ' + (fixed ? 'ok' : 'bad') + '" aria-hidden="true" style="width:40px;height:40px;border-radius:12px">' + (fixed ? I.check : '<strong>!</strong>') + '</span>' +
+      '<span class="t2"><span class="row-title" style="overflow-wrap:anywhere">' + name + '</span>' +
+        (t.artist ? '<span class="muted small">' + esc(t.artist) + '</span>' : '') +
+        '<span class="why">' + esc(why) + '</span></span>' +
+      '<span class="btn-row" style="flex:none;gap:8px">' + actions + '</span></li>';
+  }
+
+  S.problems = {
+    title: 'Download problems', nav: 'burn',
+    shell: function () {
+      return '<div class="page">' +
+        '<div class="title-block"><button class="link-back" data-action="backToTracks">' + I.left + 'Tracks</button>' +
+          '<h1 data-bind="headline"></h1><p class="lede" role="status" data-bind="subline"></p></div>' +
+        '<div data-region="banner"></div>' +
+        '<div class="row">' +
+          '<section class="card grow" aria-labelledby="fix-h"><h2 id="fix-h">Needs a look</h2><ul class="checklist" data-region="rows"></ul></section>' +
+          '<section class="card side" aria-labelledby="now-h"><h2 id="now-h">If you burn now</h2>' +
+            '<div class="disc capacity" aria-hidden="true" style="max-width:240px"><div class="layer" data-bind="grooves"></div><div class="hub"></div></div>' +
+            '<div class="col" style="align-items:center;text-align:center"><span class="big-num" style="font-size:32px" data-bind="readyTime"></span><span class="muted small" data-bind="readySummary"></span></div>' +
+            '<button class="btn display" data-action="burnWithout" data-bind="burnBtn">' + I.disc + '<span data-bind="burnLabel"></span></button>' +
+            '<button class="btn-ghost" data-action="backToTracks">Back to tracks</button>' +
+            '<p class="muted small">Anything you skip stays in this disc’s list, so you can try it again later.</p>' +
+          '</section></div></div>';
+    },
+    binds: {
+      headline: function (st) {
+        var open = st.disc.tracks.filter(function (t) { return t.status === 'error'; }).length;
+        return { text: open === 0 ? 'All sorted' : B.plural(open, 'track') + ' didn’t download' };
+      },
+      subline: function (st) {
+        var open = st.disc.tracks.filter(function (t) { return t.status === 'error'; }).length;
+        var others = st.disc.tracks.length - open;
+        return { text: open === 0 ? 'Every track is ready. Burn whenever you like.' : 'The other ' + others + (others === 1 ? ' is' : ' are') + ' fine. Fix these, or burn without them.' };
+      },
+      grooves: function (st) {
+        var ok = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+        return { style: { background: B.disc.grooves(B.disc.segmentsFor(ok, { paleUnlessReady: true }), st.capacity.capacity) } };
+      },
+      readyTime: function (st) { return { text: capText(st).used }; },
+      readySummary: function (st) { return { text: B.plural(st.capacity.count, 'track') + ' · ' + capText(st).left + ' on the disc' }; },
+      burnBtn: function (st) { return { disabled: st.capacity.count === 0 && st.capacity.waiting === 0 }; },
+      burnLabel: function (st) {
+        var n = st.disc.tracks.filter(function (t) { return t.status !== 'error'; }).length;
+        return { text: 'Burn ' + B.plural(n, 'track') };
+      }
+    },
+    regions: {
+      banner: function (st) {
+        var open = st.disc.tracks.filter(function (t) { return t.status === 'error'; });
+        var engine = open.some(function (t) { return t.error_kind === 'engine'; });
+        if (open.length < 2 && !engine) { return ''; }
+        return '<div class="banner"><span class="tile" aria-hidden="true" style="background:#fff;color:var(--warn)">' + I.refresh + '</span>' +
+          '<span class="t2"><span class="row-title" style="font-size:15px;color:var(--warn)">Lots of tracks failing at once?</span>' +
+          '<span class="small">YouTube may have changed something. Updating the download engine usually sorts it out.</span></span>' +
+          '<button class="btn-ghost btn-small btn-dark" data-action="updateEngine">Update engine</button></div>';
+      },
+      rows: function (st, ui) {
+        var rows = ui.problemIds.map(function (id) {
+          return st.disc.tracks.filter(function (t) { return t.id === id; })[0];
+        }).filter(Boolean);
+        if (!rows.length) { return '<li class="problem fixed"><span class="why">Nothing left to fix.</span></li>'; }
+        return rows.map(problemRow).join('');
+      }
+    }
+  };
+
+  /* ------------------------------------------------------------------ Burn failed */
+  S.burnfailed = {
+    title: 'Burn failed', nav: 'burn',
+    shell: function (st, ui) {
+      var f = st.failure || { percent: 0, track_number: 1, written: 0, total: 0, speed: '16', drive: 'D:', message: '' };
+      var cap = st.capacity.capacity;
+      var ready = st.disc.tracks.filter(function (t) { return t.status === 'ready'; });
+      var segs = B.disc.segmentsFor(ready, {}).filter(function (s) { return s.start < f.written; }).map(function (s) {
+        return { start: s.start, end: Math.min(s.end, f.written), color: s.color };
+      });
+      var r = B.disc.radius(f.written, cap);
+      var g = B.disc.grooves(segs, cap, ['#E5484D ' + r.toFixed(2) + '% ' + (r + 1.2).toFixed(2) + '%']);
+      var n = st.disc.tracks.filter(function (t) { return t.status !== 'error'; }).length;
+      var radio = function (value, title, sub, tag) {
+        return '<label class="radio-card"><input type="radio" name="retry-speed" value="' + value + '" data-input="retrySpeed"' + (ui.retrySpeed === value ? ' checked' : '') + '>' +
+          '<span class="t2" style="flex:1 1 auto;display:flex;flex-direction:column;gap:2px"><span class="row-title" style="font-size:15px">' + title + '</span><span class="row-sub">' + sub + '</span></span>' +
+          (tag ? chip('ok', tag) : '') + '</label>';
+      };
+      var slowMinutes = Math.max(1, Math.round((f.total || st.capacity.used) / 8 / 60));
+      var before = f.before_burn;
+      return '<div class="page">' +
+        '<button class="link-back" data-action="backToTracks">' + I.left + 'Tracks</button>' +
+        '<section class="card hero" style="gap:48px">' +
+          '<div class="hero-art" style="flex:1 1 340px;padding:24px 0" aria-hidden="true"><div style="position:relative;width:300px;height:300px">' +
+            '<div class="disc" style="position:absolute;inset:0"><div class="layer" style="background:' + g + '"></div><div class="hub"></div></div>' +
+            (before ? '' : '<span class="stop-mark" style="left:' + B.disc.laserLeft(f.written, cap).toFixed(2) + '%">' + I.x + '</span>' +
+            '<span class="coaster" style="left:58%;top:-8%;width:150px;height:150px"></span>' +
+            '<span class="coaster" style="left:61%;top:-5%;width:132px;height:132px;border-width:2px;opacity:.7"></span>' +
+            '<span class="sticker" style="left:-6%;bottom:2%">now a very shiny coaster</span>') +
+          '</div></div>' +
+          '<div class="hero-text" style="gap:16px">' +
+            '<p class="chip caps bad" role="alert">' + (before ? 'Couldn’t get the audio ready' : 'Burn stopped at ' + f.percent + '%') + '</p>' +
+            '<h1 style="font-size:44px">' + (before ? 'The disc wasn’t touched' : 'That disc didn’t make it') + '</h1>' +
+            '<p class="lede">' + esc(before
+              ? 'Something went wrong preparing the audio, before the laser came on, so the CD-R is still blank. ' + f.message
+              : 'The drive stopped writing partway through track ' + f.track_number + ', so this CD-R won’t play. Your music is fine: all ' + B.plural(n, 'track') + ' are still downloaded and ready to go again.') + '</p>' +
+            (before ? '' : '<div class="note-box" style="align-self:stretch"><span class="row-title" style="font-size:15px">What probably happened</span>' +
+              '<span class="row-sub">A cheap or scratched disc, or burning faster than this drive likes. A busy or sleeping computer can interrupt a burn too.</span></div>') +
+            '<fieldset class="fieldset" style="align-self:stretch"><legend>Next time, burn at</legend>' +
+              radio('8', '8×, slower but steadier', 'About ' + slowMinutes + ' minutes for this disc', 'Recommended') +
+              radio('16', '16×, same as last time', 'If you think the disc itself was the problem') +
+            '</fieldset>' +
+            '<div class="btn-row"><button class="btn" data-action="retryBurn">' + I.disc + (before ? 'Try again' : 'Try again with a new disc') + '</button>' +
+              '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button></div>' +
+            '<p class="row-sub">Was it a CD-RW? Those can be wiped and used again.</p>' +
+            '<details style="align-self:stretch;padding-top:12px;border-top:1px solid var(--line-soft)"><summary>Technical details</summary>' +
+              '<p class="muted small" style="margin-top:8px">' + esc('Drive ' + (f.drive || '') + ': ' + (f.message || 'write error') + ' It happened during track ' + f.track_number + ' at ' + speedLabel(f.speed || '16') + '.') + '</p></details>' +
+          '</div>' +
+        '</section></div>';
+    }
+  };
+
+  B.screens.helpers = { capacityFor: capacityFor, audible: audible };
+})(window.BurnIT);
