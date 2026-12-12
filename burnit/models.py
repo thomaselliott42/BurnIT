@@ -28,7 +28,7 @@ def new_id(prefix: str = "t") -> str:
 @dataclass
 class Track:
     id: str
-    url: str                # the YouTube link, or "" for a track copied off a CD
+    url: str                # the YouTube link, or "" for a track copied off a CD or from a file
     title: str = ""
     artist: str = ""
     duration: float = 0.0   # seconds; 0 until the link has been read
@@ -37,9 +37,10 @@ class Track:
     error_kind: str = ""    # private | region | network | unavailable | engine | disc
     error: str = ""         # plain-language message for the screen
     color: int = 0          # palette slot, kept when tracks move around
-    key: str = ""           # name of its audio in the cache: the video id, or cd-<disc>-<nn>
-    source: str = "youtube" # youtube | disc
+    key: str = ""           # name of its audio in the cache: the video id, cd-<disc>-<nn> or f-<hash>
+    source: str = "youtube" # youtube | disc | file
     disc_track: int = 0     # its number on the CD it's copied from (source == "disc")
+    path: str = ""          # the music file on this computer it's copied from (source == "file")
 
     def to_dict(self) -> dict:
         return asdict(self)

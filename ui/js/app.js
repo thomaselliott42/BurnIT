@@ -21,7 +21,8 @@
   var previous = null;
   var ui = {
     screen: 'library', current: null, addError: '', confirmCancel: false, problemIds: [], retrySpeed: '8',
-    lastNotice: 0, toastTimer: null, playing: null, renaming: null, editing: false
+    lastNotice: 0, toastTimer: null, playing: null, renaming: null, editing: false,
+    renamingLib: null, removingLib: null  // the library disc being renamed, or asked about removing
   };
 
   function screenName() { return PHASE_SCREEN[state.phase] || ui.screen; }
@@ -31,7 +32,8 @@
     if (name === 'burning') { ui.confirmCancel = false; }
     if (name === 'burnfailed') { ui.retrySpeed = '8'; }
     if (name === 'problems') { ui.problemIds = []; }
-    if (name !== 'burn') { ui.renaming = null; }
+    if (name !== 'burn') { ui.renaming = null; ui.addError = ''; }
+    if (name !== 'library') { ui.renamingLib = ui.removingLib = null; }
     if (name === 'burning' || name === 'done') { B.listen.stop(); }
   }
 
@@ -45,6 +47,7 @@
       });
     }
     var fresh = name !== ui.current;
+    var keepY = fresh ? null : window.scrollY;
     if (fresh) {
       enter(name);
       if (name === 'problems') {
@@ -58,8 +61,22 @@
       if (!fn) { return; }
       // Never redraw under someone who's typing (renaming a track, say); catch up after.
       if (el.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') { return; }
+      // Nor under a press: the button would be gone before its click lands. Drawn on release.
+      if (el === pressed) { return; }
       var html = fn(state, ui);
-      if (el._html !== html) { el.innerHTML = html; el._html = html; }
+      if (el._html !== html) {
+        var had = el.contains(document.activeElement) ? focusMark(el, document.activeElement) : null;
+        el.innerHTML = html;
+        el._html = html;
+        if (had) { refocus(el, had); }
+      }
+    });
+    // A question that just appeared (remove this disc? cancel the burn?) gets the keyboard.
+    root.querySelectorAll('[role=alertdialog]').forEach(function (dlg) {
+      if (dlg._asked) { return; }
+      dlg._asked = true;
+      var first = dlg.querySelector('button');
+      if (first) { first.focus({ preventScroll: true }); }
     });
     root.querySelectorAll('[data-bind]').forEach(function (el) {
       var spec = bindFor(screen, el.getAttribute('data-bind'));
@@ -67,16 +84,65 @@
     });
     frame(name, screen);
     B.spin.attach(root);
+    // Safari's engine (the Mac app's window) loses the scroll position when the track list,
+    // which sits in a container query, is redrawn: removing a track jumped the page up.
+    // Put it back before anything is drawn.
+    if (keepY !== null && window.scrollY !== keepY) { window.scrollTo(0, keepY); }
+    B.discMusic.update(discSongs(name), state.settings.disc_music && !ui.playing && !reduceMotion());
     if (fresh) {
       // Only after the switches and fields are filled in, so nothing animates into place.
       window.scrollTo(0, 0);
       var heading = root.querySelector('h1');
       if (heading) { heading.setAttribute('tabindex', '-1'); heading.focus({ preventScroll: true }); }
     }
-    if (ui.renaming) {
-      var field = root.querySelector('[data-input="trackTitle"]');
+    if (ui.renaming || ui.renamingLib) {
+      var field = root.querySelector(ui.renaming ? '[data-input="trackTitle"]' : '[data-input="libraryName"]');
       if (field && document.activeElement !== field && !field._focused) { field._focused = true; field.focus(); field.select(); }
     }
+  }
+
+  /* Keyboard focus survives a region being redrawn: the same button (the same action on the
+     same track) gets it back, or its neighbour if that one went (a removed track, say). */
+  var FOCUSABLE = 'button:not([disabled]), input, select, a[href], [tabindex]';
+  function focusMark(region, el) {
+    var all = Array.prototype.slice.call(region.querySelectorAll(FOCUSABLE));
+    var action = el.getAttribute('data-action'), id = el.getAttribute('data-id');
+    var same = all.filter(function (x) { return x.getAttribute('data-action') === action && x.getAttribute('data-id') === id; });
+    return { action: action, id: id, nth: same.indexOf(el), index: all.indexOf(el) };
+  }
+  function refocus(region, mark) {
+    var all = Array.prototype.slice.call(region.querySelectorAll(FOCUSABLE));
+    var same = all.filter(function (x) { return x.getAttribute('data-action') === mark.action && x.getAttribute('data-id') === mark.id; });
+    var el = same[Math.max(0, Math.min(same.length - 1, mark.nth))] || all[Math.min(all.length - 1, mark.index)];
+    if (el) { el.focus({ preventScroll: true }); }
+  }
+
+  /* The region a pointer is pressed in isn't redrawn until it's let go (see render). */
+  var pressed = null;
+  document.addEventListener('pointerdown', function (e) {
+    pressed = e.target && e.target.closest ? e.target.closest('[data-region]') : null;
+  }, true);
+  function released() {
+    if (!pressed) { return; }
+    pressed = null;
+    setTimeout(render, 0);  // after the click has landed
+  }
+  document.addEventListener('pointerup', released, true);
+  document.addEventListener('pointercancel', released, true);
+
+  /* The songs the disc on this screen can play while it turns by itself, in disc order. */
+  function discSongs(name) {
+    var tracks = [];
+    if (name === 'burn') {
+      tracks = state.disc.tracks.filter(function (t) { return t.fits && t.start !== null; });
+    } else if (name === 'done' && state.done) {
+      tracks = state.done.tracks.map(function (x) {
+        var live = state.disc.tracks.filter(function (d) { return d.key === x.key; })[0];
+        return { key: x.key, duration: x.duration, has_audio: live ? live.has_audio : false };
+      });
+    }
+    return tracks.filter(function (t) { return t.key && t.has_audio; })
+      .map(function (t) { return { key: t.key, length: Number(t.duration) || 0 }; });
   }
 
   function bindFor(screen, name) {
@@ -150,7 +216,7 @@
 
   /* ---------- sound that follows the state ---------- */
   function soundtrack(prev, next) {
-    B.audio.configure({ sounds: next.settings.sounds, media: next.media });
+    B.audio.configure({ sounds: next.settings.sounds, spinSound: next.settings.spin_sound, media: next.media });
     var b = next.burn, step = next.phase === 'burning' && b ? b.step : '';
     B.spin.burning = step === 'burn' || step === 'finalise' || step === 'erase';
 
@@ -179,19 +245,27 @@
       return x.status === 'ready' && before[x.id] && before[x.id] !== 'ready' && before[x.id] !== 'saved';
     });
     if (landed && next.phase !== 'burning') { B.sound.play('ready'); }
+    var known = {};
+    prev.disc.tracks.forEach(function (x) { known[x.id] = true; });
+    var arrived = next.disc.tracks.some(function (x) { return !known[x.id] && x.source === 'file'; });
+    if (arrived && ui.droppedAt && Date.now() - ui.droppedAt < 5000) { ui.droppedAt = 0; B.sound.play('pop'); }
     if (ui.playing && !next.disc.tracks.some(function (x) { return x.id === ui.playing; })) { B.listen.stop(); }
   }
 
-  B.listen.onchange(function (id) { ui.playing = id; render(); });
-
-  /* While a track plays, its little progress bar keeps up. */
-  (function tick() {
-    if (ui.playing) {
-      var bar = root.querySelector('[data-play-bar]'), pos = B.listen.position();
-      if (bar && pos && pos.of) { bar.style.width = Math.min(100, 100 * pos.at / pos.of).toFixed(1) + '%'; }
-    }
+  /* While a track plays, its little progress bar keeps up. Nothing runs when nothing plays. */
+  var ticking = false;
+  function tick() {
+    if (!ui.playing) { ticking = false; return; }
+    var bar = root.querySelector('[data-play-bar]'), pos = B.listen.position();
+    if (bar && pos && pos.of) { bar.style.width = Math.min(100, 100 * pos.at / pos.of).toFixed(1) + '%'; }
     requestAnimationFrame(tick);
-  })();
+  }
+
+  B.listen.onchange(function (id) {
+    ui.playing = id;
+    render();
+    if (id && !ticking) { ticking = true; requestAnimationFrame(tick); }
+  });
 
   /* ---------- where the music is on each disc, for scratching ---------- */
   function onTrackAt(tracks, t, gap) {
@@ -216,9 +290,13 @@
   B.spin.source = function (el, dist) {
     if (!state) { return null; }
     var kind = el.getAttribute('data-spin'), r = dist * 100, hit = null;
+    if (r < B.disc.INNER) { return null; }  // the clear middle: no music there, just the spin sound
     if (kind === 'capacity') {
+      // Only songs that will be on the CD: one that runs past the edge is drawn there, but won't be burned.
       var t = B.disc.timeAt(r, state.capacity.capacity);
-      var found = state.disc.tracks.filter(function (x) { return x.start !== null && x.start <= t && t < (x.end || 0) + 2; })[0];
+      var onDisc = state.disc.tracks.filter(function (x) { return x.fits && x.start !== null; });
+      var found = onDisc.filter(function (x) { return x.start <= t && t < x.end; })[0] ||
+        onDisc.filter(function (x) { return x.end <= t && t < x.end + 2; })[0];  // the gap after a song: its end
       if (found) { hit = { track: found, offset: Math.max(0, Math.min(found.duration - 0.5, t - found.start)) }; }
     } else if (kind === 'shelf') {
       var entry = state.library.filter(function (e) { return e.id === el.getAttribute('data-id'); })[0];
@@ -230,11 +308,17 @@
         var live = state.disc.tracks.filter(function (d) { return d.key === x.key; })[0];
         return { key: x.key, duration: x.duration, title: x.title, has_audio: live ? live.has_audio : false };
       });
-      var total = tracks.reduce(function (n, x) { return n + x.duration + 2; }, 0) || 1;
-      hit = onTrackAt(tracks, B.disc.timeAt(r, total), 2);
+      var gap = state.done.mode === 'mp3' ? 0 : 2;
+      var total = tracks.reduce(function (n, x) { return n + (Number(x.duration) || 0) + gap; }, 0) || 1;
+      hit = onTrackAt(tracks, B.disc.timeAt(r, total), gap);
     }
-    if (!hit || !heard(hit.track)) { return null; }  // no music here: the DJ spin sound instead
-    return { key: hit.track.key, at: hit.offset, seed: hit.track.title || hit.track.key };
+    if (!hit) { return null; }  // no music here: the DJ spin sound instead
+    var music = heard(hit.track);
+    // The demo's ready-made library discs have no audio behind them: made-up tunes stand in.
+    var tune = !music && state.demo && kind === 'shelf' && !!hit.track.key;
+    if (!music && !tune) { return null; }
+    return { key: hit.track.key, at: hit.offset, seed: hit.track.title || hit.track.key,
+      length: Number(hit.track.duration) || 0, tune: tune };
   };
 
   /* ---------- talking to Python ---------- */
@@ -276,12 +360,19 @@
 
   function trackById(id) { return state.disc.tracks.filter(function (t) { return t.id === id; })[0]; }
 
+  /* Renaming in place: a track on the Burn screen, or a disc in the library. */
+  var RENAMES = {
+    trackTitle: { flag: 'renaming', command: 'rename_track' },
+    libraryName: { flag: 'renamingLib', command: 'rename_library_disc' }
+  };
+
   function finishRename(input, save) {
+    var kind = RENAMES[input.getAttribute('data-input')];
     var id = input.getAttribute('data-id'), value = input.value;
-    ui.renaming = null;
+    ui[kind.flag] = null;
     input.blur();
     if (save) {
-      send('rename_track', [id, value]).then(function () { render(); });
+      send(kind.command, [id, value]).then(function () { render(); });
     } else {
       render();
     }
@@ -292,17 +383,17 @@
     setMode: function (el) { send('set_mode', [el.getAttribute('data-mode')]); },
     remove: function (el) {
       if (ui.playing === el.getAttribute('data-id')) { B.listen.stop(); }
-      send('remove_track', [el.getAttribute('data-id')]).then(function (r) { if (r.ok) { B.sound.play('snip'); } });
+      return send('remove_track', [el.getAttribute('data-id')]).then(function (r) { if (r.ok) { B.sound.play('snip'); } });
     },
     move: function (el) { send('move_track', [el.getAttribute('data-id'), Number(el.getAttribute('data-to'))]); },
-    burn: function () { send('start_burn', [false]); },
-    burnWithout: function () { send('start_burn', [true]); },
-    showProblems: function () { send('show_problems'); },
-    retry: function (el) { send('retry_track', [el.getAttribute('data-id')]); },
-    findAnother: function (el) { send('find_another', [el.getAttribute('data-id')]); },
-    updateEngine: function () { send('update_engine'); },
+    burn: function () { return send('start_burn', [false]); },
+    burnWithout: function () { return send('start_burn', [true]); },
+    showProblems: function () { return send('show_problems'); },
+    retry: function (el) { return send('retry_track', [el.getAttribute('data-id')]); },
+    findAnother: function (el) { return send('find_another', [el.getAttribute('data-id')]); },
+    updateEngine: function () { return send('update_engine'); },
     openDisc: function (el) {
-      send('open_disc', [el.getAttribute('data-id')]).then(function (r) { if (r.ok) { ui.screen = 'burn'; render(); } });
+      return send('open_disc', [el.getAttribute('data-id')]).then(function (r) { if (r.ok) { ui.screen = 'burn'; render(); } });
     },
     editDisc: function () {
       ui.editing = true;
@@ -321,6 +412,9 @@
       var t = trackById(el.getAttribute('data-id'));
       if (t) { B.listen.toggle(t.id, t.key, t.title, t.duration); }
     },
+    chooseFiles: function () {
+      return send('choose_files').then(function (r) { if (r.ok && r.added) { B.sound.play('pop'); } });
+    },
     openSource: function (el) {
       var t = trackById(el.getAttribute('data-id'));
       if (!t) { return; }
@@ -331,24 +425,31 @@
       ui.renaming = el.getAttribute('data-id');
       render();
     },
-    continueBurn: function () { B.sound.play('thunk'); send('continue_burn'); },
-    eraseBurn: function () { send('erase_and_burn'); },
-    exportFolder: function () { send('export_folder'); },
+    renameLibrary: function (el) { ui.renamingLib = el.getAttribute('data-id'); ui.removingLib = null; render(); },
+    removeLibrary: function (el) { ui.removingLib = el.getAttribute('data-id'); ui.renamingLib = null; render(); },
+    removeLibraryNo: function () { ui.removingLib = null; render(); },
+    removeLibraryYes: function (el) {
+      ui.removingLib = null;
+      return send('remove_library_disc', [el.getAttribute('data-id')]).then(function (r) { if (r.ok) { B.sound.play('snip'); } render(); });
+    },
+    continueBurn: function () { B.sound.play('thunk'); return send('continue_burn'); },
+    eraseBurn: function () { return send('erase_and_burn'); },
+    exportFolder: function () { return send('export_folder'); },
     cancelAsk: function () { ui.confirmCancel = true; render(); },
     cancelNo: function () { ui.confirmCancel = false; render(); },
-    cancelYes: function () { ui.confirmCancel = false; send('cancel_burn'); },
-    retryBurn: function () { send('retry_burn', [ui.retrySpeed]); },
-    backToTracks: function () { ui.screen = 'burn'; send('dismiss').then(render); },
-    anotherCopy: function () { ui.screen = 'burn'; send('dismiss').then(render); },
-    finish: function () { ui.screen = 'library'; send('new_disc').then(render); },
-    newDisc: function () { B.listen.stop(); ui.screen = 'burn'; send('new_disc').then(render); },
-    finishSetup: function () { ui.screen = 'library'; send('finish_setup').then(render); },
+    cancelYes: function () { ui.confirmCancel = false; return send('cancel_burn'); },
+    retryBurn: function () { return send('retry_burn', [ui.retrySpeed]); },
+    backToTracks: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
+    anotherCopy: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
+    finish: function () { ui.screen = 'library'; return send('new_disc').then(render); },
+    newDisc: function () { B.listen.stop(); ui.screen = 'burn'; return send('new_disc').then(render); },
+    finishSetup: function () { ui.screen = 'library'; return send('finish_setup').then(render); },
     setting: function (el) {
       var value = el.getAttribute('data-value');
       send('save_setting', [el.getAttribute('data-key'), el.getAttribute('data-type') === 'int' ? Number(value) : value]);
     },
-    openFolder: function () { send('open_data_folder'); },
-    clearCache: function () { B.listen.stop(); send('clear_cache'); },
+    openFolder: function () { return send('open_data_folder'); },
+    clearCache: function () { B.listen.stop(); return send('clear_cache'); },
     copyTracklist: function () {
       var text = tracklistText();
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -360,7 +461,7 @@
     notYet: function () { toast('That one comes in a later step.'); }
   };
 
-  var QUIET = { play: 1, rename: 1, remove: 1, continueBurn: 1 };  // these make their own sounds
+  var QUIET = { play: 1, rename: 1, remove: 1, continueBurn: 1, renameLibrary: 1, removeLibraryYes: 1 };  // these make their own sounds
 
   /* ---------- events ---------- */
   document.addEventListener('click', function (e) {
@@ -370,9 +471,18 @@
     var fn = actions[name];
     if (!fn) { return; }
     e.preventDefault();
+    // A double-click sends a command once: the second waits until the first has its answer.
+    var key = name + ':' + (el.getAttribute('data-id') || '');
+    if (inFlight[key]) { return; }
     if (!QUIET[name]) { B.sound.play(el.closest('.seg, .swatches') ? 'tick' : 'click'); }
-    fn(el);
+    var result = fn(el);
+    if (result && typeof result.then === 'function') {
+      inFlight[key] = true;
+      var done = function () { delete inFlight[key]; };
+      result.then(done, done);
+    }
   });
+  var inFlight = {};
 
   document.addEventListener('submit', function (e) {
     var form = e.target;
@@ -380,8 +490,13 @@
     e.preventDefault();
     var input = form.querySelector('input');
     var value = input.value.trim();
+    // Enter pressed twice: the first is on its way, or has just added the link and emptied the box.
+    if (value && ui.adding === value) { return; }
+    if (!value && Date.now() - (ui.addedAt || 0) < 1500) { return; }
+    ui.adding = value;
     send('add_link', [value], true).then(function (r) {
-      if (r.ok) { input.value = ''; ui.addError = ''; B.sound.play('pop'); } else { ui.addError = r.message || ''; B.sound.play('error'); }
+      ui.adding = null;
+      if (r.ok) { input.value = ''; ui.addError = ''; ui.addedAt = Date.now(); B.sound.play('pop'); } else { ui.addError = r.message || ''; B.sound.play('error'); }
       render();
     });
   });
@@ -406,14 +521,15 @@
   document.addEventListener('keydown', function (e) {
     var t = e.target, input = t.getAttribute ? t.getAttribute('data-input') : null;
     if (input === 'rename' && e.key === 'Enter') { t.blur(); }
-    if (input === 'trackTitle') {
+    if (RENAMES[input]) {
       if (e.key === 'Enter') { e.preventDefault(); finishRename(t, true); }
       if (e.key === 'Escape') { e.preventDefault(); finishRename(t, false); }
     }
   });
 
   document.addEventListener('focusout', function (e) {
-    if (e.target.getAttribute && e.target.getAttribute('data-input') === 'trackTitle' && ui.renaming) { finishRename(e.target, true); }
+    var kind = e.target.getAttribute ? RENAMES[e.target.getAttribute('data-input')] : null;
+    if (kind && ui[kind.flag]) { finishRename(e.target, true); }
   });
 
   /* Paste a link anywhere (outside a text box) to add it. */
@@ -424,18 +540,43 @@
     if (/https?:\/\//i.test(text)) { e.preventDefault(); addLinks(text); }
   });
 
-  /* Drop a link from the browser onto the window. */
+  /* Drop a link from the browser, or music files from this computer, onto the window. */
+  function dragTypes(e) { return e.dataTransfer ? Array.prototype.slice.call(e.dataTransfer.types) : []; }
   document.addEventListener('dragover', function (e) {
-    var types = e.dataTransfer ? Array.prototype.slice.call(e.dataTransfer.types) : [];
-    if (types.indexOf('text/uri-list') >= 0 || types.indexOf('text/plain') >= 0) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }
+    var types = dragTypes(e);
+    if (types.indexOf('Files') >= 0 || types.indexOf('text/uri-list') >= 0 || types.indexOf('text/plain') >= 0) {
+      e.preventDefault();  // allowed here (and a dropped file never replaces the page)
+      e.dataTransfer.dropEffect = 'copy';
+    }
   });
+  function linksIn(text) {
+    return String(text || '').split('\n').filter(function (line) { return line.charAt(0) !== '#'; }).join(' ')
+      .split(/\s+/).filter(function (x) { return /^https?:\/\//i.test(x); });
+  }
   document.addEventListener('drop', function (e) {
     if (!e.dataTransfer) { return; }
-    var text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
-    if (text) {
+    // A link first: one dragged from a web page can come with its picture as a file too.
+    var links = linksIn(e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain'));
+    if (links.length) {
       e.preventDefault();
-      addLinks(text.split('\n').filter(function (line) { return line.charAt(0) !== '#'; }).join(' '));
+      addLinks(links.join(' '));
+      return;
     }
+    if (dragTypes(e).indexOf('Files') >= 0) {
+      e.preventDefault();  // a dropped file never replaces the page
+      if (!state) { return; }
+      // In the app, Python gets the drop with each file's full path (see main.py), adds them
+      // and says if it can't. The browser preview only has names.
+      if (B.inApp) {
+        if (state.phase !== 'burning') { ui.droppedAt = Date.now(); if (screenName() !== 'burn') { navigate('burn'); } }
+        return;
+      }
+      if (state.phase === 'burning') { toast('Wait for this burn to finish first.', 'error'); return; }
+      if (screenName() !== 'burn') { navigate('burn'); }
+      var names = Array.prototype.map.call(e.dataTransfer.files || [], function (f) { return f.name; });
+      send('drop_files', [names]).then(function (r) { if (r.ok && r.added) { B.sound.play('pop'); } });
+    }
+    // Plain text dropped into a box goes in as usual.
   });
 
   /* ---------- start ---------- */
@@ -457,6 +598,12 @@
     bridge = b;
     document.documentElement.setAttribute('data-backend', b.kind);
     b.onState(receive);
+    // Python stops checking the drives while nobody can see the window.
+    document.addEventListener('visibilitychange', function () {
+      send('window_visible', [!document.hidden], true);
+      render();  // the disc's music pauses while the window is hidden
+    });
+    window.addEventListener('burnit:minimized', function () { render(); });  // (Python knows already)
     return b.call('get_state');
   }).then(function (s) {
     if (!state) { receive(s); }

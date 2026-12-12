@@ -25,6 +25,16 @@ class AudioCache:
         self.folder.mkdir(parents=True, exist_ok=True)
         self.clips = self.folder / "clips"
         self.work = self.folder / "work"
+        self.tidy()
+
+    def tidy(self) -> None:
+        """Half-written files left by a crash or a forced quit. Only one BurnIT runs at a time
+        (see instance.py), so none of these is still being written."""
+        for p in self.folder.glob("*.part"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
 
     def path(self, key: str) -> Path:
         if not valid_key(key):
@@ -80,6 +90,7 @@ class AudioCache:
                 pass
         shutil.rmtree(self.clips, ignore_errors=True)
         shutil.rmtree(self.work, ignore_errors=True)
+        self.tidy()
         return freed
 
     def scratch_dir(self, name: str) -> Path:

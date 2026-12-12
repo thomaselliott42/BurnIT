@@ -18,10 +18,18 @@ MP3_BYTES = 700 * 1024 * 1024
 BYTES_PER_SECOND = MP3_KBPS * 1000 / 8
 
 
+MIN_TRACK_SECONDS = 4.0  # the CD standard's shortest track
+
+
 def capacity_seconds(mode: str, disc_minutes: int = 80) -> float:
     if mode == "mp3":
         return MP3_BYTES / BYTES_PER_SECOND
     return disc_minutes * 60.0
+
+
+def track_length(duration: float, mode: str) -> float:
+    """The room a track takes: on an audio CD a track is at least 4 seconds (shorter ones are padded)."""
+    return max(duration, MIN_TRACK_SECONDS) if mode == "audio" and duration > 0 else duration
 
 
 def summarize(tracks: Iterable[Track], mode: str = "audio", disc_minutes: int = 80) -> dict:
@@ -39,11 +47,11 @@ def summarize(tracks: Iterable[Track], mode: str = "audio", disc_minutes: int = 
     for t in tracks:
         if t.status == ERROR or t.duration <= 0:
             continue
-        start = used
-        used += t.duration + gap
+        start, length = used, track_length(t.duration, mode)
+        used += length + gap
         count += 1
         fits = used <= cap + 1e-6 and (mode != "audio" or count <= MAX_AUDIO_TRACKS)
-        slots.append({"id": t.id, "start": start, "end": start + t.duration, "fits": fits})
+        slots.append({"id": t.id, "start": start, "end": start + length, "fits": fits})
 
     too_many = mode == "audio" and count > MAX_AUDIO_TRACKS
     return {

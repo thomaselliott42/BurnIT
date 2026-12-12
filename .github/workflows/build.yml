@@ -80,9 +80,33 @@ jobs:
           name: BurnIT-${{ matrix.name }}
           path: dist/BurnIT-${{ matrix.name }}.*
 
+  # Clicks through every screen in headless Chrome, against the real Python code (demo engine)
+  # and against the browser preview. One system is enough: the screens are the same everywhere.
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Click through (Python backend)
+        run: python tests/e2e/click_through.py
+
+      - name: Click through (browser preview)
+        run: python tests/e2e/click_through.py --backend preview
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, e2e]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

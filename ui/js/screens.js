@@ -14,7 +14,8 @@
 
   var ERROR_LABEL = {
     private: 'Private video', region: 'Not in your country', network: 'Download failed',
-    unavailable: 'Unavailable', engine: 'Needs an update', disc: 'Couldn’t copy'
+    unavailable: 'Unavailable', engine: 'Needs an update', disc: 'Couldn’t copy',
+    file: 'Can’t read file', missing: 'File not found'
   };
   var MEDIA = { blank: 'blank CD-R', none: 'no disc', used: 'disc isn’t blank', wrong: 'not a CD' };
 
@@ -33,12 +34,16 @@
     if (t.status === 'error') { return ['bad', ERROR_LABEL[t.error_kind] || 'Problem']; }
     if (!t.fits) { return ['bad', 'Won’t fit']; }
     if (t.status === 'ready') { return ['ok', 'Ready']; }
-    if (t.status === 'saved') { return ['', 'Gets downloaded when you burn']; }
-    if (t.status === 'downloading') { return ['info', 'Downloading ' + Math.round(t.progress * 100) + '%']; }
+    var file = t.source === 'file';
+    if (t.status === 'saved') { return ['', file ? 'Gets copied in when you burn' : 'Gets downloaded when you burn']; }
+    if (t.status === 'downloading') { return ['info', (file ? 'Copying ' : 'Downloading ') + Math.round(t.progress * 100) + '%']; }
     if (t.status === 'ripping') { return ['info', 'Copying from CD ' + Math.round(t.progress * 100) + '%']; }
-    if (t.status === 'queued') { return ['', t.source === 'disc' ? 'Waiting to copy' : 'Queued']; }
-    return ['', 'Reading link…'];
+    if (t.status === 'queued') { return ['', t.source === 'disc' || file ? 'Waiting to copy' : 'Queued']; }
+    return ['', file ? 'Reading file…' : 'Reading link…'];
   }
+
+  /* The name of the file a track came from (source 'file'), without its folders. */
+  function fileName(t, st) { return String(t.path || '').split(st && st.platform === 'win32' ? /[\\/]/ : '/').pop(); }
 
   function speedLabel(speed) { return speed === 'max' ? 'full speed' : speed + '×'; }
 
@@ -73,6 +78,30 @@
   function drive(st) { return st.drives[0] || null; }
 
   /* ------------------------------------------------------------------ Library */
+
+  /* One disc on the shelf: click it to burn it again, or rename or remove it from its corner. */
+  function shelfCard(st, ui, e) {
+    var id = esc(e.id), name = esc(e.name);
+    var fill = Math.min(100, Math.round(100 * e.total / capacityFor(e.mode, st)));
+    var spinner = '<span class="spinner" data-spin="shelf" data-grab data-id="' + id + '">' + B.disc.collage(e.colors, null, e.id) + '</span>';
+    var meta = '<span class="muted small">' + esc(B.plural(e.count, 'track') + ' · ' + fmt(e.total) + ' · ' + B.date(e.burned_at)) + '</span>';
+    var bar = '<span class="fill-bar" aria-hidden="true"><span style="width:' + fill + '%"></span></span>';
+    if (ui.renamingLib === e.id) {
+      return '<div class="disc-slot"><div class="disc-card editing">' + spinner +
+        '<span class="col"><input class="input title-edit" data-input="libraryName" data-id="' + id + '" value="' + name + '" maxlength="60" aria-label="Disc name" spellcheck="false">' +
+        meta + '</span>' + bar + '</div></div>';
+    }
+    var corner = ui.removingLib === e.id
+      ? '<div class="confirm disc-confirm" role="alertdialog" aria-label="Remove from your library?"><p>Remove “' + name + '” from your library?</p><div class="btn-row">' +
+          '<button class="btn-ghost btn-small" data-action="removeLibraryNo">Keep it</button>' +
+          '<button class="btn-ghost btn-small btn-danger" data-action="removeLibraryYes" data-id="' + id + '">Remove</button></div></div>'
+      : '<div class="disc-tools">' +
+          '<button class="icon-btn plain" data-action="renameLibrary" data-id="' + id + '" aria-label="Rename ' + name + '">' + I.pencil + '</button>' +
+          '<button class="icon-btn plain" data-action="removeLibrary" data-id="' + id + '" aria-label="Remove ' + name + ' from your library">' + I.x + '</button></div>';
+    return '<div class="disc-slot"><button class="disc-card" data-action="openDisc" data-id="' + id + '">' + spinner +
+      '<span class="col"><span class="name">' + name + '</span>' + meta + '</span>' + bar + '</button>' + corner + '</div>';
+  }
+
   S.library = {
     title: 'Library', nav: 'library',
     shell: function () {
@@ -118,18 +147,11 @@
         if (!st.disc.tracks.length) { return note; }
         return esc(note) + ' <button class="link-btn" data-action="newDisc">Or start a new disc</button>';
       },
-      shelf: function (st) {
+      shelf: function (st, ui) {
         if (!st.library.length) {
           return '<div class="empty"><strong>Nothing burnt yet</strong><span>Discs you burn show up here, so you can make another copy later.</span></div>';
         }
-        return '<div class="shelf">' + st.library.map(function (e) {
-          var fill = Math.min(100, Math.round(100 * e.total / capacityFor(e.mode, st)));
-          return '<button class="disc-card" data-action="openDisc" data-id="' + esc(e.id) + '">' +
-            '<span class="spinner" data-spin="shelf" data-grab data-id="' + esc(e.id) + '">' + B.disc.collage(e.colors, null, e.id) + '</span>' +
-            '<span class="col"><span class="name">' + esc(e.name) + '</span>' +
-            '<span class="muted small">' + esc(B.plural(e.count, 'track') + ' · ' + fmt(e.total) + ' · ' + B.date(e.burned_at)) + '</span></span>' +
-            '<span class="fill-bar" aria-hidden="true"><span style="width:' + fill + '%"></span></span></button>';
-        }).join('') + '</div>';
+        return '<div class="shelf">' + st.library.map(function (e) { return shelfCard(st, ui, e); }).join('') + '</div>';
       }
     }
   };
@@ -139,7 +161,8 @@
     var c = chipFor(t);
     var error = t.status === 'error';
     var title = t.title || t.url;
-    var sub = error ? t.error : (t.status === 'resolving' ? 'Reading the link…' : (t.artist || (t.source === 'disc' ? 'From the CD' : t.url)));
+    var from = t.source === 'disc' ? 'From the CD' : (t.source === 'file' ? fileName(t, st) : t.url);
+    var sub = error ? t.error : (t.status === 'resolving' ? (t.source === 'file' ? fileName(t, st) : 'Reading the link…') : (t.artist || from));
     var playing = ui.playing === t.id;
     var canPlay = audible(st, t);
     var badgeStyle = 'background:' + (error ? '#FFE4E6;color:#B4232F' : B.color(t.color) + (t.status === 'ready' ? '' : ';opacity:.6'));
@@ -199,9 +222,10 @@
               '<label class="sr-only" for="url">YouTube link</label>' +
               '<input id="url" name="url" class="input" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="Paste a YouTube link or playlist…">' +
               '<button class="btn add" type="submit">Add</button>' +
+              '<button class="btn-ghost add-files" type="button" data-action="chooseFiles">' + I.folder + 'Add files</button>' +
             '</form>' +
             '<p class="error-text" role="alert" data-bind="addError"></p>' +
-            '<p class="muted small">Playlist links work too, and every video becomes a track. You can also press Ctrl+V anywhere, or drop a link onto this window. Once a song is downloaded, click its number to listen.</p>' +
+            '<p class="muted small">Playlist links work too, and every video becomes a track. Songs already on this computer work too: click Add files, or drop them (or a whole folder) onto this window. You can also press <span data-bind="pasteKey">Ctrl+V</span> anywhere to paste a link. Once a song is ready, click its number to listen.</p>' +
             '<ul class="tracks" data-region="tracks"></ul>' +
             '<div class="burn-bar">' +
               '<div class="field"><label class="label" for="drive">Burner</label><select id="drive" class="select" data-region="drives"></select></div>' +
@@ -212,6 +236,7 @@
     },
     binds: {
       pageTitle: function (st) { return { text: st.disc.origin ? 'Edit disc' : 'Burn new CD' }; },
+      pasteKey: function (st) { return { text: st.platform === 'darwin' ? '⌘V' : 'Ctrl+V' }; },
       modeAudio: function (st) { return { text: 'Audio CD · ' + st.settings.disc_minutes + ' min', attrs: { 'aria-pressed': String(st.disc.mode === 'audio') } }; },
       modeMp3: function (st) { return { attrs: { 'aria-pressed': String(st.disc.mode === 'mp3') } }; },
       discName: function (st) { return { value: st.disc.name }; },
@@ -246,7 +271,7 @@
       overMsg: function (st) { return st.capacity.over ? '<p class="alert" role="status">' + esc(capText(st).overMsg) + '</p>' : ''; },
       tracks: function (st, ui) {
         var tracks = st.disc.tracks;
-        if (!tracks.length) { return '<li class="empty-row">No tracks yet. Paste a YouTube link above and the disc starts filling up.</li>'; }
+        if (!tracks.length) { return '<li class="empty-row">No tracks yet. Paste a YouTube link above or drop in some music files, and the disc starts filling up.</li>'; }
         var numbers = trackNumbers(tracks);
         return tracks.map(function (t, i) { return trackRow(st, ui, t, i, tracks.length, numbers); }).join('');
       },
@@ -270,7 +295,7 @@
       erase: ['Wiping', 'warn', 'Wiping the CD-RW', 'Clearing the old music off, so the new version can go on. This takes a minute or two.'],
       download: ['Getting ready', 'info', 'Getting the tracks ready', 'A few downloads are still finishing. Burning starts as soon as they’re done.'],
       convert: ['Getting ready', 'info', 'Preparing the audio', (st.settings.level_volume ? 'Evening out the volume and t' : 'T') + 'urning the songs into CD audio: ' + (b.converted || 0) + ' of ' + count + ' done.'],
-      burn: ['Laser on · ' + speedLabel(b.speed), 'pink', 'Burning “' + name + '”', 'Keep your computer awake and leave the tray shut. Sleep or logging off mid-burn ruins the disc.'],
+      burn: ['Laser on · ' + speedLabel(b.speed), 'pink', 'Burning “' + name + '”', 'Leave the tray shut, and don’t log off or close a laptop’s lid until it’s done. Either would ruin the disc.'],
       finalise: ['Finalising', 'pink', 'Finishing the disc', 'Closing the disc so it plays in any CD player, car stereos included.']
     }[b.step] || ['', 'info', '', ''];
     return { b: b, chip: text[0], tone: text[1], headline: text[2], subline: text[3] };
@@ -538,6 +563,8 @@
             '<div class="switch-list">' +
               switchRow('sounds', 'Sound effects', 'Clicks, the tray, the laser and a chime at the end') +
               switchRow('burn_preview', 'Play each song while it burns', 'A few seconds of the track the laser is on') +
+              switchRow('disc_music', 'Music while a disc spins', 'The disc on the Burn and Done screens plays its songs while it turns by itself') +
+              switchRow('spin_sound', 'Disc spin sound', 'The scratchy sound a disc makes when you spin it where there’s no music. Music still plays.') +
               switchRow('animations', 'Spinning discs', 'Also stops if your system is set to reduce motion') +
             '</div>' +
             '<div class="field"><span class="label" id="lbl-accent">Accent colour</span><div class="swatches" role="group" aria-labelledby="lbl-accent">' +
@@ -637,7 +664,7 @@
     var why = fixed ? (t.status === 'ready' ? 'Sorted: downloaded and ready.' : 'Working on it…') : t.error;
     var id = esc(t.id), name = esc(t.title || t.url), actions = '';
     if (!fixed) {
-      if (t.error_kind === 'network' || t.error_kind === 'engine' || t.error_kind === 'disc') { actions += '<button class="btn btn-small" data-action="retry" data-id="' + id + '">Retry</button>'; }
+      if (['network', 'engine', 'disc', 'file', 'missing'].indexOf(t.error_kind) >= 0) { actions += '<button class="btn btn-small" data-action="retry" data-id="' + id + '">Retry</button>'; }
       if (t.error_kind === 'engine') { actions += '<button class="btn-ghost btn-small" data-action="updateEngine">Update engine</button>'; }
       if (t.source !== 'disc' && (t.error_kind === 'region' || t.error_kind === 'unavailable')) { actions += '<button class="btn btn-small" data-action="findAnother" data-id="' + id + '">Find another copy</button>'; }
       actions += '<button class="btn-ghost btn-small" data-action="remove" data-id="' + id + '" aria-label="Remove ' + name + '">Remove</button>';
@@ -671,13 +698,18 @@
     },
     binds: {
       headline: function (st) {
-        var open = st.disc.tracks.filter(function (t) { return t.status === 'error'; }).length;
-        return { text: open === 0 ? 'All sorted' : B.plural(open, 'track') + ' didn’t download' };
+        var open = st.disc.tracks.filter(function (t) { return t.status === 'error'; });
+        if (!open.length) { return { text: 'All sorted' }; }
+        var files = open.every(function (t) { return t.source === 'file'; });
+        var disc = open.every(function (t) { return t.source === 'disc'; });
+        return { text: B.plural(open.length, 'track') + (files ? ' couldn’t be read' : disc ? ' couldn’t be copied' : ' didn’t download') };
       },
       subline: function (st) {
         var open = st.disc.tracks.filter(function (t) { return t.status === 'error'; }).length;
         var others = st.disc.tracks.length - open;
-        return { text: open === 0 ? 'Every track is ready. Burn whenever you like.' : 'The other ' + others + (others === 1 ? ' is' : ' are') + ' fine. Fix these, or burn without them.' };
+        if (open === 0) { return { text: 'Every track is ready. Burn whenever you like.' }; }
+        if (others === 0) { return { text: 'Fix these to have something to burn.' }; }
+        return { text: (others === 1 ? 'The other one is' : 'The other ' + others + ' are') + ' fine. Fix these, or burn without them.' };
       },
       grooves: function (st) {
         var ok = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
@@ -688,14 +720,16 @@
       burnBtn: function (st) { return { disabled: st.capacity.count === 0 && st.capacity.waiting === 0 }; },
       burnLabel: function (st) {
         var n = st.disc.tracks.filter(function (t) { return t.status !== 'error'; }).length;
-        return { text: 'Burn ' + B.plural(n, 'track') };
+        return { text: n ? 'Burn ' + B.plural(n, 'track') : 'Nothing to burn' };
       }
     },
     regions: {
       banner: function (st) {
+        // Only for YouTube's own trouble: a file that's gone or a scratched CD isn't the engine's fault.
         var open = st.disc.tracks.filter(function (t) { return t.status === 'error'; });
         var engine = open.some(function (t) { return t.error_kind === 'engine'; });
-        if (open.length < 2 && !engine) { return ''; }
+        var online = open.filter(function (t) { return t.error_kind === 'engine' || t.error_kind === 'network' || t.error_kind === 'unavailable'; });
+        if (online.length < 2 && !engine) { return ''; }
         return '<div class="banner"><span class="tile" aria-hidden="true" style="background:#fff;color:var(--warn)">' + I.refresh + '</span>' +
           '<span class="t2"><span class="row-title" style="font-size:15px;color:var(--warn)">Lots of tracks failing at once?</span>' +
           '<span class="small">YouTube may have changed something. Updating the download engine usually sorts it out.</span></span>' +

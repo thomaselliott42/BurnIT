@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 import zlib
 from pathlib import Path
 from typing import Callable
@@ -21,6 +22,7 @@ from .engines import Cancelled, EngineError
 
 CD_RATE = 44100
 SECTOR = 2352  # bytes in one CD audio sector: 1/75 of a second of 16-bit stereo
+MIN_TRACK = 4  # seconds: the shortest track a CD may have
 
 
 def find_ffmpeg() -> str | None:
@@ -65,15 +67,17 @@ class Ffmpeg:
         if not self.exe:
             raise EngineError("engine", "ffmpeg is missing, so audio can't be converted.")
         cmd = [self.exe, "-hide_banner", "-nostdin", "-loglevel", loglevel, "-progress", "pipe:1", "-nostats", *args]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                encoding="utf-8", errors="replace", **hidden_window())
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    encoding="utf-8", errors="replace", **hidden_window())
+        except OSError as e:  # quarantined by antivirus, say: a problem to show, never a quiet "cancelled"
+            raise EngineError("engine", f"ffmpeg couldn’t start ({e.strerror or e}).") from e
         errors: list[str] = []
         reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
         reader.start()
         try:
             for line in proc.stdout:
                 if cancel is not None and cancel.is_set():
-                    proc.kill()
                     raise Cancelled()
                 key, _, value = line.strip().partition("=")
                 if key in ("out_time_us", "out_time_ms") and duration > 0 and progress is not None:
@@ -86,6 +90,7 @@ class Ffmpeg:
         except BaseException:
             if proc.poll() is None:
                 proc.kill()
+                proc.wait()  # gone before anything tidies its output away (Windows holds the file open)
             raise
         reader.join(timeout=2)
         text = "".join(errors)
@@ -107,12 +112,20 @@ class Ffmpeg:
 
     def duration(self, path: Path) -> float:
         """Length of an audio file in seconds, from ffmpeg's own report."""
+        return self.probe(path)["duration"]
+
+    def probe(self, path: Path) -> dict:
+        """What ffmpeg says about a file: {"duration", "title", "artist", "audio"} (audio: it has sound)."""
+        empty = {"duration": 0.0, "title": "", "artist": "", "audio": False}
         if not self.exe:
-            return 0.0
-        result = subprocess.run([self.exe, "-hide_banner", "-nostdin", "-i", str(path)],
-                                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                timeout=60, **hidden_window())
-        return parse_duration(result.stderr)
+            return empty
+        try:
+            result = subprocess.run([self.exe, "-hide_banner", "-nostdin", "-i", str(path)],
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                    timeout=60, **hidden_window())
+        except (OSError, subprocess.SubprocessError):
+            return empty
+        return parse_probe(result.stderr)
 
     # ------------------------------------------------------------------ conversions
 
@@ -122,12 +135,21 @@ class Ffmpeg:
         Measures the loudness on the way through (EBU R128), so levelling the volume at burn
         time is a single, plain gain change. Returns {"lufs": ..., "peak": ...} or None.
         """
-        tmp = dest.with_name(dest.name + ".part")
-        text = self.run(["-y", "-i", str(src), "-map", "0:a:0", "-vn", "-af", "ebur128=peak=sample:framelog=quiet",
-                         "-ac", "2", "-ar", str(CD_RATE), "-sample_fmt", "s16", "-c:a", "flac",
-                         "-compression_level", "5", "-f", "flac", str(tmp)],
-                        duration, progress, cancel, loglevel="info")
-        os.replace(tmp, dest)
+        # Its own name each time: a copy stopped (its track removed) and started again at once
+        # mustn't tidy away the new one's file.
+        tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex[:8]}.part")
+        try:
+            text = self.run(["-y", "-i", str(src), "-map", "0:a:0", "-vn", "-af", "ebur128=peak=sample:framelog=quiet",
+                             "-ac", "2", "-ar", str(CD_RATE), "-sample_fmt", "s16", "-c:a", "flac",
+                             "-compression_level", "5", "-f", "flac", str(tmp)],
+                            duration, progress, cancel, loglevel="info")
+            os.replace(tmp, dest)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)  # half a song left behind would only take up room
+            except OSError:
+                pass  # cleared at the next start
+            raise
         return parse_ebur128(text)
 
     def measure(self, src: Path, cancel=None) -> dict | None:
@@ -148,7 +170,9 @@ class Ffmpeg:
         gain is in dB, from gain_for(); 0 leaves the volume alone.
         """
         codec = {"wav": ("pcm_s16le", "wav"), "aiff": ("pcm_s16be", "aiff"), "raw": ("pcm_s16le", "s16le")}[fmt]
-        args = ["-y", "-i", str(src), "-map", "0:a:0", "-vn", *volume_filter(gain),
+        # A CD track must be at least 4 seconds long: a shorter sound is padded with silence.
+        filters = ([f"volume={gain:.2f}dB"] if abs(gain) >= 0.05 else []) + [f"apad=whole_dur={MIN_TRACK}"]
+        args = ["-y", "-i", str(src), "-map", "0:a:0", "-vn", "-af", ",".join(filters),
                 "-ac", "2", "-ar", str(CD_RATE), "-c:a", codec[0], "-f", codec[1], str(dest)]
         self.run(args, duration, progress, cancel)
         if fmt == "raw":
@@ -228,11 +252,40 @@ def volume_filter(gain: float) -> list[str]:
 
 
 def parse_duration(text: str) -> float:
-    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    # At the start of its own line: a file called "Mix Duration: 01:00:00.flac" is named in the report too.
+    m = re.search(r"^\s+Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text, re.M)
     if not m:
         return 0.0
     h, mnt, sec = m.groups()
     return int(h) * 3600 + int(mnt) * 60 + float(sec)
+
+
+def _tags(lines: list[str], indent: int) -> dict[str, str]:
+    """name : value lines at exactly this indent (deeper ones belong to chapters)."""
+    tags: dict[str, str] = {}
+    pattern = re.compile(r"^ {%d}([A-Za-z][A-Za-z_ ]*?)\s*:\s(.*)$" % indent)
+    for line in lines:
+        m = pattern.match(line)
+        if m:
+            tags.setdefault(m.group(1).strip().lower(), m.group(2).strip())
+    return tags
+
+
+def parse_probe(text: str) -> dict:
+    """The length, the song's own title and artist tags, and whether there's any sound, from `ffmpeg -i`."""
+    head, _, streams = text.partition("\n  Stream #")  # the file's own tags come before its streams'
+    tags = _tags(head.splitlines(), 4)
+    if not tags.get("title") and re.search(r"^Input #\d+, ogg,", head, re.M):
+        # Ogg and Opus keep their tags with the sound itself: the first stream's.
+        block = []
+        for line in streams.splitlines()[1:]:
+            if not line.startswith("    "):
+                break
+            block.append(line)
+        tags = {**_tags(block, 6), **{k: v for k, v in tags.items() if v}}
+    artist = tags.get("artist") or tags.get("album_artist") or tags.get("album artist") or ""
+    return {"duration": parse_duration(text), "title": tags.get("title", ""), "artist": artist,
+            "audio": bool(re.search(r"^\s+Stream #\d+:\d+.*: Audio:", text, re.M))}
 
 
 def parse_ebur128(text: str) -> dict | None:

@@ -15,7 +15,8 @@
   function poll(version) {
     fetch('/__state?v=' + version).then(function (r) { return r.json(); }).then(function (body) {
       if (body.v > version) {
-        // How Python's window.state.app = ... arrives in the page.
+        // How Python's window.state.library = ... and window.state.app = ... arrive in the page.
+        if (body.library !== null) { window.pywebview.state['__pywebviewHaltUpdate__library'] = body.library; }
         window.pywebview.state['__pywebviewHaltUpdate__app'] = body.app;
       }
       poll(body.v);

@@ -132,8 +132,8 @@ def stream(cmd: list[str], on_line: Callable[[str], None], cancel: threading.Eve
         if proc.poll() is None:
             proc.kill()
         raise
-    if cancel is not None and cancel.is_set():
-        raise Cancelled()
+    if cancel is not None and cancel.is_set() and proc.returncode != 0:
+        raise Cancelled()  # (Cancel pressed just as the tool finished well: the disc is fine)
     if buffer.strip():
         tail.append(buffer.decode("utf-8", "replace").strip())
     return proc.returncode, "\n".join(tail[-8:])

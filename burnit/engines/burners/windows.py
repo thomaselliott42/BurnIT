@@ -18,7 +18,7 @@ from .. import BurnItem, Cancelled, DiscTrack, Drive, EngineError
 from . import SPEEDS, overall
 
 # IMAPI_MEDIA_PHYSICAL_TYPE
-CDR, CDRW = 2, 3
+CDROM, CDR, CDRW = 1, 2, 3
 FS_ISO9660, FS_JOLIET = 1, 2
 SECTOR = 2352
 
@@ -80,6 +80,8 @@ def media_of(rec) -> tuple[str, bool]:
         kind = fmt.CurrentPhysicalMediaType
     except Exception:  # no disc, a disc still spinning up, or one IMAPI2 can't use
         return "none", False
+    if kind == CDROM:
+        return "used", False  # a pressed CD from a shop: one to read with Edit a disc, never to burn
     if kind not in (CDR, CDRW):
         return ("wrong", False) if kind else ("none", False)
     try:
@@ -268,6 +270,7 @@ GENERIC_READ = 0x80000000
 FILE_SHARE_READ, FILE_SHARE_WRITE = 1, 2
 OPEN_EXISTING = 3
 INVALID_HANDLE = ctypes.c_void_p(-1).value
+SESSION_GAP = 11400  # sectors between an Enhanced CD's music session and its data session
 READ_SECTORS = 20  # per request; drives cap each read at around 64 KB
 
 
@@ -298,6 +301,10 @@ def toc_tracks(toc: CDROM_TOC) -> list[tuple[int, int, int]]:
         if here.ControlAdr & 0x04:  # data track
             continue
         start, end = msf_to_lba(here.Address), msf_to_lba(after.Address)
+        if after.ControlAdr & 0x04 and after.TrackNumber != 0xAA:
+            # An Enhanced CD: the music session ends, then the gap before the data session
+            # (its lead-out and lead-in, 11,400 sectors) isn't part of the last song.
+            end -= SESSION_GAP
         if end > start:
             tracks.append((here.TrackNumber, start, end - start))
     return tracks

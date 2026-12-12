@@ -2,6 +2,9 @@
 #
 #     python -m PyInstaller --noconfirm BurnIT.spec
 #
+# Run it from a clean virtual environment with only requirements.txt installed (build.sh
+# makes one): other packages the Python has, such as Anaconda's, can end up inside the app.
+#
 # Builds a folder app in dist/: dist/BurnIT/BurnIT.exe on Windows, dist/BurnIT.app on macOS,
 # dist/BurnIT/BurnIT on Linux. PyInstaller can't cross-compile, so each system builds its
 # own; .github/workflows/build.yml does all of them at once on GitHub.
@@ -31,6 +34,10 @@ if sys.platform.startswith("linux"):
 excludes = ["tkinter", "matplotlib", "numpy", "pandas", "scipy", "PIL", "pytest", "playwright"]
 if sys.platform.startswith("linux"):
     excludes += ["gi", "PySide6", "PyQt5"]  # the Linux build carries Qt 6 only
+else:
+    # Windows and macOS use the system's own web view. A Python with Qt installed (Anaconda
+    # has it) would otherwise bundle it too: about 400 MB the app never uses.
+    excludes += ["PyQt6", "PySide6", "PyQt5", "PySide2", "qtpy", "gi"]
 
 a = Analysis(
     [str(ROOT / "main.py")],

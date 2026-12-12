@@ -11,15 +11,18 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from ..audio import Ffmpeg, hidden_window
+from ..audio import Ffmpeg
+from ..procs import group_kwargs, run_tool, stop_tree
 from . import Cancelled, EngineError, TrackInfo
 from .alternatives import Candidate, choose, queries
 
 PROGRESS = "BURNIT"
+MAX_PLAYLIST = 300  # songs taken from one playlist link
 UNAVAILABLE_TITLES = {"[private video]", "[deleted video]", "[unavailable video]"}
 
 
@@ -134,8 +137,7 @@ class YtDlp:
 
     def _json(self, *args: str, timeout: float = 180) -> dict:
         try:
-            out = subprocess.run(self._cmd(*args), capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", timeout=timeout, env=self._env(), **hidden_window())
+            out = run_tool(self._cmd(*args), timeout=timeout, env=self._env())
         except subprocess.TimeoutExpired as e:
             raise EngineError("network", "YouTube took too long to answer. Retry in a moment.") from e
         except OSError as e:
@@ -151,7 +153,8 @@ class YtDlp:
     # ------------------------------------------------------------------ Resolver
 
     def resolve(self, url: str) -> list[TrackInfo]:
-        args = ["--flat-playlist", "-J"]
+        # Never more of a playlist than BurnIT takes files in one go: far more than a disc holds.
+        args = ["--flat-playlist", "-J", "--playlist-items", f"1:{MAX_PLAYLIST}"]
         if not is_playlist_link(url):
             args.append("--no-playlist")
         data = self._json(*args, "--", url)
@@ -191,15 +194,18 @@ class YtDlp:
     # ------------------------------------------------------------------ Downloader
 
     def download(self, info: TrackInfo, dest: Path, progress, cancel: threading.Event) -> dict | None:
-        work = self._work / f"dl-{info.key or 'track'}"
-        shutil.rmtree(work, ignore_errors=True)
-        work.mkdir(parents=True, exist_ok=True)
+        # A folder of its own: two downloads of the same video (a playlist repeating a song
+        # already being fetched, say) mustn't tidy away each other's files.
+        self._work.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(dir=self._work, prefix=f"dl-{info.key or 'track'}-"))
         try:
             cmd = self._cmd("-f", "bestaudio/best", "--no-playlist", "--newline", "--fixup", "never",
                             "--progress-template", f"download:{PROGRESS} %(progress.downloaded_bytes)s "
                                                    f"%(progress.total_bytes)s %(progress.total_bytes_estimate)s",
                             "-o", str(work / "audio.%(ext)s"), "--", info.url)
             self._run_download(cmd, progress, cancel)
+            if cancel.is_set():
+                raise Cancelled()
             files = [p for p in work.iterdir() if p.is_file() and p.name.startswith("audio.")
                      and not p.name.endswith((".part", ".ytdl", ".temp"))]
             if not files:
@@ -213,12 +219,20 @@ class YtDlp:
     def _run_download(self, cmd: list[str], progress, cancel: threading.Event) -> None:
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                    encoding="utf-8", errors="replace", env=self._env(), **hidden_window())
+                                    encoding="utf-8", errors="replace", env=self._env(), **group_kwargs())
         except OSError as e:
             raise EngineError("engine", f"The download engine couldn’t start ({e.strerror or e}).") from e
         errors: list[str] = []
         reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
         reader.start()
+
+        def stop_on_cancel() -> None:  # yt-dlp can go quiet for a while (reading the page, a slow network)
+            while proc.poll() is None:
+                if cancel.wait(0.25):
+                    stop_tree(proc)
+                    return
+
+        threading.Thread(target=stop_on_cancel, daemon=True).start()
         try:
             for line in proc.stdout:
                 if cancel.is_set():
@@ -235,11 +249,12 @@ class YtDlp:
                     progress(0.9 * min(1.0, done / total))
             proc.wait(timeout=60)
         except BaseException:
-            proc.kill()
-            proc.wait()
+            stop_tree(proc)
             raise
         finally:
             reader.join(timeout=2)
+        if cancel.is_set():
+            raise Cancelled()
         if proc.returncode != 0:
             kind, message = classify_error("".join(errors))
             raise EngineError(kind, message)

@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -86,6 +87,8 @@ def media_state(dev: str) -> str:
         status = fcntl.ioctl(fd, CDROM_DRIVE_STATUS, CDSL_CURRENT)
         if status != CDS_DISC_OK:
             return "none"
+        if not_a_cd(udev_media(dev)):
+            return "wrong"  # a DVD or Blu-ray: the kernel's CD interface reads those too
         try:
             fcntl.ioctl(fd, CDROMREADTOCHDR, struct.pack("BB", 0, 0))
             return "used"
@@ -95,6 +98,24 @@ def media_state(dev: str) -> str:
         return "none"
     finally:
         os.close(fd)
+
+
+def udev_media(dev: str) -> dict[str, str]:
+    """What udev's cdrom_id found out about the disc in a drive (ID_CDROM_MEDIA_* properties)."""
+    tool = shutil.which("udevadm")
+    if not tool:
+        return {}
+    try:
+        out = subprocess.run([tool, "info", "--query=property", f"--name={dev}"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def not_a_cd(props: dict[str, str]) -> bool:
+    return any(k.startswith(("ID_CDROM_MEDIA_DVD", "ID_CDROM_MEDIA_BD", "ID_CDROM_MEDIA_HDDVD")) and v == "1"
+               for k, v in props.items())
 
 
 def tray(dev: str, close: bool) -> None:
@@ -210,7 +231,8 @@ class LinuxBurner:
         folder = Path(items[0].path).parent
         iso = folder.parent / "disc.iso"
         volume = re.sub(r"[^A-Za-z0-9_ ]", "", label)[:32].strip() or "BURNIT"
-        code, output = stream([*tool, "-J", "-r", "-V", volume, "-o", str(iso), str(folder)], lambda line: None, cancel)
+        code, output = stream([*tool, "-J", "-r", "-input-charset", "utf-8", "-V", volume, "-o", str(iso), str(folder)],
+                              lambda line: None, cancel)
         if code != 0:
             raise EngineError("burn", f"Making the disc image failed: {last_error(output)}")
         return iso
