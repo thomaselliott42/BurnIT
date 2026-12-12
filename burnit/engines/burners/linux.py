@@ -184,17 +184,17 @@ class LinuxBurner:
     def eject(self, drive_id: str) -> None:
         tray(drive_id, close=False)
 
-    def erase(self, drive_id: str, progress, cancel: threading.Event) -> None:
+    def erase(self, drive_id: str, progress, cancel: threading.Event, log=None) -> None:
         tool = burn_tool()
         if not tool:
             raise EngineError("burn", self.available()[1])
-        code, output = stream([tool, "-v", f"dev={drive_id}", "blank=fast"], lambda line: None, cancel)
+        code, output = stream([tool, "-v", f"dev={drive_id}", "blank=fast"], lambda line: None, cancel, log=log)
         if code != 0:
             raise EngineError("burn", f"Wiping the disc failed: {last_error(output)}")
         progress(1.0)
 
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress, cancel: threading.Event) -> None:
+             eject: bool, label: str, progress, cancel: threading.Event, log=None) -> None:
         tool = burn_tool()
         if not tool:
             raise EngineError("burn", self.available()[1])
@@ -205,7 +205,7 @@ class LinuxBurner:
             args.append("-eject")
 
         if mode == "mp3":
-            iso = self._make_iso(items, label, cancel)
+            iso = self._make_iso(items, label, cancel, log)
             args += ["-data", str(iso)]
             durations = [1.0]
         else:
@@ -220,11 +220,11 @@ class LinuxBurner:
             elif line.lower().startswith("fixating"):
                 progress(1.0)
 
-        code, output = stream(args, on_line, cancel)
+        code, output = stream(args, on_line, cancel, log=log)
         if code != 0:
             raise EngineError("burn", f"The drive stopped: {last_error(output)}")
 
-    def _make_iso(self, items: list[BurnItem], label: str, cancel) -> Path:
+    def _make_iso(self, items: list[BurnItem], label: str, cancel, log=None) -> Path:
         tool = iso_tool()
         if not tool:
             raise EngineError("burn", "MP3 CDs need genisoimage on Linux (sudo apt install genisoimage).")
@@ -232,7 +232,7 @@ class LinuxBurner:
         iso = folder.parent / "disc.iso"
         volume = re.sub(r"[^A-Za-z0-9_ ]", "", label)[:32].strip() or "BURNIT"
         code, output = stream([*tool, "-J", "-r", "-input-charset", "utf-8", "-V", volume, "-o", str(iso), str(folder)],
-                              lambda line: None, cancel)
+                              lambda line: None, cancel, log=log)
         if code != 0:
             raise EngineError("burn", f"Making the disc image failed: {last_error(output)}")
         return iso

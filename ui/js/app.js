@@ -30,7 +30,12 @@
   /* ---------- drawing ---------- */
   function enter(name) {
     if (name === 'burning') { ui.confirmCancel = false; }
-    if (name === 'burnfailed') { ui.retrySpeed = '8'; }
+    if (name === 'burnfailed') {
+      ui.retrySpeed = '8';
+      // Fetched now, so Copy details can copy straight away: a copy has to happen in the click itself.
+      ui.burnLog = '';
+      send('burn_log', [], true).then(function (r) { ui.burnLog = r.ok ? r.text : ''; });
+    }
     if (name === 'problems') { ui.problemIds = []; }
     if (name !== 'burn') { ui.renaming = null; ui.addError = ''; }
     if (name !== 'library') { ui.renamingLib = ui.removingLib = null; }
@@ -202,6 +207,28 @@
     document.title = 'BurnIT · ' + (screen.title || '');
     var n = state.notice;
     if (n && n.id !== ui.lastNotice) { ui.lastNotice = n.id; toast(n.text, n.tone); }
+  }
+
+  /* Put text on the clipboard. The clipboard API where there is one; otherwise the old way, from a
+     hidden text box. Both need a click to be happening. */
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(function () { if (!copyOld(text)) { toast('Couldn’t copy the details.', 'error'); } });
+      return true;
+    }
+    return copyOld(text);
+  }
+  function copyOld(text) {
+    var box = document.createElement('textarea');
+    box.value = text;
+    box.setAttribute('readonly', '');
+    box.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(box);
+    box.select();
+    var done = false;
+    try { done = document.execCommand('copy'); } catch (e) { done = false; }
+    box.remove();
+    return done;
   }
 
   function toast(text, tone) {
@@ -478,6 +505,19 @@
     continueBurn: function () { B.sound.play('thunk'); return send('continue_burn'); },
     eraseBurn: function () { return send('erase_and_burn'); },
     exportFolder: function () { return send('export_folder'); },
+    copyLog: function () {
+      function copy(text) {
+        var done = copyText(text);
+        toast(done ? 'Copied. Paste it into a message to whoever’s helping.' : 'Couldn’t copy the details. Try once more.',
+          done ? '' : 'error');
+      }
+      if (ui.burnLog) { copy(ui.burnLog); return; }
+      return send('burn_log', [], true).then(function (r) {  // not fetched yet: try anyway
+        if (!r.ok) { toast(r.message, 'error'); return; }
+        ui.burnLog = r.text;
+        copy(r.text);
+      });
+    },
     cancelAsk: function () { ui.confirmCancel = true; render(); },
     cancelNo: function () { ui.confirmCancel = false; render(); },
     cancelYes: function () { ui.confirmCancel = false; return send('cancel_burn'); },

@@ -72,6 +72,7 @@ class DiscTrack:
 
 
 ProgressFn = Callable[[float], None]
+LogFn = Callable[[str], None]  # one line for the burn log (see burnlog.py)
 
 
 class Resolver(Protocol):
@@ -100,12 +101,15 @@ class Burner(Protocol):
 
     def eject(self, drive_id: str) -> None: ...
 
-    def erase(self, drive_id: str, progress: ProgressFn, cancel: threading.Event) -> None:
+    def erase(self, drive_id: str, progress: ProgressFn, cancel: threading.Event, log: LogFn | None = None) -> None:
         """Quick-erase a CD-RW."""
 
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress: ProgressFn, cancel: threading.Event) -> None:
-        """Write the tracks (audio) or files (mp3) to the disc. progress(0..1) for the whole job."""
+             eject: bool, label: str, progress: ProgressFn, cancel: threading.Event, log: LogFn | None = None) -> None:
+        """Write the tracks (audio) or files (mp3) to the disc. progress(0..1) for the whole job.
+
+        log gets the command run and every line the burning tool prints (or, where there are no
+        lines, as with IMAPI2, its progress about once a second), for the burn log."""
 
 
 class DiscReader(Protocol):

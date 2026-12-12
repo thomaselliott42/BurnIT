@@ -388,12 +388,32 @@
         s.lastBurn = tracks;
         s.done = { id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: b.total, took: (Date.now() - b.started) / 1000,
                    speed: b.speed, tracks: tracks, colors: tracks.slice(0, 4).map(function (t) { return t.color; }) };
+        burnLog(['   | Fixating...', '   | (it ended with exit code 0)', '== Done']);
         s.phase = 'done'; s.burn = null; s.spans = []; stopBurn = null;
         emit();
       }
     }
 
+    /* A pretend burn log, like the one Python writes (see burnlog.py), for Copy details. */
+    function burnLog(outcome) {
+      var b = s.burn || {}, lines = [
+        'BurnIT (browser preview) — nothing was really burned',
+        'Disc: “' + s.disc.name + '”, ' + (s.disc.mode === 'audio' ? 'an audio CD' : 'an MP3 CD'),
+        'Drive: DVD-RW drive (pretend) (id ' + (b.drive || 'D:') + '), holding a blank disc',
+        'Settings: speed ' + settings.burn_speed + ', check after burning ' + (settings.verify ? 'on' : 'off') + ', eject ' + (settings.eject ? 'on' : 'off'),
+        s.burning.length + ' tracks:'
+      ];
+      s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; }).forEach(function (t, i) {
+        lines.push('  ' + (i + 1) + '. ' + t.title + (t.artist ? ' – ' + t.artist : '') + '  ' + B.fmt(t.duration));
+      });
+      lines.push('== Burning at speed ' + (b.speed || settings.burn_speed), '   | $ demo-burner -v dev=D: -pad -audio (pretend)');
+      lines.push.apply(lines, outcome);
+      s.burnLog = lines.join('\n') + '\n';
+    }
+
     function failBurn(message) {
+      burnLog(['   | Errno: 5 (Input/output error), write_g1 scsi sendcmd: no error', '   | (it ended with exit code 255)',
+        '== Failed: ' + message]);
       var b = s.burn || {}, written = b.written || 0, number = s.spans.length;
       for (var i = 0; i < s.spans.length; i++) { if (written < s.spans[i].end) { number = i + 1; break; } }
       s.failure = { percent: b.total ? Math.floor(100 * written / b.total) : 0, track_number: number, written: written, total: b.total || 0,
@@ -632,6 +652,9 @@
         var step = checkDiscAndBegin();
         emit();
         return ok({ step: step });
+      },
+      burn_log: function () {
+        return s.burnLog ? ok({ text: s.burnLog }) : refuse('There’s no burn to show details of yet.');
       },
       cancel_burn: function () {
         if (s.phase !== 'burning' || !stopBurn) { return refuse('Nothing is burning.'); }

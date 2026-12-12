@@ -791,7 +791,9 @@
               '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button></div>' +
             '<p class="row-sub">Was it a CD-RW? Those can be wiped and used again.</p>' +
             '<details style="align-self:stretch;padding-top:12px;border-top:1px solid var(--line-soft)"><summary>Technical details</summary>' +
-              '<p class="muted small" style="margin-top:8px">' + esc('Drive ' + (f.drive || '') + ': ' + (f.message || 'write error') + ' It happened during track ' + f.track_number + ' at ' + speedLabel(f.speed || '16') + '.') + '</p></details>' +
+              '<p class="muted small" style="margin-top:8px">' + esc('Drive ' + (f.drive || '') + ': ' + (f.message || 'write error') + (before ? '' : ' It happened during track ' + f.track_number + ' at ' + speedLabel(f.speed || '16') + '.')) + '</p>' +
+              '<div class="btn-row" style="margin-top:12px;align-items:center"><button class="btn-ghost btn-small" data-action="copyLog">Copy details</button>' +
+              '<span class="muted small">Everything the drive said during this burn, to send to someone who’s helping. It includes your song names.</span></div></details>' +
           '</div>' +
         '</section></div>';
     }

@@ -87,12 +87,15 @@ def run(cmd: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
 
 
 def stream(cmd: list[str], on_line: Callable[[str], None], cancel: threading.Event | None,
-           cwd: Path | None = None) -> tuple[int, str]:
+           cwd: Path | None = None, log: Callable[[str], None] | None = None) -> tuple[int, str]:
     """Run a burning tool, handing each line (or \\r-separated progress update) to on_line.
 
     Returns (exit code, the last part of its output). If cancel is set the tool is stopped
-    and Cancelled is raised; on a CD-R that ruins the disc.
+    and Cancelled is raised; on a CD-R that ruins the disc. log, if given, gets the command
+    and every line the tool prints, and how it ended, for the burn log.
     """
+    log = log or (lambda line: None)
+    log("$ " + " ".join(quoted(part) for part in cmd))
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd,
                                 **hidden_window())
@@ -126,17 +129,25 @@ def stream(cmd: list[str], on_line: Callable[[str], None], cancel: threading.Eve
                 if line:
                     tail.append(line)
                     del tail[:-30]
+                    log(line)
                     on_line(line)
         proc.wait()
     except BaseException:
         if proc.poll() is None:
             proc.kill()
         raise
+    if buffer.strip():
+        last = buffer.decode("utf-8", "replace").strip()
+        tail.append(last)
+        log(last)
+    log(f"(it ended with exit code {proc.returncode})")
     if cancel is not None and cancel.is_set() and proc.returncode != 0:
         raise Cancelled()  # (Cancel pressed just as the tool finished well: the disc is fine)
-    if buffer.strip():
-        tail.append(buffer.decode("utf-8", "replace").strip())
     return proc.returncode, "\n".join(tail[-8:])
+
+
+def quoted(part: str) -> str:
+    return f'"{part}"' if (" " in part or not part) else part
 
 
 def last_error(output: str) -> str:

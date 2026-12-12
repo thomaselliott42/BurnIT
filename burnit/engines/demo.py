@@ -150,9 +150,14 @@ class DemoBurner:
     def eject(self, drive_id: str) -> None:
         pass
 
-    def erase(self, drive_id: str, progress, cancel) -> None:
+    def erase(self, drive_id: str, progress, cancel, log=None) -> None:
+        log = log or (lambda line: None)
+        log(f"$ demo-burner -v dev={drive_id} blank=fast   (pretend: the demo burns nothing)")
+        log("Blanking PMA, TOC, pregap")
         with self._lock:
             self._media = "blank"
+        log("Blanking time:   12.345s")
+        log("(it ended with exit code 0)")
         progress(1.0)
 
     def _used_up(self) -> None:
@@ -160,18 +165,42 @@ class DemoBurner:
             self._media, self._inserted = "used", False  # the next burn needs a new disc
 
     def burn(self, drive_id, items: list[BurnItem], mode, speed, verify, eject, label, progress,
-             cancel: threading.Event) -> None:
+             cancel: threading.Event, log=None) -> None:
+        log = log or (lambda line: None)
+        x = {"max": 48, "24": 24, "16": 16, "8": 8}.get(speed, 16)
+        log(f"$ demo-burner -v dev={drive_id} speed={x} {'-data disc.iso' if mode == 'mp3' else '-pad -audio'} "
+            f"{len(items)} files   (pretend: the demo burns nothing)")
+        log(f"Starting to write CD/DVD at speed {x:.1f} in real TAO mode for single session.")
+        # Where each track ends, as a share of the whole disc, for the pretend progress lines.
+        sizes = [max(1.0, i.duration) for i in items] if mode == "audio" else [1.0]
+        ends, at = [], 0.0
+        for size in sizes:
+            at += size / sum(sizes)
+            ends.append(at)
         steps = 140
         fail = self._settings.get("demo_fail_burn")
         for step in range(1, steps + 1):
             if cancel.wait(0.1 * self._pace):
                 self._used_up()
+                log("(it ended with exit code 255: stopped)")
                 raise Cancelled()
             fraction = step / steps
             if fail and fraction >= self.FAIL_AT:
                 self._used_up()
+                log("Errno: 5 (Input/output error), write_g1 scsi sendcmd: no error")
+                log("Sense Key: 0x3 Medium Error, Segment 0 · Sense Code: 0x0C Qual 0x00 (write error)")
+                log("(it ended with exit code 255)")
                 raise EngineError("burn", "The drive reported a write error and stopped.")
+            if step % 10 == 0:
+                track = next(i for i, end in enumerate(ends) if fraction <= end + 1e-9)
+                start = ends[track - 1] if track else 0.0
+                mb = round(sizes[track] / 60 * 10.1)  # about 10 MB a minute of CD audio
+                done = round(mb * (fraction - start) / (ends[track] - start)) if ends[track] > start else mb
+                log(f"Track {track + 1:02d}: {done:4d} of {mb:4d} MB written (fifo 100%) [buf  99%]  {x:.1f}x.")
             progress(fraction)
+        log("Fixating...")
+        log("Fixating time:   14.210s")
+        log("(it ended with exit code 0)")
         self.last_burn = list(items)
         self._used_up()
 

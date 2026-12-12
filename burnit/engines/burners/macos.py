@@ -141,14 +141,14 @@ class MacBurner:
     def eject(self, drive_id: str) -> None:
         run([drutil(), "-drive", drive_id, "tray", "eject"])
 
-    def erase(self, drive_id: str, progress, cancel: threading.Event) -> None:
-        code, output = stream([drutil(), "-drive", drive_id, "erase", "quick"], lambda line: None, cancel)
+    def erase(self, drive_id: str, progress, cancel: threading.Event, log=None) -> None:
+        code, output = stream([drutil(), "-drive", drive_id, "erase", "quick"], lambda line: None, cancel, log=log)
         if code != 0:
             raise EngineError("burn", f"Wiping the disc failed: {last_error(output)}")
         progress(1.0)
 
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress, cancel: threading.Event) -> None:
+             eject: bool, label: str, progress, cancel: threading.Event, log=None) -> None:
         folder = Path(items[0].path).parent  # the converted files, named so they sort in order
         args = [drutil(), "-drive", drive_id, "burn"]
         if mode == "mp3":
@@ -176,7 +176,7 @@ class MacBurner:
             elif stage["name"] in ("closing", "verifying", "finishing"):
                 progress(1.0)
 
-        code, output = stream(args, on_line, cancel)
+        code, output = stream(args, on_line, cancel, log=log)
         if code != 0 or "burn failed" in output.lower():
             raise EngineError("burn", f"The drive stopped: {last_error(output)}")
 

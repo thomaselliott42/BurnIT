@@ -374,6 +374,12 @@ def click_through(page, shot, problems: list[str], python: bool) -> None:
     wait_text("That disc didn’t make it", 90)
     time.sleep(0.6)
     shot("11-burn-failed")
+    page.click("summary:has-text('Technical details')")
+    expect("song names" in page.inner_text("details"), "it says the details include song names")
+    page.click("[data-action=copyLog]")
+    page.wait_for_function("() => navigator.clipboard.readText().then(t => t.includes('== Failed'))", timeout=5000)
+    copied = page.evaluate("navigator.clipboard.readText()")
+    expect("Errno: 5" in copied and "tracks:" in copied, "Copy details copies the burn's log")
     page.click("[data-action=retryBurn]")
     wait_text("Pop in a blank CD-R")
 
@@ -415,7 +421,8 @@ def main() -> int:
             if args.chrome:
                 launch["executable_path"] = args.chrome
             browser = p.chromium.launch(**launch)
-            page = browser.new_page(viewport={"width": 1280, "height": 860})
+            page = browser.new_page(viewport={"width": 1280, "height": 860},
+                                    permissions=["clipboard-read", "clipboard-write"])  # for Copy details
             page.on("console", lambda m: problems.append(f"console {m.type}: {m.text}") if m.type == "error" else None)
             page.on("pageerror", lambda e: problems.append(f"page error: {e}"))
             if python:

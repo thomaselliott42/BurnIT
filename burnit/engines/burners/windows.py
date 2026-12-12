@@ -12,6 +12,7 @@ import contextlib
 import ctypes
 import struct
 import threading
+import time
 from pathlib import Path
 
 from .. import BurnItem, Cancelled, DiscTrack, Drive, EngineError
@@ -91,14 +92,24 @@ def media_of(rec) -> tuple[str, bool]:
     return ("blank" if blank else "used"), kind == CDRW
 
 
-class Progress:
-    """Turns IMAPI2's Update events into one 0..1 figure for the whole disc."""
+# What IMAPI2 says it's doing (IMAPI_FORMAT2_TAO_WRITE_ACTION, IMAPI_FORMAT2_DATA_WRITE_ACTION).
+TAO_ACTIONS = {0: "unknown", 1: "preparing", 2: "writing", 3: "finishing"}
+DATA_ACTIONS = {0: "checking the disc", 1: "formatting", 2: "getting the drive ready", 3: "calibrating the laser",
+                4: "writing", 5: "finishing", 6: "done", 7: "verifying"}
 
-    def __init__(self, durations: list[float], report, cancel: threading.Event):
+
+class Progress:
+    """Turns IMAPI2's Update events into one 0..1 figure for the whole disc, and notes them in
+    the burn log about once a second (IMAPI2 prints nothing, so this is all there is to see)."""
+
+    def __init__(self, durations: list[float], report, cancel: threading.Event, log=None, actions=TAO_ACTIONS):
         self.durations = durations
         self.report = report
         self.cancel = cancel
         self.index = 0  # which track is being written (0-based)
+        self.log = log
+        self.actions = actions
+        self.logged: tuple[float, int] | None = None  # (when, last sector written) at the last log line
 
     def update(self, source, args) -> None:
         try:
@@ -106,7 +117,9 @@ class Progress:
             start, count, last = ev.StartLba, ev.SectorCount, ev.LastWrittenLba
             fraction = (last - start) / count if count else 0.0
         except Exception:
-            fraction = 0.0
+            ev, fraction = None, 0.0
+        if ev is not None and self.log is not None:
+            self.note(ev)
         self.report(overall(self.durations, self.index, fraction))
         if self.cancel.is_set():  # IMAPI2 lets you cancel from inside its own progress event
             try:
@@ -114,6 +127,36 @@ class Progress:
             except Exception:
                 with contextlib.suppress(Exception):
                     source.CancelWrite()
+
+
+    def note(self, ev, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        if self.logged is not None and now - self.logged[0] < 1.0:
+            return
+        parts = []
+
+        def get(name):
+            try:
+                return getattr(ev, name)
+            except Exception:  # not every kind of event has every figure
+                return None
+
+        action = get("CurrentAction")
+        if action is not None:
+            parts.append(self.actions.get(int(action), f"action {action}"))
+        track = get("CurrentTrackNumber")
+        if track:
+            parts.append(f"track {track}")
+        last, start, count = get("LastWrittenLba"), get("StartLba"), get("SectorCount")
+        if last is not None and count:
+            parts.append(f"sector {last - (start or 0)} of {count}")
+        if last is not None and self.logged is not None and now > self.logged[0] and last >= self.logged[1]:
+            parts.append(f"about {(last - self.logged[1]) / (now - self.logged[0]) / 75:.1f}x")  # 75 sectors a second is 1x
+        used, total = get("UsedSystemBuffer"), get("TotalSystemBuffer")
+        if used is not None and total:
+            parts.append(f"buffer {100 * used // total}% full")
+        self.logged = (now, last if last is not None else (self.logged[1] if self.logged else 0))
+        self.log("IMAPI2: " + (", ".join(parts) or "busy"))
 
 
 def dispatch_of(obj):
@@ -181,7 +224,9 @@ class WindowsBurner:
         with com(), contextlib.suppress(Exception):
             find_recorder(drive_id).EjectMedia()
 
-    def erase(self, drive_id: str, progress, cancel: threading.Event) -> None:
+    def erase(self, drive_id: str, progress, cancel: threading.Event, log=None) -> None:
+        log = log or (lambda line: None)
+        log(f"IMAPI2: quick erase of the disc in {drive_id}")
         with com():
             rec = find_recorder(drive_id)
             eraser = dispatch("IMAPI2.MsftDiscFormat2Erase")
@@ -191,26 +236,37 @@ class WindowsBurner:
             try:
                 eraser.EraseMedia()
             except Exception as e:
+                log(f"IMAPI2: erasing failed with error 0x{hresult(e):08X}")
                 raise EngineError("burn", f"Wiping the disc failed (0x{hresult(e):08X}).") from e
+        log("IMAPI2: erased")
         progress(1.0)
 
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress, cancel: threading.Event) -> None:
+             eject: bool, label: str, progress, cancel: threading.Event, log=None) -> None:
         import win32com.client
 
+        log = log or (lambda line: None)
         with com():
             rec = find_recorder(drive_id)
             rec.AcquireExclusiveAccess(True, "BurnIT")
             try:
+                which = f" ({str(rec.VendorId).strip()} {str(rec.ProductId).strip()}, firmware {str(rec.ProductRevision).strip()})"
+            except Exception:
+                which = ""
+            log(f"IMAPI2: burning {len(items)} {'files' if mode == 'mp3' else 'tracks'} on {drive_id}{which}")
+            try:
                 if mode == "mp3":
-                    self._burn_data(rec, items, speed, label, progress, cancel, win32com.client)
+                    self._burn_data(rec, items, speed, label, progress, cancel, win32com.client, log)
                 else:
-                    self._burn_audio(rec, items, speed, progress, cancel, win32com.client)
+                    self._burn_audio(rec, items, speed, progress, cancel, win32com.client, log)
             except Cancelled:
+                log("IMAPI2: cancelled")
                 raise
-            except EngineError:
+            except EngineError as e:
+                log(f"IMAPI2: {e.message}")
                 raise
             except Exception as e:
+                log(f"IMAPI2: stopped with error 0x{hresult(e):08X} ({e})")
                 if cancel.is_set():
                     raise Cancelled() from e
                 raise EngineError("burn", f"The drive stopped (IMAPI2 error 0x{hresult(e):08X}).") from e
@@ -221,8 +277,8 @@ class WindowsBurner:
                 with contextlib.suppress(Exception):
                     rec.EjectMedia()
 
-    def _burn_audio(self, rec, items, speed, progress, cancel, client) -> None:
-        tracker = Progress([i.duration for i in items], progress, cancel)
+    def _burn_audio(self, rec, items, speed, progress, cancel, client, log) -> None:
+        tracker = Progress([i.duration for i in items], progress, cancel, log, TAO_ACTIONS)
         tao = client.DispatchWithEvents("IMAPI2.MsftDiscFormat2TrackAtOnce", events_for(tracker))
         tao.Recorder = rec
         tao.ClientName = "BurnIT"
@@ -237,19 +293,22 @@ class WindowsBurner:
                 if cancel.is_set():
                     raise Cancelled()
                 tracker.index = index
+                log(f"IMAPI2: adding track {index + 1}")
                 tao.AddAudioTrack(stream_of(Path(item.path)))
         finally:
+            log("IMAPI2: closing the disc")
             tao.ReleaseMedia()  # closes the disc so it plays in any CD player
+        log("IMAPI2: finished")
         progress(1.0)
 
-    def _burn_data(self, rec, items, speed, label, progress, cancel, client) -> None:
+    def _burn_data(self, rec, items, speed, label, progress, cancel, client, log) -> None:
         image = dispatch("IMAPI2FS.MsftFileSystemImage")
         image.ChooseImageDefaults(rec)
         image.FileSystemsToCreate = FS_ISO9660 | FS_JOLIET
         image.VolumeName = "".join(c for c in label if c.isalnum() or c in " _")[:16].strip() or "BurnIT"
         image.Root.AddTree(str(Path(items[0].path).parent), False)
         result = image.CreateResultImage()
-        tracker = Progress([1.0], progress, cancel)
+        tracker = Progress([1.0], progress, cancel, log, DATA_ACTIONS)
         writer = client.DispatchWithEvents("IMAPI2.MsftDiscFormat2Data", events_for(tracker))
         writer.Recorder = rec
         writer.ClientName = "BurnIT"
@@ -258,6 +317,7 @@ class WindowsBurner:
             with contextlib.suppress(Exception):
                 writer.SetWriteSpeed(75 * SPEEDS[speed], False)
         writer.Write(result.ImageStream)
+        log("IMAPI2: finished")
         progress(1.0)
 
 

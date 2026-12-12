@@ -257,6 +257,34 @@ def test_a_failed_burn_reports_where_it_stopped_and_can_be_retried(tmp_path):
     wait_for(c, done)
 
 
+def test_every_burn_leaves_a_log_of_what_the_drive_said(tmp_path):
+    c, settings, _ = make(tmp_path, demo_fail_burn=True)
+    assert not c.burn_log()["ok"]  # nothing burnt yet
+    c.add_link(YT + "one")
+    c.add_link(YT + "two")
+    wait_for(c, all_ready)
+    titles = [t["title"] for t in c.snapshot()["disc"]["tracks"]]
+    c.start_burn()
+    wait_for(c, lambda s: s["phase"] == "burn_failed")
+    logs = list((tmp_path / "logs").glob("burn-*.log"))
+    assert len(logs) == 1
+    text = logs[0].read_text()
+    assert c.burn_log() == {"ok": True, "text": text}
+    for expected in ("DVD-RW drive (pretend)", "holding a blank disc", "an audio CD", "Settings: speed 16",
+                     "2 tracks:", *titles, "== Converting the audio", "== Burning at speed 16",
+                     "   | $ demo-burner", "   | Track 01:", "Errno: 5", "== Failed: The drive reported a write error"):
+        assert expected in text, expected
+    assert text.index("== Converting") < text.index("== Burning") < text.index("== Failed")
+
+    settings.set("demo_fail_burn", False)
+    c.retry_burn("8")
+    c.continue_burn()
+    wait_for(c, done)
+    assert len(list((tmp_path / "logs").glob("burn-*.log"))) == 2
+    text = c.burn_log()["text"]
+    assert "Burning at speed 8" in text and "Fixating..." in text and text.rstrip().endswith("== Done")
+
+
 def test_cancelling_a_burn_goes_back_to_editing(tmp_path):
     c, _, lib = make(tmp_path)
     c.add_link(YT + "one")

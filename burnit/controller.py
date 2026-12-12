@@ -13,12 +13,14 @@ import hashlib
 import itertools
 import logging
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 import webbrowser
 from dataclasses import asdict
@@ -29,6 +31,7 @@ from urllib.parse import urlparse
 from . import APP_NAME, __version__, capacity
 from .audio import Ffmpeg, gain_for
 from .awake import NoKeepAwake
+from .burnlog import BurnLog, describe_drive
 from .cache import AudioCache
 from .engines import BurnItem, Cancelled, DiscTrack, EngineError, Engines, TrackInfo
 from .engines.ytdlp import safe_key, video_id
@@ -71,6 +74,11 @@ def ok(**extra) -> dict:
 
 def refuse(message: str) -> dict:
     return {"ok": False, "message": message}
+
+
+def fmt_length(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    return f"{seconds // 60}:{seconds % 60:02d}"
 
 
 def file_name(text: str, limit: int = 60) -> str:
@@ -203,6 +211,7 @@ class Controller:
         self._burn: dict | None = None
         self._done: dict | None = None
         self._failure: dict | None = None
+        self._burn_log: BurnLog | None = None  # the latest burn's (see burnlog.py)
         self._notice: dict | None = None
         self._notice_ids = itertools.count(1)
         self._tools = engines.tools.status()
@@ -884,6 +893,21 @@ class Controller:
         self._changed()
         return ok()
 
+    def burn_log(self) -> dict:
+        """The latest burn's log as text, for the Burn failed screen's Copy details."""
+        with self._lock:
+            burn_log = self._burn_log
+        if burn_log is not None:
+            return ok(text=burn_log.text())
+        folder = self._data_dir / "logs" if self._data_dir else None
+        logs = sorted(folder.glob("burn-*.log"), key=lambda p: p.stat().st_mtime) if folder and folder.is_dir() else []
+        if logs:  # from before BurnIT was last started
+            try:
+                return ok(text=logs[-1].read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+        return refuse("There’s no burn to show details of yet.")
+
     # ------------------------------------------------------------------ media for the window
 
     def audio_path(self, key: str) -> Path | None:
@@ -1240,15 +1264,32 @@ class Controller:
 
         self._background(watch)
 
+    def _start_log(self, drive_id: str) -> BurnLog:
+        burn_log = BurnLog(self._data_dir / "logs" if self._data_dir else None)
+        with self._lock:
+            self._burn_log = burn_log
+            drive = next((d for d in self._drives if d.id == drive_id), None)
+            mode, name = self._disc.mode, self._disc.name
+        s = self._settings
+        burn_log.write(f"BurnIT {__version__}{' (demo)' if self._engines.demo else ''} on {platform.platform()}")
+        burn_log.write(f"Disc: “{name}”, {'an audio CD' if mode == 'audio' else 'an MP3 CD'}")
+        burn_log.write(f"Drive: {describe_drive(drive)}")
+        burn_log.write(f"Settings: speed {s.get('burn_speed')}, check after burning {'on' if s.get('verify') else 'off'}, "
+                       f"eject {'on' if s.get('eject') else 'off'}, even out volume {'on' if s.get('level_volume') else 'off'}")
+        return burn_log
+
     def _run_burn(self, drive_id: str, skip_failed: bool, erase: bool) -> None:
         cancel = self._burn_cancel
         work: Path | None = None
+        burn_log = self._start_log(drive_id)
         self._awake.start()  # the computer going to sleep mid-burn would ruin the disc
         try:
             # 0. Wipe a CD-RW first, if asked.
             if erase:
+                burn_log.step("Wiping the CD-RW")
                 try:
-                    self._engines.burner.erase(drive_id, lambda f: self._set_burn(percent=int(100 * f)), cancel)
+                    self._engines.burner.erase(drive_id, lambda f: self._set_burn(percent=int(100 * f)), cancel,
+                                               log=burn_log.tool)
                 except Cancelled:
                     self._finish_cancel(ruined=False)
                     return
@@ -1270,6 +1311,7 @@ class Controller:
 
             # 1. Wait for any downloads (or copying off a CD) that are still going. A library
             #    track whose length was only just read turns up as saved, so it's queued here too.
+            burn_log.step("Waiting for downloads to finish")
             while True:
                 with self._lock:
                     late = self._queue_saved()
@@ -1281,6 +1323,7 @@ class Controller:
                 for track_id in late:
                     self._background(self._download, track_id)
                 if failed:
+                    burn_log.write("Stopped before burning: a track couldn’t be downloaded or copied.")
                     self._changed()
                     return
                 if not pending:
@@ -1301,10 +1344,17 @@ class Controller:
                     if problem[1]:
                         self._notice = {"id": next(self._notice_ids), "tone": "error", "text": problem[1]}
             if problem is not None:
+                burn_log.write(f"Stopped before burning: {problem[1] or problem[0]}")
                 self._changed()
                 return
+            burn_log.write(f"{len(ready)} tracks:")
+            for n, t in enumerate(ready, 1):
+                source = {"file": "a file on this computer", "disc": "copied off a CD"}.get(t.source, "YouTube")
+                burn_log.write(f"  {n:2d}. {t.title}{' – ' + t.artist if t.artist else ''}  {fmt_length(t.duration)} "
+                               f"({t.duration:.2f} s, from {source})")
 
             # 3. Convert to CD audio (or MP3s), levelling the volume if asked.
+            burn_log.step("Converting the audio")
             with self._lock:
                 gap = capacity.GAP_SECONDS if mode == "audio" else 0.0
                 spans, at = [], 0.0
@@ -1327,6 +1377,7 @@ class Controller:
 
             # 4. Burn.
             speed = self._settings.get("burn_speed")
+            burn_log.step(f"Burning at speed {speed}")
             with self._lock:
                 total = self._burn["total"]
                 self._burn.update(step="burn", written=0.0, percent=0, started=time.monotonic(), speed=speed,
@@ -1350,7 +1401,8 @@ class Controller:
 
             try:
                 self._engines.burner.burn(drive_id, items, mode, speed, bool(self._settings.get("verify")),
-                                          bool(self._settings.get("eject")), label, progress, cancel)
+                                          bool(self._settings.get("eject")), label, progress, cancel,
+                                          log=burn_log.tool)
             except Cancelled:
                 self._finish_cancel(ruined=True)
                 return
@@ -1358,15 +1410,18 @@ class Controller:
                 self._finish_failure(e)
                 return
             except Exception as e:
+                burn_log.write(traceback.format_exc().rstrip())
                 self._finish_failure(EngineError("burn", f"The burn stopped unexpectedly ({type(e).__name__})."))
                 return
 
             # 5. Finalise, then save it to the library.
+            burn_log.step("Finishing")
             self._set_burn(step="finalise", percent=100, written=self._burn["total"] if self._burn else 0)
             time.sleep(0.6)
             self._finish_done(speed)
         except Exception as e:  # something unforeseen: never leave the window stuck on "burning"
             log.exception("the burn stopped unexpectedly")
+            burn_log.write(traceback.format_exc().rstrip())
             with self._lock:
                 stuck = self._phase == BURNING
                 step = (self._burn or {}).get("step")
@@ -1441,6 +1496,7 @@ class Controller:
         return [f.result() for f in futures]
 
     def _finish_done(self, speed: str) -> None:
+        self._note("== Done")
         with self._lock:
             written = [t for t in self._disc.tracks if t.id in set(self._burning_ids)]
             tracks = [{"url": t.url, "title": t.title, "artist": t.artist, "duration": t.duration,
@@ -1453,6 +1509,7 @@ class Controller:
             entry_id, saved = self._library.add(name, mode, tracks, total)["id"], True
         except Exception:  # a full disk, say: the CD is fine, so say so and keep the audio for another go
             log.exception("saving the disc to the library failed")
+            self._note("Couldn’t save the disc to the library: " + traceback.format_exc().strip().splitlines()[-1])
             entry_id, saved = uuid.uuid4().hex[:10], False
         if saved and not self._settings.get("keep_audio"):
             # Downloads can come back, and so can files still on this computer. Copies of a CD,
@@ -1482,7 +1539,14 @@ class Controller:
         self._refresh_drives()
         self._changed()
 
+    def _note(self, text: str) -> None:
+        with self._lock:
+            burn_log = self._burn_log
+        if burn_log is not None:
+            burn_log.write(text)
+
     def _finish_cancel(self, ruined: bool) -> None:
+        self._note(f"== Cancelled{' (the disc can’t be used now)' if ruined else ' (the disc wasn’t touched)'}")
         with self._lock:
             self._phase, self._burn = IDLE, None
             self._burning_spans = []
@@ -1493,6 +1557,7 @@ class Controller:
             self._notify("Burn cancelled. The disc wasn’t touched.")
 
     def _finish_failure(self, error: EngineError, before_burn: bool = False) -> None:
+        self._note(f"== Failed{' before the laser came on' if before_burn else ''}: {error.message}")
         with self._lock:
             b = self._burn or {}
             written, total = b.get("written", 0.0), b.get("total", 0.0)

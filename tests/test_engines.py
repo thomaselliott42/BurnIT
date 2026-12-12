@@ -358,10 +358,56 @@ def test_a_failing_burn_tool_becomes_a_burn_error(tmp_path, monkeypatch):
         sys.exit(255)
     """)
     monkeypatch.setattr(linux, "burn_tool", lambda: str(exe))
+    lines = []
     with pytest.raises(EngineError) as e:
         linux.LinuxBurner().burn("/dev/sr0", [BurnItem("t", 60, tmp_path / "a.wav")], "audio", "8", True, False,
-                                 "x", lambda f: None, threading.Event())
+                                 "x", lambda f: None, threading.Event(), log=lines.append)
     assert e.value.kind == "burn" and "write error" in e.value.message
+    # The burn log gets the command, everything the tool said, and how it ended.
+    assert lines[0].startswith("$ ") and "dev=/dev/sr0" in lines[0] and "speed=8" in lines[0]
+    assert lines[1:] == ["wodim: Input/output error. write_g1: scsi sendcmd: no error", "wodim: A write error occurred.",
+                         "(it ended with exit code 255)"]
+
+
+def test_windows_progress_goes_in_the_log_about_once_a_second():
+    from burnit.engines.burners import windows
+
+    class Event:  # what IMAPI2's track-at-once Update event carries
+        CurrentAction, CurrentTrackNumber, StartLba, SectorCount = 2, 1, 0, 30000
+        UsedSystemBuffer, TotalSystemBuffer = 7, 8
+
+        def __init__(self, last):
+            self.LastWrittenLba = last
+
+    lines = []
+    progress = windows.Progress([60.0], lambda f: None, threading.Event(), lines.append, windows.TAO_ACTIONS)
+    progress.note(Event(0), now=100.0)
+    progress.note(Event(600), now=100.5)    # too soon: not logged
+    progress.note(Event(1200), now=101.0)   # 1200 sectors in a second: 16x
+    assert lines == ["IMAPI2: writing, track 1, sector 0 of 30000, buffer 87% full",
+                     "IMAPI2: writing, track 1, sector 1200 of 30000, about 16.0x, buffer 87% full"]
+
+
+def test_burn_logs_keep_the_newest_twenty_and_leave_out_the_home_folder(tmp_path):
+    import os
+
+    from burnit.burnlog import BurnLog
+
+    folder = tmp_path / "logs"
+    folder.mkdir()
+    for i in range(25):
+        old = folder / f"burn-2026-01-{i + 1:02d}-120000.log"
+        old.write_text("old")
+        os.utime(old, (1_000_000 + i, 1_000_000 + i))
+    log = BurnLog(folder)
+    log.step("Burning")
+    log.tool(f"$ wodim -audio {Path.home() / 'Library' / '01.wav'}")
+    logs = sorted(folder.glob("burn-*.log"))
+    assert len(logs) == 20 and log.path in logs
+    assert not (folder / "burn-2026-01-05-120000.log").exists() and (folder / "burn-2026-01-25-120000.log").exists()
+    text = log.path.read_text()
+    assert "== Burning" in text and "$ wodim -audio ~" in text and str(Path.home()) not in text
+    assert log.text() == text
 
 
 # ---------------------------------------------------------------------- macOS burning

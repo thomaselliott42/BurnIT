@@ -129,6 +129,9 @@ class Api:
     def cancel_burn(self) -> dict:
         return self._controller.cancel_burn()
 
+    def burn_log(self) -> dict:
+        return self._controller.burn_log()
+
     def dismiss(self) -> dict:
         return self._controller.dismiss()
 
