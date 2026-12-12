@@ -465,6 +465,161 @@ def test_mac_burner_runs_drutil(tmp_path, monkeypatch):
     assert "-speed" not in args and seen[-1] == 1.0
 
 
+# ---------------------------------------------------------------------- checking a disc after burning
+
+def test_comparing_what_reads_back_with_what_was_burned():
+    from burnit.engines import DiscTrack
+    from burnit.engines.burners import compare_files, compare_tracks, spots, where
+
+    found = [DiscTrack(1, 62.0), DiscTrack(2, 30.5)]  # each runs on into the 2-second gap after it
+    assert compare_tracks(found, [60.0, 30.4]) is None
+    assert compare_tracks(found, [60.0]) == "The disc has 2 tracks on it, but 1 were burned."
+    assert compare_tracks(found, [60.0, 40.0]) == "Track 2 reads back as 0:30 long, but 0:40 was burned."
+    assert compare_tracks(found, [55.0, 30.0]).startswith("Track 1 reads back as 1:02")
+
+    on_disc = {"01 ONE.MP3": 1000, "02 two.mp3": 2000}
+    assert compare_files(on_disc, [("01 One.mp3", 1000), ("02 two.mp3", 2000)]) is None  # names in any case
+    assert compare_files(on_disc, [("03 three.mp3", 10)]) == "“03 three.mp3” isn’t on the disc."
+    assert "wrong size (2,000 bytes, not 2,001)" in compare_files(on_disc, [("02 two.mp3", 2001)])
+
+    assert spots(60.0) == [0.0, 29.0, 57.5]
+    assert spots(1.0) == [0.0]  # a tiny track is read once
+    assert [where(at, 60.0) for at in spots(60.0)] == ["at its start", "in the middle", "near its end"]
+    assert linux.cd_time(0) == "0:00.00" and linux.cd_time(75.5) == "1:15.37"
+
+
+def test_isoinfo_listing_gives_the_files_at_the_top_of_the_disc():
+    text = """
+Directory listing of /
+d---------   0    0    0            2048 Dec 12 2026 [     23 02]  .
+d---------   0    0    0            2048 Dec 12 2026 [     23 02]  ..
+----------   0    0    0         4180032 Dec 12 2026 [     24 00]  01 First Song.mp3;1
+----------   0    0    0          512000 Dec 12 2026 [   2066 00]  02 Second.mp3
+
+Directory listing of /extra/
+----------   0    0    0             100 Dec 12 2026 [   3000 00]  hidden.mp3
+"""
+    assert linux.parse_isoinfo(text) == {"01 First Song.mp3": 4180032, "02 Second.mp3": 512000}
+
+
+CDPARANOIA = r"""
+    import os, pathlib, sys
+    args = sys.argv[1:]
+    with open(os.environ["CALLS"], "a") as f:
+        f.write(" ".join(args) + "\n")
+    if "-Q" in args:
+        sys.stderr.write(
+            "Table of contents (audio tracks only):\n"
+            "track        length               begin        copy pre ch\n"
+            "===========================================================\n"
+            "  1.     4650 [01:02.00]        0 [00:00.00]    no   no  2\n"
+            "  2.     2288 [00:30.38]     4650 [01:02.00]    no   no  2\n"
+            "TOTAL    6938 [01:32.38]    (audio only)\n")
+        sys.exit(0)
+    span, out = args[-2], args[-1]
+    if os.environ.get("BAD_SPAN") and span.startswith(os.environ["BAD_SPAN"]):
+        print("scsi_read error: sector=12345", file=sys.stderr)
+        sys.exit(1)
+    pathlib.Path(out).write_bytes(bytes(44 + 2352 * 150))
+"""
+
+
+@posix_only
+def test_linux_check_reads_the_track_list_then_a_little_of_every_track(tmp_path, monkeypatch):
+    fake_tool(tmp_path, "cdparanoia", CDPARANOIA)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("CALLS", str(tmp_path / "calls.txt"))
+    lines = []
+    linux.LinuxReader().check("/dev/sr0", [60.0, 30.4], [], "audio", threading.Event(), log=lines.append)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert calls[0] == "-Q -d /dev/sr0"
+    reads = [c.split()[-2] for c in calls[1:]]
+    assert reads[:3] == ["1[0:00.00]-1[0:02.00]", "1[0:30.00]-1[0:32.00]", "1[0:59.37]-1[1:01.37]"]
+    assert len(reads) == 6 and reads[3].startswith("2[0:00.00]")
+    assert "Read back: track 1 1:02, track 2 0:31" in lines
+
+    with pytest.raises(EngineError) as e:  # a track that was burned short
+        linux.LinuxReader().check("/dev/sr0", [60.0, 40.0], [], "audio", threading.Event())
+    assert e.value.kind == "verify" and "Track 2 reads back as 0:31 long" in e.value.message
+
+    monkeypatch.setenv("BAD_SPAN", "2[0:14")  # the middle of track 2 won't read
+    with pytest.raises(EngineError) as e:
+        linux.LinuxReader().check("/dev/sr0", [60.0, 30.4], [], "audio", threading.Event())
+    assert (e.value.kind, e.value.message) == ("verify", "Track 2 wouldn’t read back in the middle.")
+
+
+@posix_only
+def test_linux_check_says_plainly_when_it_cant_check(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))  # no cdparanoia, no isoinfo
+    with pytest.raises(EngineError) as e:
+        linux.LinuxReader().check("/dev/sr0", [60.0], [], "audio", threading.Event())
+    assert e.value.kind == "unchecked" and "cdparanoia" in e.value.message
+    monkeypatch.setattr(linux.Path, "read_text", lambda self, *a, **k: "")  # nothing mounted
+    with pytest.raises(EngineError) as e:
+        linux.LinuxReader().check("/dev/sr0", [], [("01 a.mp3", 10)], "mp3", threading.Event())
+    assert e.value.kind == "unchecked" and "isoinfo" in e.value.message
+
+
+@posix_only
+def test_linux_check_of_an_mp3_disc_lists_its_files(tmp_path, monkeypatch):
+    fake_tool(tmp_path, "isoinfo", """
+        print("Directory listing of /")
+        print("----------   0    0    0            1000 Dec 12 2026 [     24 00]  01 One.mp3;1")
+        print("----------   0    0    0            2000 Dec 12 2026 [     25 00]  02 Two.mp3;1")
+    """)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(linux.Path, "read_text", lambda self, *a, **k: "")  # nothing mounted
+    lines = []
+    linux.LinuxReader().check("/dev/sr0", [], [("01 One.mp3", 1000), ("02 Two.mp3", 2000)], "mp3",
+                              threading.Event(), log=lines.append)
+    assert lines == ["Read back with isoinfo: 2 files"]
+    with pytest.raises(EngineError) as e:
+        linux.LinuxReader().check("/dev/sr0", [], [("01 One.mp3", 1000), ("03 Three.mp3", 5)], "mp3",
+                                  threading.Event())
+    assert (e.value.kind, e.value.message) == ("verify", "“03 Three.mp3” isn’t on the disc.")
+
+
+def test_windows_check_reads_the_table_of_contents_then_raw_sectors(monkeypatch):
+    closed, reads = [], []
+    monkeypatch.setattr(ctypes, "windll", type("W", (), {"kernel32": type("K", (), {
+        "CloseHandle": staticmethod(lambda h: closed.append(h.value))})})(), raising=False)
+    reader = win.WindowsReader()
+    monkeypatch.setattr(reader, "_open", lambda drive_id: 7)
+    monkeypatch.setattr(reader, "_toc", lambda handle: None)
+    monkeypatch.setattr(win, "toc_tracks", lambda toc: [(1, 0, 4650), (2, 4650, 2288)])
+    bad = set()
+    monkeypatch.setattr(reader, "_raw", lambda handle, first, count, buf: reads.append((first, count)) or first not in bad)
+    reader.check("E:", [60.0, 30.4], [], "audio", threading.Event())
+    assert reads[:3] == [(0, 150), (30 * 75, 150), (int(59.5 * 75), 150)] and len(reads) == 6
+    assert closed == [7]
+
+    bad.add(4650 + int(14.25 * 75))  # the middle of track 2
+    with pytest.raises(EngineError) as e:
+        reader.check("E:", [60.0, 30.4], [], "audio", threading.Event())
+    assert (e.value.kind, e.value.message) == ("verify", "Track 2 wouldn’t read back in the middle.")
+
+
+@posix_only
+def test_a_mac_disc_that_burns_but_fails_drutils_check(tmp_path, monkeypatch):
+    exe = fake_tool(tmp_path, "drutil", """
+        import sys
+        print("Writing track 1: 100%"); print("Verifying..."); print("Burn failed: Verification failed."); sys.exit(1)
+    """)
+    monkeypatch.setattr(macos, "drutil", lambda: str(exe))
+    with pytest.raises(EngineError) as e:
+        macos.MacBurner().burn("1", [BurnItem("t", 60, tmp_path / "01.aiff")], "audio", "8", True, True, "Mix",
+                               lambda f: None, threading.Event())
+    assert e.value.kind == "verify" and e.value.message.startswith("drutil couldn’t read it back")
+
+
+def test_a_mac_checks_while_it_burns_so_the_reader_doesnt():
+    assert macos.MacBurner.verifies_itself and not linux.LinuxBurner.verifies_itself
+    assert not win.WindowsBurner.verifies_itself
+    with pytest.raises(EngineError) as e:
+        macos.MacReader().check("1", [60.0], [], "audio", threading.Event())
+    assert e.value.kind == "unchecked"
+
+
 # ---------------------------------------------------------------------- Windows reading (the parts that aren't COM)
 
 def test_windows_table_of_contents():

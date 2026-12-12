@@ -120,6 +120,7 @@ class DemoDownloader:
 class DemoBurner:
     FAIL_AT = 0.43
     audio_format = "wav"
+    verifies_itself = False  # the demo reader checks it, as on Windows and Linux
 
     def __init__(self, settings, pace: float):
         self._settings = settings
@@ -208,10 +209,28 @@ class DemoBurner:
 class DemoReader:
     """Reads the pretend CD: the last disc burned in this session, or a little sample disc."""
 
-    def __init__(self, burner: DemoBurner, ffmpeg: Ffmpeg, pace: float):
+    def __init__(self, burner: DemoBurner, ffmpeg: Ffmpeg, pace: float, settings=None):
         self._burner = burner
         self._ffmpeg = ffmpeg
         self._pace = pace
+        self._settings = settings
+
+    def check(self, drive_id: str, expected: list[float], files: list[tuple[str, int]], mode: str,
+              cancel: threading.Event, log=None) -> None:
+        log = log or (lambda line: None)
+        if mode == "mp3":
+            log(f"Read back {len(files)} files (pretend)")
+            names = [f"“{name}”" for name, _size in files]
+        else:
+            log("Read back: " + ", ".join(f"track {n} {int(s) // 60}:{int(s) % 60:02d}" for n, s in enumerate(expected, 1)))
+            names = [f"Track {n}" for n in range(1, len(expected) + 1)]
+        for n, name in enumerate(names, 1):
+            if cancel.wait(0.5 * self._pace):  # long enough to see the Check step
+                raise Cancelled()
+            if self._settings is not None and self._settings.get("demo_fail_check") and n == min(2, len(names)):
+                log(f"{name}: read error in the middle (pretend)")
+                raise EngineError("verify", f"{name} wouldn’t read back in the middle.")
+            log(f"{name}: start, middle and end read fine (pretend)")
 
     def available(self) -> tuple[bool, str]:
         return True, ""
@@ -295,7 +314,7 @@ def demo_engines(settings, ffmpeg: Ffmpeg | None = None, pace: float = 1.0) -> E
         resolver=DemoResolver(pace),
         downloader=DemoDownloader(ffmpeg, pace),
         burner=burner,
-        reader=DemoReader(burner, ffmpeg, pace),
+        reader=DemoReader(burner, ffmpeg, pace, settings),
         tools=tools,
         demo=True,
     )

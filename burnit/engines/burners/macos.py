@@ -113,6 +113,7 @@ def track_files(folder: Path) -> list[tuple[int, Path, str]]:
 
 class MacBurner:
     audio_format = "aiff"
+    verifies_itself = True  # drutil reads the disc back as part of burning, unless told -noverify
 
     def available(self) -> tuple[bool, str]:
         return (True, "") if Path(drutil()).exists() else (False, "drutil is missing from this Mac.")
@@ -178,6 +179,8 @@ class MacBurner:
 
         code, output = stream(args, on_line, cancel, log=log)
         if code != 0 or "burn failed" in output.lower():
+            if stage["name"] == "verifying":  # it burned all the way, then didn't read back
+                raise EngineError("verify", f"drutil couldn’t read it back: {last_error(output)}")
             raise EngineError("burn", f"The drive stopped: {last_error(output)}")
 
 
@@ -218,3 +221,7 @@ class MacReader:
         if not path.is_file():
             raise EngineError("disc", "The CD came out before it was copied. Put it back and retry.")
         return path  # ffmpeg reads straight from the disc
+
+    def check(self, drive_id: str, expected, files, mode: str, cancel, log=None) -> None:
+        # Never needed: MacBurner.verifies_itself, as drutil checks the disc while burning.
+        raise EngineError("unchecked", "On a Mac, drutil checks the disc while it burns.")

@@ -19,6 +19,8 @@ from ...audio import hidden_window
 from .. import Cancelled, EngineError
 
 SPEEDS = {"max": None, "24": 24, "16": 16, "8": 8}
+CHECK_SECONDS = 50  # the read test after a burn stops here, so the whole check takes about a minute
+SPOT = 2.0          # seconds read at each place
 
 
 def system_burner():
@@ -55,6 +57,7 @@ def system_reader():
 
 class Unsupported:
     audio_format = "wav"
+    verifies_itself = False
 
     def available(self) -> tuple[bool, str]:
         return False, "BurnIT can’t burn discs on this system yet."
@@ -79,6 +82,9 @@ class Unsupported:
 
     def extract(self, *args, **kwargs):
         raise EngineError("disc", "Reading discs isn’t supported on this system.")
+
+    def check(self, *args, **kwargs):
+        raise EngineError("unchecked", "Checking discs isn’t supported on this system.")
 
 
 def run(cmd: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
@@ -157,6 +163,50 @@ def last_error(output: str) -> str:
         if re.search(r"error|fail|cannot|can't|unable|denied|abort", ln, re.I):
             return ln[:200]
     return lines[-1][:200] if lines else "no details"
+
+
+def compare_tracks(found: list, expected: list[float]) -> str | None:
+    """What's wrong with the tracks read back from a disc (DiscTrack), or None if they're as burned.
+
+    Read back, a track runs on into the 2-second gap before the next one, so each may be up
+    to 2 seconds longer than it was, plus a little for rounding to whole sectors."""
+    if len(found) != len(expected):
+        return (f"The disc has {len(found)} track{'s' if len(found) != 1 else ''} on it, "
+                f"but {len(expected)} were burned.")
+    for t, length in zip(found, expected):
+        if not length - 1.0 <= t.duration <= length + 3.0:
+            return f"Track {t.number} reads back as {clock(t.duration)} long, but {clock(length)} was burned."
+    return None
+
+
+def compare_files(found: dict[str, int], expected: list[tuple[str, int]]) -> str | None:
+    """What's wrong with the files read back from an MP3 disc ({name: size}), or None."""
+    by_name = {name.casefold(): size for name, size in found.items()}
+    for name, size in expected:
+        got = by_name.get(name.casefold())
+        if got is None:
+            return f"“{name}” isn’t on the disc."
+        if got != size:
+            return f"“{name}” is on the disc, but it’s the wrong size ({got:,} bytes, not {size:,})."
+    return None
+
+
+def spots(length: float) -> list[float]:
+    """Where to read a few seconds of a track: its start, middle and end."""
+    places = [0.0, max(0.0, length / 2 - SPOT / 2), max(0.0, length - SPOT - 0.5)]
+    return sorted({round(p, 2) for p in places})
+
+
+def where(at: float, length: float) -> str:
+    """Which of the spots() a time is, in words."""
+    if at < 1:
+        return "at its start"
+    return "near its end" if at > length / 2 + 1 else "in the middle"
+
+
+def clock(seconds: float) -> str:
+    seconds = max(0, int(round(seconds)))
+    return f"{seconds // 60}:{seconds % 60:02d}"
 
 
 def overall(durations: list[float], index: int, fraction: float) -> float:

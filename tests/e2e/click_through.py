@@ -314,6 +314,8 @@ def click_through(page, shot, problems: list[str], python: bool) -> None:
     wait_text("is ready", 90)
     time.sleep(0.8)
     shot("08-done")
+    badge = page.inner_text(".hero-text .chip")
+    expect("verified" in badge.lower(), f"the done screen says the disc was checked ({badge})")
     drag_disc("[data-spin=done]")
     page.click("text=Back to library")
     wait_text("Previously burnt")
@@ -381,6 +383,28 @@ def click_through(page, shot, problems: list[str], python: bool) -> None:
     copied = page.evaluate("navigator.clipboard.readText()")
     expect("Errno: 5" in copied and "tracks:" in copied, "Copy details copies the burn's log")
     page.click("[data-action=retryBurn]")
+    wait_text("Pop in a blank CD-R")
+
+    # A disc that burns but doesn't read back
+    page.click("[data-nav=settings]")
+    wait_text("Demo engine")
+    page.locator("label.switch-row:has-text('Make burns fail') input").uncheck()
+    page.locator("label.switch-row:has-text('Make checks fail') input").check()
+    expect("macOS" not in page.inner_text("label.switch-row:has-text('Check the disc after burning')"),
+           "checking the disc isn't described as a Mac thing")
+    time.sleep(0.4)
+    page.click("[data-nav=burn]")  # leaving dismissed "Pop in a blank CD-R", so press Burn again
+    wait_text("Music URLs")
+    page.click("[data-action=burn]")
+    wait_text("Pop in a blank CD-R")
+    page.click("[data-action=continueBurn]")
+    wait_text("Checking the disc", 90)
+    expect("Check" in page.inner_text("[data-region=steps]"), "the steps include the check")
+    wait_text("doesn’t read back properly", 60)
+    time.sleep(0.6)
+    shot("12-check-failed")
+    expect("Track 2 wouldn’t read back" in page.inner_text("body"), "the check says which track")
+    page.click("[data-action=retrySlow]")
     wait_text("Pop in a blank CD-R")
 
     accent = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")

@@ -522,6 +522,7 @@
     cancelNo: function () { ui.confirmCancel = false; render(); },
     cancelYes: function () { ui.confirmCancel = false; return send('cancel_burn'); },
     retryBurn: function () { return send('retry_burn', [ui.retrySpeed]); },
+    retrySlow: function () { return send('retry_burn', ['8']); },
     backToTracks: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
     anotherCopy: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
     finish: function () { ui.screen = 'library'; return send('new_disc').then(render); },

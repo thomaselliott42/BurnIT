@@ -22,6 +22,8 @@ class EngineError(Exception):
       engine                       -> update the download engine, then retry
       disc                         -> put the CD back / clean it, then retry
       burn                         -> try again with a new disc
+      verify                       -> the disc burned but doesn't read back properly: burn another, slower
+      unchecked                    -> the disc couldn't be checked after burning (the message says why)
       setup                        -> something needs installing (the message says what)
     """
 
@@ -91,6 +93,9 @@ class Downloader(Protocol):
 
 class Burner(Protocol):
     audio_format: str  # what each audio track should be converted to: wav | aiff | raw
+    # True where the burning tool reads the disc back itself when burn() is asked to verify
+    # (macOS's drutil). Elsewhere the reader's check() does it, after burn() and before ejecting.
+    verifies_itself: bool
 
     def available(self) -> tuple[bool, str]:
         """Whether this computer can burn, and if not, what to install."""
@@ -121,6 +126,16 @@ class DiscReader(Protocol):
     def extract(self, drive_id: str, track: DiscTrack, workdir: Path, progress: ProgressFn,
                 cancel: threading.Event) -> Path:
         """Copy one track off the CD. Returns a file ffmpeg can read."""
+
+    def check(self, drive_id: str, expected: list[float], files: list[tuple[str, int]], mode: str,
+              cancel: threading.Event, log: LogFn | None = None) -> None:
+        """Read a disc that was just burned back, in about a minute at most.
+
+        Audio: the tracks' number and lengths (expected, in seconds) must match, allowing for
+        the 2-second gaps, and a few seconds at the start, middle and end of each must read.
+        MP3: every file (name, size in bytes) must be there at its size.
+        Raises EngineError("verify") if the disc doesn't read back properly, and
+        EngineError("unchecked") if this computer can't check it (saying why)."""
 
 
 class Tools(Protocol):

@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from .. import BurnItem, Cancelled, DiscTrack, Drive, EngineError
-from . import SPEEDS, overall
+from . import CHECK_SECONDS, SPEEDS, SPOT, clock, compare_files, compare_tracks, overall, spots, where
 
 # IMAPI_MEDIA_PHYSICAL_TYPE
 CDROM, CDR, CDRW = 1, 2, 3
@@ -190,6 +190,7 @@ def stream_of(path: Path):
 
 class WindowsBurner:
     audio_format = "raw"  # 44.1 kHz 16-bit stereo, whole 2352-byte sectors, no header
+    verifies_itself = False
 
     def available(self) -> tuple[bool, str]:
         try:
@@ -437,3 +438,80 @@ class WindowsReader:
         finally:
             kernel32.CloseHandle(ctypes.c_void_p(handle))
         return dest
+
+    def check(self, drive_id: str, expected: list[float], files: list[tuple[str, int]], mode: str,
+              cancel: threading.Event, log=None) -> None:
+        log = log or (lambda line: None)
+        if mode == "mp3":
+            problem = compare_files(self._files_on(drive_id, cancel, log), files)
+            if problem:
+                raise EngineError("verify", problem)
+            return
+        handle = None
+        for _ in range(8):  # the drive can take a few seconds to settle after burning
+            try:
+                handle = self._open(drive_id)
+                found = toc_tracks(self._toc(handle))
+                if found:
+                    break
+            except EngineError:
+                pass
+            if handle is not None:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+                handle = None
+            if cancel.wait(2.5):
+                raise Cancelled()
+        if handle is None:
+            raise EngineError("verify", "The disc doesn’t read back at all: Windows can’t see any tracks on it.")
+        try:
+            tracks = [DiscTrack(number=n, duration=count / 75.0) for n, _start, count in found]
+            log("Read back: " + ", ".join(f"track {t.number} {clock(t.duration)}" for t in tracks))
+            problem = compare_tracks(tracks, expected)
+            if problem:
+                raise EngineError("verify", problem)
+            # A quick read test: a couple of seconds at the start, middle and end of each track.
+            deadline = time.monotonic() + CHECK_SECONDS
+            buf = ctypes.create_string_buffer(READ_SECTORS * SECTOR)
+            for n, start, count in found:
+                for at in spots(count / 75.0):
+                    if cancel.is_set():
+                        raise Cancelled()
+                    if time.monotonic() > deadline:
+                        log(f"Out of time for the read test: stopped at track {n}.")
+                        return
+                    first = start + int(at * 75)
+                    want = min(int(SPOT * 75), start + count - first)
+                    if not self._raw(handle, first, want, buf):
+                        raise EngineError("verify", f"Track {n} wouldn’t read back {where(at, count / 75.0)}.")
+                    log(f"Read track {n} at {clock(at)}: fine")
+        finally:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+    def _raw(self, handle, first: int, count: int, buf) -> bool:
+        """Read count audio sectors from sector first. False if the drive couldn't."""
+        kernel32 = ctypes.windll.kernel32
+        returned = ctypes.c_ulong(0)
+        done = 0
+        while done < count:
+            n = min(READ_SECTORS, count - done)
+            info = RAW_READ_INFO((first + done) * 2048, n, CDDA)  # the offset is counted in 2048-byte units
+            if not kernel32.DeviceIoControl(ctypes.c_void_p(handle), IOCTL_CDROM_RAW_READ, ctypes.byref(info),
+                                            ctypes.sizeof(info), buf, n * SECTOR, ctypes.byref(returned), None):
+                return False
+            done += n
+        return True
+
+    def _files_on(self, drive_id: str, cancel: threading.Event, log) -> dict[str, int]:
+        """The files on an MP3 disc, through its drive letter (Windows mounts it after burning)."""
+        root = Path(drive_id.rstrip("\\:") + ":\\")
+        for _ in range(8):
+            try:
+                found = {p.name: p.stat().st_size for p in root.iterdir() if p.is_file()}
+                if found:
+                    log(f"Read back from {root}: {len(found)} files")
+                    return found
+            except OSError:
+                pass
+            if cancel.wait(2.5):
+                raise Cancelled()
+        raise EngineError("verify", "The disc doesn’t read back: Windows can’t see any files on it.")

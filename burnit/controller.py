@@ -76,6 +76,15 @@ def refuse(message: str) -> dict:
     return {"ok": False, "message": message}
 
 
+def pcm_seconds(path: Path | None) -> float:
+    """The length of a converted CD-audio track, from its size: 176,400 bytes a second (a WAV or
+    AIFF header adds a few dozen bytes, nothing that matters here)."""
+    try:
+        return Path(path).stat().st_size / 176400 if path else 0.0
+    except OSError:
+        return 0.0
+
+
 def fmt_length(seconds: float) -> str:
     seconds = max(0, int(round(seconds)))
     return f"{seconds // 60}:{seconds % 60:02d}"
@@ -1229,6 +1238,8 @@ class Controller:
             "converted": 0,
             "eta": None,
             "started": None,
+            # the disc gets read back after burning (where the burning tool doesn't check it itself)
+            "check": bool(self._settings.get("verify")) and not self._engines.burner.verifies_itself,
         }
         self._burning_spans = []
         self._burn_thread = self._background(self._run_burn, drive.id, self._skip_failed, erase)
@@ -1377,11 +1388,14 @@ class Controller:
 
             # 4. Burn.
             speed = self._settings.get("burn_speed")
+            burner = self._engines.burner
+            verify, eject = bool(self._settings.get("verify")), bool(self._settings.get("eject"))
+            check_after = verify and not burner.verifies_itself  # then the disc stays in until it's checked
             burn_log.step(f"Burning at speed {speed}")
             with self._lock:
                 total = self._burn["total"]
                 self._burn.update(step="burn", written=0.0, percent=0, started=time.monotonic(), speed=speed,
-                                  eta=total / SPEED_FACTOR.get(speed, 16))
+                                  eta=total / SPEED_FACTOR.get(speed, 16), check=check_after)
             self._changed()
 
             def progress(fraction: float) -> None:
@@ -1400,25 +1414,56 @@ class Controller:
                 self._changed()
 
             try:
-                self._engines.burner.burn(drive_id, items, mode, speed, bool(self._settings.get("verify")),
-                                          bool(self._settings.get("eject")), label, progress, cancel,
-                                          log=burn_log.tool)
+                burner.burn(drive_id, items, mode, speed, verify, eject and not check_after, label, progress, cancel,
+                            log=burn_log.tool)
             except Cancelled:
                 self._finish_cancel(ruined=True)
                 return
             except EngineError as e:
-                self._finish_failure(e)
+                self._finish_failure(e, after_burn=e.kind == "verify")  # a burner that checks as it burns
                 return
             except Exception as e:
                 burn_log.write(traceback.format_exc().rstrip())
                 self._finish_failure(EngineError("burn", f"The burn stopped unexpectedly ({type(e).__name__})."))
                 return
 
-            # 5. Finalise, then save it to the library.
+            # 5. Finalise (the burning tool has closed the disc by now: this is a moment to say so).
             burn_log.step("Finishing")
             self._set_burn(step="finalise", percent=100, written=self._burn["total"] if self._burn else 0)
             time.sleep(0.6)
-            self._finish_done(speed)
+
+            # 6. Check the disc reads back, where the burning tool didn't do that itself.
+            checked = verify and burner.verifies_itself
+            unchecked = ""
+            if check_after:
+                burn_log.step("Checking the disc")
+                self._set_burn(step="verify", percent=100, written=self._burn["total"] if self._burn else 0)
+                expected = [pcm_seconds(i.path) or capacity.track_length(i.duration, mode) for i in items] \
+                    if mode == "audio" else []
+                files = [(Path(i.path).name, Path(i.path).stat().st_size) for i in items] if mode == "mp3" else []
+                try:
+                    self._engines.reader.check(drive_id, expected, files, mode, cancel, log=burn_log.tool)
+                    checked = True
+                    burn_log.write("The disc reads back properly.")
+                except Cancelled:
+                    unchecked = "The check was stopped before it finished."
+                except EngineError as e:
+                    if e.kind == "verify":
+                        if eject:
+                            self._eject(drive_id)
+                        self._finish_failure(e, after_burn=True)
+                        return
+                    unchecked = e.message
+                except Exception:
+                    burn_log.write(traceback.format_exc().rstrip())
+                    unchecked = "Something went wrong while checking it."
+                if unchecked:
+                    burn_log.write(f"Not checked: {unchecked}")
+                if eject:
+                    self._eject(drive_id)
+
+            # 7. Save it to the library.
+            self._finish_done(speed, checked, unchecked)
         except Exception as e:  # something unforeseen: never leave the window stuck on "burning"
             log.exception("the burn stopped unexpectedly")
             burn_log.write(traceback.format_exc().rstrip())
@@ -1427,7 +1472,7 @@ class Controller:
                 step = (self._burn or {}).get("step")
             if stuck:
                 self._finish_failure(EngineError("burn", f"The burn stopped unexpectedly ({type(e).__name__}: {e})."),
-                                     before_burn=step not in LASER_STEPS)
+                                     before_burn=step not in LASER_STEPS + ("verify",))
         finally:
             self._awake.stop()
             if work is not None:
@@ -1495,7 +1540,14 @@ class Controller:
             raise Cancelled()
         return [f.result() for f in futures]
 
-    def _finish_done(self, speed: str) -> None:
+    def _eject(self, drive_id: str) -> None:
+        try:
+            self._engines.burner.eject(drive_id)
+        except Exception:  # the disc is done either way; it just stays in the drive
+            log.exception("couldn't eject the disc")
+            self._note(traceback.format_exc().rstrip())
+
+    def _finish_done(self, speed: str, checked: bool = False, unchecked: str = "") -> None:
         self._note("== Done")
         with self._lock:
             written = [t for t in self._disc.tracks if t.id in set(self._burning_ids)]
@@ -1533,6 +1585,8 @@ class Controller:
                 "id": entry_id, "name": name, "mode": mode, "count": len(tracks),
                 "total": total, "took": took, "speed": speed, "tracks": tracks,
                 "colors": [t["color"] for t in tracks[:4]],
+                "checked": checked,  # the disc was read back after burning, and it was fine
+                "unchecked": unchecked,  # why it wasn't, when the setting asked for it
             }
             self._phase, self._burn = DONE, None
             self._burning_spans = []
@@ -1556,8 +1610,10 @@ class Controller:
         else:
             self._notify("Burn cancelled. The disc wasn’t touched.")
 
-    def _finish_failure(self, error: EngineError, before_burn: bool = False) -> None:
-        self._note(f"== Failed{' before the laser came on' if before_burn else ''}: {error.message}")
+    def _finish_failure(self, error: EngineError, before_burn: bool = False, after_burn: bool = False) -> None:
+        """after_burn: it burned all the way, but the disc doesn't read back properly."""
+        when = " before the laser came on" if before_burn else (" checking the disc" if after_burn else "")
+        self._note(f"== Failed{when}: {error.message}")
         with self._lock:
             b = self._burn or {}
             written, total = b.get("written", 0.0), b.get("total", 0.0)
@@ -1575,6 +1631,7 @@ class Controller:
                 "drive": b.get("drive"),
                 "message": error.message,
                 "before_burn": before_burn,
+                "after_burn": after_burn,
             }
             self._phase, self._burn = BURN_FAILED, None
             self._burning_spans = []

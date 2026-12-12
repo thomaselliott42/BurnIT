@@ -28,6 +28,7 @@ DEFAULTS: dict[str, Any] = {
     # Switches for the demo engine, so the error screens can be tried out.
     "demo_no_disc": False,
     "demo_fail_burn": False,
+    "demo_fail_check": False,
 }
 
 CHOICES: dict[str, tuple] = {

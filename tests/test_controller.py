@@ -10,6 +10,7 @@ from burnit.api import Api
 from burnit.audio import Ffmpeg
 from burnit.cache import AudioCache
 from burnit.controller import Controller
+from burnit.engines import Cancelled, EngineError
 from burnit.engines.demo import demo_engines, seed_library
 from burnit.library import Library
 from burnit.publisher import StatePublisher
@@ -283,6 +284,137 @@ def test_every_burn_leaves_a_log_of_what_the_drive_said(tmp_path):
     assert len(list((tmp_path / "logs").glob("burn-*.log"))) == 2
     text = c.burn_log()["text"]
     assert "Burning at speed 8" in text and "Fixating..." in text and text.rstrip().endswith("== Done")
+
+
+def spy(engine, method, calls):
+    """Record each call to engine.method (its arguments, by name where given) and let it run."""
+    original = getattr(engine, method)
+
+    def wrapped(*args, **kwargs):
+        calls.append((method, args, kwargs))
+        return original(*args, **kwargs)
+
+    setattr(engine, method, wrapped)
+
+
+def burn_two(c):
+    c.add_link(YT + "one")
+    c.add_link(YT + "two")
+    wait_for(c, all_ready)
+    c.start_burn()
+
+
+def test_the_disc_is_checked_after_burning_and_only_then_ejected(tmp_path):
+    c, _, lib = make(tmp_path, verify=True, eject=True)
+    calls = []
+    for engine, method in ((c._engines.burner, "burn"), (c._engines.burner, "eject"), (c._engines.reader, "check")):
+        spy(engine, method, calls)
+    steps = []  # what the window was showing while it checked
+    check = c._engines.reader.check
+    c._engines.reader.check = lambda *a, **k: steps.append(c.snapshot()["burn"]["step"]) or check(*a, **k)
+    burn_two(c)
+    snap = wait_for(c, done)
+    assert steps == ["verify"]
+    assert [name for name, _a, _k in calls] == ["burn", "check", "eject"]
+    burn_args, check_args = calls[0][1], calls[1][1]
+    assert burn_args[4] is True and burn_args[5] is False  # verify asked for, but the burner mustn't eject
+    expected, files, mode = check_args[1], check_args[2], check_args[3]
+    assert mode == "audio" and files == [] and len(expected) == 2
+    assert all(3.9 < length < 4.1 for length in expected)  # from the converted files (the demo's are 4 seconds)
+    assert snap["done"]["checked"] is True and snap["done"]["unchecked"] == ""
+    assert not lib.is_empty()
+    text = c.burn_log()["text"]
+    assert text.index("== Finishing") < text.index("== Checking the disc") < text.index("The disc reads back properly.")
+    assert "Track 2: start, middle and end read fine" in text
+
+
+def test_a_disc_that_doesnt_read_back_says_so_and_can_be_burned_again_slower(tmp_path):
+    c, settings, lib = make(tmp_path, verify=True, demo_fail_check=True)
+    burn_two(c)
+    snap = wait_for(c, lambda s: s["phase"] == "burn_failed")
+    failure = snap["failure"]
+    assert failure["after_burn"] is True and failure["before_burn"] is False
+    assert failure["message"] == "Track 2 wouldn’t read back in the middle."
+    assert lib.is_empty()  # it isn't a disc worth keeping a record of
+    assert "== Failed checking the disc: Track 2" in c.burn_log()["text"]
+
+    settings.set("demo_fail_check", False)
+    assert c.retry_burn("8")["step"] == "no_disc"  # the bad disc has to come out first
+    c.continue_burn()
+    snap = wait_for(c, done)
+    assert snap["done"]["checked"] is True and snap["done"]["speed"] == "8"
+
+
+def test_with_the_check_off_nothing_is_read_back(tmp_path):
+    c, _, _ = make(tmp_path, verify=False, eject=True)
+    calls = []
+    spy(c._engines.burner, "burn", calls)
+    spy(c._engines.reader, "check", calls)
+    burn_two(c)
+    snap = wait_for(c, done)
+    assert [name for name, _a, _k in calls] == ["burn"]
+    assert calls[0][1][5] is True  # the burner ejects it itself
+    assert snap["done"]["checked"] is False and snap["done"]["unchecked"] == ""
+
+
+def test_a_burner_that_checks_as_it_burns_is_trusted(tmp_path):
+    c, _, _ = make(tmp_path, verify=True, eject=True)
+    c._engines.burner.verifies_itself = True  # like drutil on a Mac
+    calls = []
+    spy(c._engines.burner, "burn", calls)
+    spy(c._engines.reader, "check", calls)
+    burn_two(c)
+    snap = wait_for(c, done)
+    assert [name for name, _a, _k in calls] == ["burn"]
+    assert calls[0][1][4] is True and calls[0][1][5] is True
+    assert snap["done"]["checked"] is True
+
+
+def test_skipping_the_check_or_being_unable_to_check_still_finishes_the_burn(tmp_path):
+    c, _, lib = make(tmp_path, verify=True)
+    started = threading.Event()
+
+    def slow_check(drive_id, expected, files, mode, cancel, log=None):
+        started.set()
+        if cancel.wait(10):
+            raise Cancelled()
+
+    c._engines.reader.check = slow_check
+    burn_two(c)
+    assert started.wait(15)
+    assert c.snapshot()["burn"]["step"] == "verify"
+    assert c.cancel_burn()["ok"]  # "Skip the check"
+    snap = wait_for(c, done)
+    assert snap["done"]["checked"] is False
+    assert snap["done"]["unchecked"] == "The check was stopped before it finished."
+    assert len(lib.summaries()) == 1
+
+
+def test_a_disc_that_cant_be_checked_here_says_why_on_the_done_screen(tmp_path):
+    c, _, _ = make(tmp_path, verify=True)
+
+    def cant(drive_id, expected, files, mode, cancel, log=None):
+        raise EngineError("unchecked", "Install cdparanoia to check discs after burning.")
+
+    c._engines.reader.check = cant
+    burn_two(c)
+    snap = wait_for(c, done)
+    assert snap["done"]["checked"] is False
+    assert snap["done"]["unchecked"] == "Install cdparanoia to check discs after burning."
+    assert "Not checked: Install cdparanoia" in c.burn_log()["text"]
+
+
+def test_an_mp3_disc_is_checked_by_its_files(tmp_path):
+    c, _, _ = make(tmp_path, verify=True)
+    assert c.set_mode("mp3")["ok"]
+    calls = []
+    spy(c._engines.reader, "check", calls)
+    burn_two(c)
+    snap = wait_for(c, done)
+    expected, files, mode = calls[0][1][1:4]
+    assert mode == "mp3" and expected == []
+    assert [name[:3] for name, _size in files] == ["01 ", "02 "] and all(size > 0 for _name, size in files)
+    assert snap["done"]["checked"] is True
 
 
 def test_cancelling_a_burn_goes_back_to_editing(tmp_path):

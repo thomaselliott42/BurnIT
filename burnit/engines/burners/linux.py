@@ -11,12 +11,14 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 from .. import BurnItem, Cancelled, DiscTrack, Drive, EngineError
-from . import SPEEDS, last_error, overall, run, stream
+from . import (CHECK_SECONDS, SPEEDS, SPOT, clock, compare_files, compare_tracks, last_error, overall, run, spots, stream,
+               where)
 
 try:
     import fcntl  # Linux only. Without it this file still imports, so its parsers can be tested anywhere.
@@ -142,6 +144,26 @@ def parse_progress(line: str) -> tuple[int, float] | None:
     return number, (done / total if total else 0.0)
 
 
+def parse_isoinfo(text: str) -> dict[str, int]:
+    """The files at the top of a disc, {name: size}, from `isoinfo -J -l`."""
+    found: dict[str, int] = {}
+    root = False
+    for line in text.splitlines():
+        if line.startswith("Directory listing of "):
+            root = line.strip() == "Directory listing of /"
+            continue
+        m = re.match(r"^(-)\S{9}\s+\d+\s+\d+\s+\d+\s+(\d+)\s+\w{3}\s+\d{1,2}\s+\d{4}\s+\[\s*\d+\s+\d+\]\s+(.*?)\s*$", line)
+        if root and m:
+            found[re.sub(r";1$", "", m.group(3))] = int(m.group(2))
+    return found
+
+
+def cd_time(seconds: float) -> str:
+    """cdparanoia's time within a track: minutes:seconds.sectors (75 to a second)."""
+    whole = int(seconds)
+    return f"{whole // 60}:{whole % 60:02d}.{min(74, int((seconds - whole) * 75)):02d}"
+
+
 def parse_toc(text: str) -> list[DiscTrack]:
     """cdparanoia -Q's table: '  1.    16503 [03:40.03]        0 [00:00.00]    no   no  2'"""
     tracks = []
@@ -152,6 +174,7 @@ def parse_toc(text: str) -> list[DiscTrack]:
 
 class LinuxBurner:
     audio_format = "wav"
+    verifies_itself = False
 
     def available(self) -> tuple[bool, str]:
         if burn_tool():
@@ -280,3 +303,69 @@ class LinuxReader:
                 raise EngineError("disc", "The CD came out before it was copied. Put it back and retry.")
             raise EngineError("disc", f"Couldn’t read track {track.number}: {last_error(output)}")
         return dest
+
+    def check(self, drive_id: str, expected: list[float], files: list[tuple[str, int]], mode: str,
+              cancel: threading.Event, log=None) -> None:
+        log = log or (lambda line: None)
+        if mode == "mp3":
+            problem = compare_files(self._files_on(drive_id, cancel, log), files)
+            if problem:
+                raise EngineError("verify", problem)
+            return
+        if not shutil.which("cdparanoia"):
+            raise EngineError("unchecked", "Install cdparanoia to check discs after burning (sudo apt install cdparanoia).")
+        tracks: list[DiscTrack] = []
+        for _ in range(8):  # the drive can take a few seconds to settle after burning
+            out = run(["cdparanoia", "-Q", "-d", drive_id], timeout=60)
+            tracks = parse_toc(out.stderr + out.stdout)
+            if tracks:
+                break
+            if cancel.wait(2.5):
+                raise Cancelled()
+        log("Read back: " + (", ".join(f"track {t.number} {clock(t.duration)}" for t in tracks) or "no tracks"))
+        problem = compare_tracks(tracks, expected)
+        if problem:
+            raise EngineError("verify", problem)
+        # A quick read test: a couple of seconds at the start, middle and end of each track.
+        deadline = time.monotonic() + CHECK_SECONDS
+        with tempfile.TemporaryDirectory(prefix="burnit-check-") as folder:
+            out_file = Path(folder) / "spot.wav"
+            for t in tracks:
+                for at in spots(t.duration):
+                    if time.monotonic() > deadline:
+                        log(f"Out of time for the read test: stopped at track {t.number}.")
+                        return
+                    end = min(at + SPOT, max(at + 0.2, t.duration - 0.1))
+                    span = f"{t.number}[{cd_time(at)}]-{t.number}[{cd_time(end)}]"
+                    out_file.unlink(missing_ok=True)
+                    code, output = stream(["cdparanoia", "-q", "-Z", "-d", drive_id, span, str(out_file)],
+                                          lambda line: None, cancel, log=log)
+                    if code != 0 or not out_file.is_file() or out_file.stat().st_size < 44 + 75 * 2352 * 0.2:
+                        raise EngineError("verify", f"Track {t.number} wouldn’t read back {where(at, t.duration)}.")
+
+    def _files_on(self, drive_id: str, cancel: threading.Event, log) -> dict[str, int]:
+        """The files on an MP3 disc: from where it's mounted, if it is, or else with isoinfo."""
+        try:
+            mounts = Path("/proc/mounts").read_text().splitlines()
+        except OSError:
+            mounts = []
+        for line in mounts:
+            parts = line.split()
+            if len(parts) > 1 and parts[0] == drive_id:
+                folder = Path(parts[1].replace("\\040", " "))
+                found = {p.name: p.stat().st_size for p in folder.iterdir() if p.is_file()}
+                log(f"Read back from {folder}: {len(found)} files")
+                return found
+        tool = shutil.which("isoinfo")
+        if not tool:
+            raise EngineError("unchecked", "Install genisoimage to check MP3 discs after burning (it has isoinfo).")
+        found = {}
+        for _ in range(8):  # the drive can take a few seconds to settle after burning
+            out = run([tool, "-J", "-l", "-i", drive_id], timeout=60)
+            found = parse_isoinfo(out.stdout)
+            if found:
+                break
+            if cancel.wait(2.5):
+                raise Cancelled()
+        log(f"Read back with isoinfo: {len(found)} files")
+        return found

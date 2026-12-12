@@ -25,7 +25,7 @@
     var settings = {
       default_mode: 'audio', disc_minutes: 80, burn_speed: '16', level_volume: true, verify: true, eject: true,
       auto_start: true, auto_update: true, keep_audio: true, sounds: true, burn_preview: true, spin_sound: true, disc_music: true, animations: true,
-      accent: '#2D4BFF', setup_done: false, demo_no_disc: false, demo_fail_burn: false
+      accent: '#2D4BFF', setup_done: false, demo_no_disc: false, demo_fail_burn: false, demo_fail_check: false
     };
     var listeners = [];
     var ids = 1, colorSeq = 0, noticeIds = 1;
@@ -316,7 +316,8 @@
       var drive = drives()[0];
       if (drive.media !== 'blank') { s.phase = 'no_disc'; return 'no_disc'; }
       s.phase = 'burning';
-      s.burn = { step: 'download', drive: drive.id, speed: settings.burn_speed, written: 0, total: 0, percent: 0, converted: 0, eta: null, started: null };
+      s.burn = { step: 'download', drive: drive.id, speed: settings.burn_speed, written: 0, total: 0, percent: 0, converted: 0, eta: null, started: null,
+                 check: !!settings.verify };
       s.spans = [];
       runBurn();
       return 'burning';
@@ -329,6 +330,7 @@
       function clearAll() { timers.forEach(function (t) { clearTimeout(t); clearInterval(t); }); timers = []; }
 
       stopBurn = function () {
+        if (s.burn && s.burn.step === 'verify') { clearAll(); finish('The check was stopped before it finished.'); return; }
         var ruined = s.burn && s.burn.step === 'burn';
         clearAll();
         if (ruined) { usedUp(); }
@@ -372,13 +374,23 @@
           if (step >= steps) {
             clearInterval(t); usedUp();
             b.step = 'finalise'; b.percent = 100;
-            later(finish, 600);
+            later(b.check ? check : function () { finish(''); }, 600);
           }
           emit();
         }, 100);
       }
 
-      function finish() {
+      /* Like the demo engine: read a little of every track back. */
+      function check() {
+        s.burn.step = 'verify'; emit();
+        later(function () {
+          if (!settings.demo_fail_check) { finish(''); return; }
+          var n = Math.min(2, s.spans.length);
+          failBurn('Track ' + n + ' wouldn’t read back in the middle.', true);
+        }, 1800);
+      }
+
+      function finish(unchecked) {
         var b = s.burn, written = s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; });
         var tracks = written.map(function (t) {
           return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
@@ -387,8 +399,10 @@
         library.unshift(entry);
         s.lastBurn = tracks;
         s.done = { id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: b.total, took: (Date.now() - b.started) / 1000,
-                   speed: b.speed, tracks: tracks, colors: tracks.slice(0, 4).map(function (t) { return t.color; }) };
-        burnLog(['   | Fixating...', '   | (it ended with exit code 0)', '== Done']);
+                   speed: b.speed, tracks: tracks, colors: tracks.slice(0, 4).map(function (t) { return t.color; }),
+                   checked: b.check && !unchecked, unchecked: unchecked };
+        burnLog(['   | Fixating...', '   | (it ended with exit code 0)'].concat(
+          b.check ? ['== Checking the disc', unchecked ? 'Not checked: ' + unchecked : 'The disc reads back properly.'] : [], ['== Done']));
         s.phase = 'done'; s.burn = null; s.spans = []; stopBurn = null;
         emit();
       }
@@ -411,13 +425,15 @@
       s.burnLog = lines.join('\n') + '\n';
     }
 
-    function failBurn(message) {
-      burnLog(['   | Errno: 5 (Input/output error), write_g1 scsi sendcmd: no error', '   | (it ended with exit code 255)',
-        '== Failed: ' + message]);
+    function failBurn(message, afterBurn) {
+      burnLog(afterBurn
+        ? ['   | Fixating...', '   | (it ended with exit code 0)', '== Finishing', '== Checking the disc', '   | $ cdparanoia -Q (pretend)',
+           '== Failed checking the disc: ' + message]
+        : ['   | Errno: 5 (Input/output error), write_g1 scsi sendcmd: no error', '   | (it ended with exit code 255)', '== Failed: ' + message]);
       var b = s.burn || {}, written = b.written || 0, number = s.spans.length;
       for (var i = 0; i < s.spans.length; i++) { if (written < s.spans[i].end) { number = i + 1; break; } }
       s.failure = { percent: b.total ? Math.floor(100 * written / b.total) : 0, track_number: number, written: written, total: b.total || 0,
-                    speed: b.speed, drive: b.drive, message: message, before_burn: false };
+                    speed: b.speed, drive: b.drive, message: message, before_burn: false, after_burn: !!afterBurn };
       s.phase = 'burn_failed'; s.burn = null; s.spans = []; stopBurn = null;
       emit();
     }
