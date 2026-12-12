@@ -75,3 +75,29 @@ def test_clips_and_snippets_are_wav(server):
     assert status == 200 and body[:4] == b"RIFF"
     assert len(body) == pytest.approx(8 * 22050 * 2 + 44, abs=200)  # mono, 22 kHz, 8 seconds
     assert get(server.url + server.media_base + "/snippet/song1?at=nope")[0] == 400
+
+
+def test_songs_come_in_their_own_format_or_one_the_window_can_play(server):
+    cache = server.cache
+    src = cache.folder.parent / "song2-source.wav"
+    FFMPEG.synth(src.with_suffix(".flac"), "two", 6)
+    FFMPEG.store(src.with_suffix(".flac"), cache.new_path("song2"), 6.0)  # lossless in: FLAC
+    FFMPEG.run(["-y", "-i", str(cache.path("song2")), "-c:a", "aac", str(cache.folder / "song2.m4a")])
+    cache.settle("song2")  # the newest copy stays: as if YouTube had sent AAC
+    assert cache.path("song2").suffix == ".m4a" and cache.keys() == {"song1", "song2"}
+    kept = cache.path("song2").read_bytes()
+    base = server.url + server.media_base + "/track/song2"
+
+    for query in ("", "?can=webm,m4a,mp3,flac,wav"):  # it plays: as it is
+        status, headers, body = get(base + query)
+        assert status == 200 and headers["Content-Type"] == "audio/mp4" and body == kept
+
+    status, headers, body = get(base + "?can=webm,mp3,flac,wav", {"Range": "bytes=0-99"})  # no AAC here
+    assert status == 206 and headers["Content-Type"] == "audio/flac" and body[:4] == b"fLaC"
+    assert FFMPEG.duration(cache.playable("song2", ".flac")) == pytest.approx(6.0, abs=0.1)
+    status, headers, body = get(base + "?can=wav")  # the last try, for one that wouldn't play
+    assert status == 200 and headers["Content-Type"] == "audio/wav" and body[:4] == b"RIFF"
+    assert get(server.url + server.media_base + "/snippet/song2?at=1&len=2")[2][:4] == b"RIFF"  # scratching too
+
+    cache.remove("song2")  # the copies go with it
+    assert not list(cache.play.glob("song2.*")) and get(base)[0] == 404

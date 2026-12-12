@@ -104,8 +104,13 @@ class DemoDownloader:
         if self._ffmpeg.available:
             # Tests run the demo flat out (a tiny pace); they get a few seconds of tune, not the whole song.
             length = (info.duration or 200) if self._pace >= 0.2 else min(info.duration or 4, 4.0)
-            self._ffmpeg.synth(dest, info.title, length)
-            meta = self._ffmpeg.measure(dest)
+            try:  # Opus in WebM, like most of what YouTube sends
+                out = dest.with_suffix(".webm")
+                self._ffmpeg.synth(out, info.title, length, opus=True)
+            except EngineError:  # an ffmpeg without an Opus encoder
+                out = dest.with_suffix(".flac")
+                self._ffmpeg.synth(out, info.title, length)
+            meta = self._ffmpeg.measure(out)
         else:
             meta = None
         progress(1.0)

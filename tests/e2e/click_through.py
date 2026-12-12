@@ -18,6 +18,7 @@ import argparse
 import inspect
 import json
 import math
+import re
 import sys
 import tempfile
 import threading
@@ -212,6 +213,33 @@ def click_through(page, shot, problems: list[str], python: bool) -> None:
 
     # Scratch the capacity disc, then leave the page while it's still coasting: the sound stops
     drag_disc("[data-spin=capacity]")
+
+    # Hold it and spin it fast: the needle skims on through the songs, and shows where it is
+    def needle_at() -> float:
+        m = re.search(r"Track (\d+) of \d+ · .* · (\d+):(\d\d) of", page.locator("[data-needle]").inner_text())
+        expect(m is not None, "holding the disc shows which track the needle is on")
+        return int(m.group(1)) * 100000 + int(m.group(2)) * 60 + int(m.group(3))  # in disc order
+
+    box = page.locator("[data-spin=capacity]").bounding_box()
+    width = page.evaluate("document.querySelector('[data-spin=capacity]').offsetWidth")
+    # 40% of the way out: just past the clear middle, a minute or two into the first song
+    cx, cy, r = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, 0.40 * width / 2
+    page.mouse.move(cx + r, cy)
+    page.mouse.down()
+    time.sleep(0.2)
+    pressed = needle_at()
+    expect(page.locator(".disc .needle").count() == 1 and page.locator(".track.skim").count() == 1,
+           "the needle shows on the disc and its track is lit up")
+    for i in range(1, 49):  # four quick turns
+        page.mouse.move(cx + r * math.cos(i * math.pi / 6), cy + r * math.sin(i * math.pi / 6))
+        time.sleep(0.012)
+    skimmed = needle_at()
+    expect(skimmed - pressed >= 20, f"spinning fast skims ahead through the music ({pressed} to {skimmed})")
+    time.sleep(0.3)  # held still, then let go: no throw
+    page.mouse.up()
+    time.sleep(0.3)
+    expect(page.locator(".disc .needle").count() == 0 and page.locator(".track.skim").count() == 0,
+           "letting go puts the disc back as it was")
     box = page.locator("[data-spin=capacity]").bounding_box()
     cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
     page.mouse.move(cx + 60, cy)

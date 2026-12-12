@@ -84,7 +84,8 @@ class Resolver(Protocol):
 
 class Downloader(Protocol):
     def download(self, info: TrackInfo, dest: Path, progress: ProgressFn, cancel: threading.Event) -> dict | None:
-        """Download a track and save it as FLAC at dest. Returns its loudness, if measured."""
+        """Download a track into the cache at dest, whose extension becomes the format it is kept in
+        (see Ffmpeg.store). Returns its loudness, if measured."""
 
 
 class Burner(Protocol):

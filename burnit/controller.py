@@ -991,7 +991,7 @@ class Controller:
                     current.progress = max(0.0, min(1.0, float(fraction)))
                 self._changed()
 
-            dest = self._cache.path(info.key)
+            dest = self._cache.new_path(info.key)
             with self._key_lock(info.key):  # the same song twice (a playlist repeating one being fetched)
                 if info.key in self._audio_keys:  # the other one just fetched it
                     with self._lock:
@@ -1072,11 +1072,11 @@ class Controller:
         return True
 
     def _copy_in(self, src: Path, dest: Path, duration: float, progress) -> dict | None:
-        """A music file from this computer into the cache, as FLAC like every download."""
+        """A music file from this computer into the cache, kept like a download (see Ffmpeg.store)."""
         if not is_file(str(src)):
             raise EngineError("missing", missing_file(str(src)))
         try:
-            return self._ffmpeg.to_flac(src, dest, duration or self._ffmpeg.duration(src), progress, self._closing)
+            return self._ffmpeg.store(src, dest, duration or self._ffmpeg.duration(src), progress, self._closing)
         except EngineError as e:
             if not self._ffmpeg.available:
                 raise
@@ -1084,6 +1084,7 @@ class Controller:
 
     def _cached(self, key: str, meta: dict | None, duration: float) -> None:
         """Note a newly cached track: its loudness and length go next to the audio."""
+        self._cache.settle(key)
         record = dict(meta or {})
         record["duration"] = self._ffmpeg.duration(self._cache.path(key)) or duration  # the file's real length
         self._cache.save_meta(key, record)
@@ -1124,7 +1125,7 @@ class Controller:
         work = self._cache.scratch_dir(f"rip-{key}")
         try:
             source = self._engines.reader.extract(drive_id, disc_track, work, lambda f: progress(0.75 * f), self._closing)
-            meta = self._ffmpeg.to_flac(source, self._cache.path(key), disc_track.duration,
+            meta = self._ffmpeg.to_flac(source, self._cache.new_path(key), disc_track.duration,
                                         lambda f: progress(0.75 + 0.25 * f), self._closing)
         except Cancelled:
             return

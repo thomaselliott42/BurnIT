@@ -3,6 +3,7 @@
 import ctypes
 import os
 import stat
+import subprocess
 import sys
 import textwrap
 import threading
@@ -135,6 +136,73 @@ def test_downloading_reports_progress_and_caches_flac(tmp_path):
     assert seen[0] == 0 and 0.85 < max(seen) <= 1.0 and seen == sorted(seen)
     assert meta and "lufs" in meta
     assert not (tmp_path / "work").exists() or not any((tmp_path / "work").iterdir())
+
+
+def probe_text(path: Path) -> str:
+    return subprocess.run([FFMPEG.exe, "-hide_banner", "-i", str(path)], capture_output=True, text=True).stderr
+
+
+def sound_hash(path: Path) -> str:
+    """The sound's own bytes, whatever file they sit in."""
+    return FFMPEG.output(["-i", str(path), "-map", "0:a:0", "-c", "copy", "-f", "streamhash", "-hash", "md5", "-"]).decode()
+
+
+@needs_ffmpeg
+def test_lossy_audio_is_kept_as_it_came_and_the_rest_becomes_flac(tmp_path):
+    sine = ["-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-ac", "2"]
+    sources = {  # name: (how to make it, the extension it's kept as, its codec once kept)
+        "a.webm": (["-c:a", "libopus", "-b:a", "128k"], ".webm", "opus"),    # what YouTube sends most
+        "b.m4a": (["-c:a", "aac", "-b:a", "128k"], ".m4a", "aac"),           # and the rest of the time
+        "c.opus": (["-c:a", "libopus"], ".webm", "opus"),
+        "d.mp3": (["-c:a", "libmp3lame", "-b:a", "192k"], ".mp3", "mp3"),
+        "e.ogg": (["-c:a", "libvorbis"], ".webm", "vorbis"),
+        "f.wav": (["-c:a", "pcm_s16le"], ".flac", "flac"),
+        "g.flac": (["-ar", "96000", "-sample_fmt", "s32", "-c:a", "flac"], ".flac", "flac"),
+        "h.m4a": (["-c:a", "alac"], ".flac", "flac"),                        # lossless: FLAC, smaller
+    }
+    out = tmp_path / "cache"
+    out.mkdir()
+    for name, (codec, ext, kept_codec) in sources.items():
+        src = tmp_path / name
+        FFMPEG.run(["-y", *sine, *codec, str(src)])
+        meta = FFMPEG.store(src, out / f"{src.stem}.flac", 5.0)
+        kept = out / f"{src.stem}{ext}"
+        assert [p.name for p in out.glob(f"{src.stem}.*")] == [kept.name], name
+        info = FFMPEG.probe(kept)
+        assert info["codec"] == kept_codec and info["duration"] == pytest.approx(5.0, abs=0.1), name
+        assert meta and "lufs" in meta, name
+        if ext != ".flac":
+            assert sound_hash(kept) == sound_hash(src), name  # the very same sound, not made again
+        else:
+            assert "44100 Hz" in probe_text(kept) and "s16" in probe_text(kept), name  # CD quality, no more
+
+    # A video's sound, without the video.
+    video = tmp_path / "clip.mp4"
+    FFMPEG.run(["-y", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=5", *sine,
+                "-c:v", "mpeg4", "-c:a", "aac", "-shortest", str(video)])
+    FFMPEG.store(video, out / "clip.flac", 5.0)
+    assert "Video:" not in probe_text(out / "clip.m4a") and FFMPEG.probe(out / "clip.m4a")["codec"] == "aac"
+    assert not list(out.glob("*.part"))
+
+
+@needs_ffmpeg
+@posix_only
+def test_a_download_is_kept_the_way_youtube_sent_it(tmp_path):
+    source = tmp_path / "song.webm"
+    FFMPEG.synth(source, "x", 6, opus=True)
+    exe = fake_tool(tmp_path, "yt-dlp", f"""
+        import shutil, sys
+        out = sys.argv[sys.argv.index("-o") + 1].replace("%(ext)s", "webm")
+        print("BURNIT", 1000000, 1000000, "NA", flush=True)
+        shutil.copy({str(source)!r}, out)
+    """)
+    yt = YtDlp(FakeTools(tmp_path, exe), FFMPEG, tmp_path / "work")
+    meta = yt.download(TrackInfo("https://youtu.be/abc", "T", "A", 6.0, "abc"), tmp_path / "abc.flac",
+                       lambda f: None, threading.Event())
+    kept = tmp_path / "abc.webm"
+    assert kept.is_file() and not (tmp_path / "abc.flac").exists() and meta and "lufs" in meta
+    assert sound_hash(kept) == sound_hash(source)
+    assert kept.stat().st_size < 200_000  # an Opus file's size, not FLAC's (about 1 MB for 6 s)
 
 
 @posix_only
@@ -387,12 +455,14 @@ def test_reading_a_music_files_tags():
     Metadata:
       title           : Stream title
 """
-    assert parse_probe(text) == {"duration": 201.5, "title": "Song Title", "artist": "The Band", "audio": True}
+    assert parse_probe(text) == {"duration": 201.5, "title": "Song Title", "artist": "The Band", "audio": True,
+                                 "codec": "aac"}
     untagged = parse_probe(text.replace("    title           : Song Title\n", ""))
     assert untagged["title"] == ""  # never a chapter's or a stream's
     assert not parse_probe("/x/notes.txt: Invalid data found when processing input")["audio"]
     named = parse_probe(text.replace("/x/03 Song.m4a", "/x/Mix Duration: 01:00:00 Stream #0:1: Audio: x.m4a"))
     assert named["duration"] == 201.5 and named["title"] == "Song Title"  # the file's name isn't the report
+    assert named["codec"] == "aac"
     ogg = parse_probe("""Input #0, ogg, from 'x.opus':
   Duration: 00:00:02.01, start: 0.000000, bitrate: 72 kb/s
   Stream #0:0: Audio: opus, 48000 Hz, mono, fltp
@@ -402,6 +472,7 @@ def test_reading_a_music_files_tags():
       artist          : Opus Band
 """)
     assert (ogg["title"], ogg["artist"]) == ("Opus Song", "Opus Band")  # Ogg keeps its tags with the stream
+    assert ogg["codec"] == "opus"
 
 
 def test_only_paths_the_system_dropped_are_believed():

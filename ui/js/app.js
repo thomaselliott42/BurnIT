@@ -294,10 +294,21 @@
     if (kind === 'capacity') {
       // Only songs that will be on the CD: one that runs past the edge is drawn there, but won't be burned.
       var t = B.disc.timeAt(r, state.capacity.capacity);
-      var onDisc = state.disc.tracks.filter(function (x) { return x.fits && x.start !== null; });
+      var onDisc = state.disc.tracks.filter(function (x) { return x.fits && x.start !== null && x.key; });
+      if (!onDisc.length) { return null; }
+      // The needle runs on through every song on the disc (see audio.js), so turning it goes
+      // from one to the next: pressed past the last one, it starts at that one's end.
+      var last = onDisc[onDisc.length - 1];
+      t = Math.max(onDisc[0].start, Math.min(t, last.start + (Number(last.duration) || 0)));
+      var line = { t: t, tracks: onDisc.map(function (x) {
+        return { key: x.key, id: x.id, title: x.title || '', start: x.start, end: x.end, length: Number(x.duration) || 0,
+          seed: x.title || x.key, heard: heard(x) };
+      }) };
       var found = onDisc.filter(function (x) { return x.start <= t && t < x.end; })[0] ||
-        onDisc.filter(function (x) { return x.end <= t && t < x.end + 2; })[0];  // the gap after a song: its end
-      if (found) { hit = { track: found, offset: Math.max(0, Math.min(found.duration - 0.5, t - found.start)) }; }
+        onDisc.filter(function (x) { return x.end <= t && t < x.end + 2; })[0] || last;  // the gap after a song: its end
+      var offset = Math.max(0, Math.min(found.duration - 0.5, t - found.start));
+      if (!heard(found)) { return { key: null, line: line }; }  // the spin sound here, music further along
+      return { key: found.key, at: offset, seed: found.title || found.key, length: Number(found.duration) || 0, tune: false, line: line };
     } else if (kind === 'shelf') {
       var entry = state.library.filter(function (e) { return e.id === el.getAttribute('data-id'); })[0];
       if (entry) {
@@ -320,6 +331,38 @@
     return { key: hit.track.key, at: hit.offset, seed: hit.track.title || hit.track.key,
       length: Number(hit.track.duration) || 0, tune: tune };
   };
+
+  /* While the Burn screen's disc is held, show where its needle is: a ring on the disc at that
+     point, the song's row lit up, and its name and time under the disc. detail is null once
+     it's let go. */
+  window.addEventListener('burnit:needle', function (e) { showNeedle(e.detail); });
+  function showNeedle(n) {
+    var id = n ? n.id : null;
+    if (ui.needleId !== id) {
+      ui.needleId = id;
+      root.querySelectorAll('.tracks .track.skim').forEach(function (li) { li.classList.remove('skim'); });
+      var badge = id ? root.querySelector('.tracks [data-id="' + (window.CSS && CSS.escape ? CSS.escape(id) : id) + '"]') : null;
+      var row = badge && badge.closest('.track');
+      if (row) { row.classList.add('skim'); }
+    }
+    var disc = root.querySelector('[data-spin="capacity"]'), tip = root.querySelector('[data-needle]');
+    if (!disc) { return; }
+    var ring = disc.querySelector('.needle');
+    if (!n) {
+      if (ring) { ring.remove(); }
+      if (tip && tip.hasAttribute('data-was')) { tip.innerHTML = tip.getAttribute('data-was'); tip.removeAttribute('data-was'); }
+      return;
+    }
+    if (!ring) { ring = document.createElement('div'); ring.className = 'needle'; disc.appendChild(ring); }
+    var size = B.disc.radius(n.t, state.capacity.capacity);  // % of the radius, so % of the width across
+    ring.style.width = ring.style.height = size.toFixed(2) + '%';
+    ring.style.left = ring.style.top = (50 - size / 2).toFixed(2) + '%';
+    if (tip) {
+      if (!tip.hasAttribute('data-was')) { tip.setAttribute('data-was', tip.innerHTML); }
+      tip.textContent = 'Track ' + n.number + ' of ' + n.count + ' · ' + (n.title || 'Untitled') + ' · ' +
+        B.fmt(n.offset) + ' of ' + B.fmt(n.length);
+    }
+  }
 
   /* ---------- talking to Python ---------- */
   function send(name, args, quiet) {

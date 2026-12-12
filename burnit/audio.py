@@ -1,5 +1,5 @@
-"""Everything BurnIT does with ffmpeg: caching downloads as FLAC, making CD audio and MP3s,
-short clips for the burn screen, and snippets for spinning a disc by hand.
+"""Everything BurnIT does with ffmpeg: keeping downloads, making CD audio and MP3s, short
+clips for the burn screen, and snippets for spinning a disc by hand.
 
 ffmpeg comes bundled (the imageio-ffmpeg package ships a build for each system), so there
 is nothing for the user to install.
@@ -23,6 +23,15 @@ from .engines import Cancelled, EngineError
 CD_RATE = 44100
 SECTOR = 2352  # bytes in one CD audio sector: 1/75 of a second of 16-bit stereo
 MIN_TRACK = 4  # seconds: the shortest track a CD may have
+
+# Lossy audio is kept exactly as it came, in a plain audio-only file of the kind each codec
+# plays in: (extension, ffmpeg format, extra options). Everything YouTube sends is one of these.
+KEEP = {
+    "opus": (".webm", "webm", []),
+    "vorbis": (".webm", "webm", []),
+    "aac": (".m4a", "mp4", ["-movflags", "+faststart"]),  # whole, not in pieces: it can start straight away
+    "mp3": (".mp3", "mp3", []),
+}
 
 
 def find_ffmpeg() -> str | None:
@@ -115,8 +124,9 @@ class Ffmpeg:
         return self.probe(path)["duration"]
 
     def probe(self, path: Path) -> dict:
-        """What ffmpeg says about a file: {"duration", "title", "artist", "audio"} (audio: it has sound)."""
-        empty = {"duration": 0.0, "title": "", "artist": "", "audio": False}
+        """What ffmpeg says about a file: {"duration", "title", "artist", "audio", "codec"}
+        (audio: it has sound; codec: its first sound's, such as "opus" or "mp3")."""
+        empty = {"duration": 0.0, "title": "", "artist": "", "audio": False, "codec": ""}
         if not self.exe:
             return empty
         try:
@@ -128,6 +138,39 @@ class Ffmpeg:
         return parse_probe(result.stderr)
 
     # ------------------------------------------------------------------ conversions
+
+    def store(self, src: Path, dest: Path, duration: float = 0.0, progress=None, cancel=None) -> dict | None:
+        """A download, a music file or a song off a CD, into the cache. Returns its loudness, like to_flac.
+
+        Lossy audio (Opus, Vorbis, AAC, MP3) is kept as it came: FLAC would make it about seven
+        times bigger and sound no better, as it can't bring back what the lossy codec left out.
+        Anything else (lossless, or rare) becomes CD-quality FLAC. dest's extension is replaced
+        by the one the audio ends up in.
+        """
+        kept = KEEP.get(self.probe(src)["codec"])
+        if kept:
+            try:
+                return self._keep(src, dest.with_suffix(kept[0]), kept[1], kept[2], duration, progress, cancel)
+            except EngineError:
+                pass  # an odd file that won't go into a plain container as it is: FLAC, as before
+        return self.to_flac(src, dest.with_suffix(".flac"), duration, progress, cancel)
+
+    def _keep(self, src: Path, dest: Path, fmt: str, extra: list[str], duration: float, progress, cancel) -> dict | None:
+        """Copy the sound out untouched (no video, cover art or tags), measuring its loudness on the way."""
+        tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex[:8]}.part")  # see to_flac
+        try:
+            text = self.run(["-y", "-i", str(src), "-map", "0:a:0", "-map_metadata", "-1", "-c:a", "copy", *extra,
+                             "-f", fmt, str(tmp),
+                             "-map", "0:a:0", "-af", "ebur128=peak=sample:framelog=quiet", "-f", "null", "-"],
+                            duration, progress, cancel, loglevel="info")
+            os.replace(tmp, dest)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return parse_ebur128(text)
 
     def to_flac(self, src: Path, dest: Path, duration: float = 0.0, progress=None, cancel=None) -> dict | None:
         """Any audio (or a video's soundtrack) -> 44.1 kHz 16-bit stereo FLAC for the cache.
@@ -203,8 +246,9 @@ class Ffmpeg:
         return self.output(["-ss", f"{max(0.0, start):.2f}", "-t", f"{length:.2f}", "-i", str(src),
                             "-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"])
 
-    def synth(self, dest: Path, seed: str, seconds: float) -> None:
-        """A little made-up tune, so the demo has real audio to play and burn."""
+    def synth(self, dest: Path, seed: str, seconds: float, opus: bool = False) -> None:
+        """A little made-up tune, so the demo has real audio to play and burn.
+        opus: as a .webm of Opus, the way YouTube sends it, rather than FLAC."""
         h = zlib.crc32(seed.encode("utf-8"))
         base = 196.0 * 2 ** ((h % 7) / 12)
         tempo = 3.0 + (h >> 3) % 3  # notes per second
@@ -220,10 +264,12 @@ class Ffmpeg:
             f"+0.1*sin(PI*mod(t*{tempo}/8,1))*sin(2*PI*t*{base / 2:.3f}*pow(2,ld(3)/12))"
         )
         tmp = dest.with_name(dest.name + ".part")
+        codec = (["-ar", "48000", "-c:a", "libopus", "-b:a", "128k", "-f", "webm"] if opus else
+                 ["-ar", str(CD_RATE), "-sample_fmt", "s16", "-c:a", "flac", "-f", "flac"])
         self.run(["-y", "-f", "lavfi", "-i", f"aevalsrc=exprs='{expr}|{expr}':s={CD_RATE}:d={loop:.3f}",
                   "-af", f"aloop=loop=-1:size={int(loop * CD_RATE)},atrim=duration={seconds:.3f},"
                          f"afade=t=out:st={max(0.0, seconds - 3):.3f}:d=3",
-                  "-ac", "2", "-ar", str(CD_RATE), "-sample_fmt", "s16", "-c:a", "flac", "-f", "flac", str(tmp)],
+                  "-ac", "2", *codec, str(tmp)],
                  seconds)
         os.replace(tmp, dest)
 
@@ -284,8 +330,9 @@ def parse_probe(text: str) -> dict:
             block.append(line)
         tags = {**_tags(block, 6), **{k: v for k, v in tags.items() if v}}
     artist = tags.get("artist") or tags.get("album_artist") or tags.get("album artist") or ""
+    sound = re.search(r"^\s+Stream #\d+:\d+.*?: Audio: ([a-z0-9_]+)", text, re.M)
     return {"duration": parse_duration(text), "title": tags.get("title", ""), "artist": artist,
-            "audio": bool(re.search(r"^\s+Stream #\d+:\d+.*: Audio:", text, re.M))}
+            "audio": bool(sound), "codec": sound.group(1) if sound else ""}
 
 
 def parse_ebur128(text: str) -> dict | None:
