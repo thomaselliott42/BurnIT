@@ -5,7 +5,7 @@
 <h1 align="center">BurnIT</h1>
 
 <p align="center">
-  <strong>Paste YouTube links or local files, watch a CD fill up, burn it.</strong><br>
+  <strong>Paste YouTube links or use local files, watch a CD fill up, burn it.</strong><br>
   A desktop app for Windows, macOS and Linux.
 </p>
 
