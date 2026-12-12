@@ -2,7 +2,8 @@
 
    Inside the app, pywebview gives the page:
      pywebview.api.<command>(...)  -> a promise with Python's answer
-     pywebview.state.app           -> the whole app state, kept in sync by Python
+     pywebview.state.app           -> the app state, kept in sync by Python
+     pywebview.state.library       -> the library, sent by itself and only when it changes
    Opened in an ordinary browser there's no pywebview, so a pretend backend (mock.js)
    takes over and the screens can be clicked through without Python. */
 (function (B) {
@@ -11,11 +12,17 @@
   function real() {
     var listeners = [];
     var state = window.pywebview.state;
+    // Put the library back into the state, as get_state and the browser preview give it.
+    function emit() {
+      var app = state.app, whole = {};
+      if (!app) { return; }
+      Object.keys(app).forEach(function (k) { whole[k] = app[k]; });
+      whole.library = state.library || [];
+      listeners.forEach(function (cb) { cb(whole); });
+    }
     if (state && state.addEventListener) {
       state.addEventListener('change', function (e) {
-        if (e.detail && e.detail.key === 'app') {
-          listeners.forEach(function (cb) { cb(e.detail.value); });
-        }
+        if (e.detail && (e.detail.key === 'app' || e.detail.key === 'library')) { emit(); }
       });
     }
     return {

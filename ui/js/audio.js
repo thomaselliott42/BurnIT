@@ -10,6 +10,9 @@
   var ctx = null, out = null, sfxBus = null, musicBus = null;
   var cfg = { sounds: true, media: '' };
   var noiseCache = null, crackleCache = null;
+  var unlocked = false;   // the person has touched the page, so sound is allowed
+  var napTimer = null;
+  var NAP_AFTER = 30000;  // ms of quiet before the sound device is let go (waking it takes ~0.1 s)
 
   function context() {
     if (ctx) { return ctx; }
@@ -29,16 +32,41 @@
     return ctx;
   }
 
-  /* Browsers only allow sound after the person has touched the page. */
+  /* Browsers only allow sound after the person has touched the page, so nothing is set up
+     before then. */
   function unlock() {
+    if (unlocked) { return; }
     var c = context();
-    if (c && c.state === 'suspended') { c.resume().catch(function () {}); }
+    if (!c) { return; }
+    unlocked = true;
+    if (c.state !== 'running') { c.resume().catch(function () {}); }
+    napSoon();
   }
   ['pointerdown', 'keydown'].forEach(function (type) { document.addEventListener(type, unlock, true); });
 
+  /* While the sound runs, the computer's sound device stays open, and on a Mac that alone
+     keeps the computer from going to sleep. So after a quiet spell the sound is paused, and
+     the next sound wakes it. */
+  function napSoon() {
+    clearTimeout(napTimer);
+    napTimer = setTimeout(nap, NAP_AFTER);
+  }
+
+  function nap() {
+    napTimer = null;
+    if (!ctx || ctx.state !== 'running') { return; }
+    if (laser || preview.src || listening.src || scratch.active) { napSoon(); return; }
+    if (scratch.node) { scratch.node.port.postMessage({ type: 'clear' }); }  // lets go of the scratch audio too
+    ctx.suspend().catch(function () {});
+  }
+
+  /* The sound, ready to play, or null before the person has touched the page. Sounds can be
+     scheduled straight away: if it was paused, they play as soon as it has woken. */
   function running() {
-    var c = context();
-    return c && c.state === 'running' ? c : null;
+    if (!ctx || !unlocked) { return null; }
+    if (ctx.state !== 'running') { ctx.resume().catch(function () {}); }
+    napSoon();
+    return ctx;
   }
 
   B.audio = {
@@ -233,7 +261,7 @@
       laser.motor.frequency.setTargetAtTime(48 + 22 * spin, t, 0.4);
     },
     stop: function () {
-      var c = context();
+      var c = ctx;
       if (!laser || !c) { laser = null; return; }
       var t = c.currentTime, l = laser;
       laser = null;
@@ -318,7 +346,7 @@
       }).catch(function () { /* no clip: the burn carries on quietly */ });
     },
     stop: function () {
-      var c = context();
+      var c = ctx;
       if (preview.src && c) {
         var t = c.currentTime;
         preview.gain.gain.cancelScheduledValues(t);

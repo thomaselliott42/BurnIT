@@ -34,6 +34,11 @@ class Api:
     def _attach(self, window) -> None:
         self._window = window
 
+    # The window was hidden or shown again (the page's visibilitychange)
+    def window_visible(self, visible: Any) -> dict:
+        self._controller.set_visible(bool(visible))
+        return {"ok": True}
+
     # The whole state, for when the page first loads.
     def get_state(self) -> dict:
         return self._controller.snapshot()

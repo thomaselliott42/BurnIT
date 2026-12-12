@@ -476,6 +476,7 @@
         emit();
         return ok();
       },
+      window_visible: function () { return ok(); },
       rename_library_disc: function (id, name) {
         name = String(name || '').split(/\s+/).filter(Boolean).join(' ').slice(0, 60);
         if (!name) { return refuse('Give the disc a name.'); }

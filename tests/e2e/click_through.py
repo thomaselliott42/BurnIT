@@ -39,6 +39,7 @@ class Shim:
     def __init__(self, app):
         self.api = Api(app.controller)
         self.version, self.app = 0, None
+        self.library, self.library_version = None, 0
         self.changed = threading.Condition()
         app.controller.set_publisher(StatePublisher(self._push).publish)
         server = app.server.app
@@ -50,6 +51,10 @@ class Shim:
         with self.changed:
             self.version += 1
             self.app = json.loads(json.dumps(snapshot))  # what pywebview would send
+            # Like main.py: the library goes by itself, and (as pywebview does) only when it changed.
+            library = self.app.pop("library")
+            if library != self.library:
+                self.library, self.library_version = library, self.version
             self.changed.notify_all()
 
     def methods(self) -> list[str]:
@@ -61,7 +66,8 @@ class Shim:
         with self.changed:
             self.changed.wait_for(lambda: self.version > version, timeout=1.0)
             bottle.response.content_type = "application/json"
-            return json.dumps({"v": self.version, "app": self.app})
+            library = self.library if self.library_version > version else None
+            return json.dumps({"v": self.version, "app": self.app, "library": library})
 
     def _call(self):
         body = bottle.request.json

@@ -184,16 +184,20 @@
     if (ui.playing && !next.disc.tracks.some(function (x) { return x.id === ui.playing; })) { B.listen.stop(); }
   }
 
-  B.listen.onchange(function (id) { ui.playing = id; render(); });
-
-  /* While a track plays, its little progress bar keeps up. */
-  (function tick() {
-    if (ui.playing) {
-      var bar = root.querySelector('[data-play-bar]'), pos = B.listen.position();
-      if (bar && pos && pos.of) { bar.style.width = Math.min(100, 100 * pos.at / pos.of).toFixed(1) + '%'; }
-    }
+  /* While a track plays, its little progress bar keeps up. Nothing runs when nothing plays. */
+  var ticking = false;
+  function tick() {
+    if (!ui.playing) { ticking = false; return; }
+    var bar = root.querySelector('[data-play-bar]'), pos = B.listen.position();
+    if (bar && pos && pos.of) { bar.style.width = Math.min(100, 100 * pos.at / pos.of).toFixed(1) + '%'; }
     requestAnimationFrame(tick);
-  })();
+  }
+
+  B.listen.onchange(function (id) {
+    ui.playing = id;
+    render();
+    if (id && !ticking) { ticking = true; requestAnimationFrame(tick); }
+  });
 
   /* ---------- where the music is on each disc, for scratching ---------- */
   function onTrackAt(tracks, t, gap) {
@@ -474,6 +478,8 @@
     bridge = b;
     document.documentElement.setAttribute('data-backend', b.kind);
     b.onState(receive);
+    // Python stops checking the drives while nobody can see the window.
+    document.addEventListener('visibilitychange', function () { send('window_visible', [!document.hidden], true); });
     return b.call('get_state');
   }).then(function (s) {
     if (!state) { receive(s); }

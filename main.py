@@ -52,6 +52,9 @@ def main() -> None:
         if not window.events.loaded.is_set():
             window.events.loaded.wait()
             snapshot = controller.snapshot()
+        # The library goes on its own. pywebview only sends a value that has changed, so a big
+        # library isn't sent again with every bit of download progress. bridge.js joins them.
+        window.state.library = snapshot.pop("library")
         window.state.app = snapshot
 
     publisher = StatePublisher(push)

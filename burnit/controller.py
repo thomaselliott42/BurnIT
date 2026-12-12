@@ -112,6 +112,8 @@ class Controller:
         self._slots = threading.Semaphore(self.MAX_PARALLEL_DOWNLOADS)
         self._burn_cancel = threading.Event()
         self._closing = threading.Event()
+        self._visible = True  # the window can be seen; while it can't, the drives aren't checked
+        self._poll_now = threading.Event()
         self._burning_ids: list[str] = []
         self._burning_spans: list[tuple[str, str, float, float]] = []  # (id, key, start, end) seconds
         self._skip_failed = False
@@ -138,6 +140,13 @@ class Controller:
     def shutdown(self, *_args) -> None:
         self._closing.set()
         self._burn_cancel.set()
+        self._poll_now.set()
+
+    def set_visible(self, visible: bool) -> None:
+        """The window was hidden (minimised, covered up, on another desktop) or shown again."""
+        self._visible = bool(visible)
+        if self._visible:
+            self._poll_now.set()  # catch up straight away
 
     def request_close(self, *_args) -> bool:
         """The window is about to close (pywebview's closing event). False keeps it open.
@@ -841,8 +850,13 @@ class Controller:
     def _poll_drives(self, every: float = 6.0) -> None:
         """Notice a disc going in or coming out, so the screens (and Edit a disc) stay current.
 
-        Skipped while burning or copying off a CD, so the drive is never asked two things at once."""
-        while not self._closing.wait(every):
+        Skipped while burning or copying off a CD, so the drive is never asked two things at once,
+        and while the window is hidden, when nobody would see the answer. Asking wakes some drives."""
+        while not self._closing.is_set():
+            self._poll_now.wait(every)
+            self._poll_now.clear()
+            if self._closing.is_set() or not self._visible:
+                continue
             with self._lock:
                 busy = self._phase in (BURNING, NO_DISC) or self._reading or any(
                     t.status == RIPPING for t in self._disc.tracks)

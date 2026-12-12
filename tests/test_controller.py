@@ -324,6 +324,25 @@ def test_closing_when_nothing_is_burning_just_closes(tmp_path):
     assert c.request_close() is True
 
 
+def test_the_drives_are_not_checked_while_the_window_is_hidden(tmp_path):
+    c, _, _ = make(tmp_path)
+    burner = c._engines.burner
+    checks = []
+    real = burner.drives
+    burner.drives = lambda: checks.append(1) or real()
+    c.set_visible(False)
+    poller = threading.Thread(target=c._poll_drives, args=(0.01,), daemon=True)
+    poller.start()
+    time.sleep(0.2)
+    assert checks == []
+    c.set_visible(True)  # shown again: checked straight away, then as usual
+    time.sleep(0.2)
+    assert len(checks) > 2
+    c.shutdown()
+    poller.join(2)
+    assert not poller.is_alive()
+
+
 def test_first_launch_runs_setup(tmp_path):
     c, settings, _ = make(tmp_path, setup_done=False)
     assert c.snapshot()["phase"] == "setup"
