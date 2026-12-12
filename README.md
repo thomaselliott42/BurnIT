@@ -14,7 +14,6 @@
   <a href="https://github.com/thomaselliott42/BurnIT/actions/workflows/build.yml"><img alt="Build status" src="https://github.com/thomaselliott42/BurnIT/actions/workflows/build.yml/badge.svg"></a>
 </p>
 
-![The BurnIT library: a Burn a new CD card with a shiny disc, and four previously burnt discs](docs/library.png)
 
 ## Download
 
