@@ -35,6 +35,25 @@ class Library:
         with self._lock:
             return next((dict(e) for e in self._entries if e.get("id") == disc_id), None)
 
+    def rename(self, disc_id: str, name: str) -> bool:
+        with self._lock:
+            entry = next((e for e in self._entries if e.get("id") == disc_id), None)
+            if entry is None:
+                return False
+            entry["name"] = name
+            write_json(self._path, self._entries)
+        return True
+
+    def remove(self, disc_id: str) -> bool:
+        """Forget a disc. Its downloaded audio stays, as other discs may use it too."""
+        with self._lock:
+            kept = [e for e in self._entries if e.get("id") != disc_id]
+            if len(kept) == len(self._entries):
+                return False
+            self._entries = kept
+            write_json(self._path, self._entries)
+        return True
+
     def is_empty(self) -> bool:
         with self._lock:
             return not self._entries

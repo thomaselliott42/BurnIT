@@ -73,6 +73,30 @@
   function drive(st) { return st.drives[0] || null; }
 
   /* ------------------------------------------------------------------ Library */
+
+  /* One disc on the shelf: click it to burn it again, or rename or remove it from its corner. */
+  function shelfCard(st, ui, e) {
+    var id = esc(e.id), name = esc(e.name);
+    var fill = Math.min(100, Math.round(100 * e.total / capacityFor(e.mode, st)));
+    var spinner = '<span class="spinner" data-spin="shelf" data-grab data-id="' + id + '">' + B.disc.collage(e.colors, null, e.id) + '</span>';
+    var meta = '<span class="muted small">' + esc(B.plural(e.count, 'track') + ' · ' + fmt(e.total) + ' · ' + B.date(e.burned_at)) + '</span>';
+    var bar = '<span class="fill-bar" aria-hidden="true"><span style="width:' + fill + '%"></span></span>';
+    if (ui.renamingLib === e.id) {
+      return '<div class="disc-slot"><div class="disc-card editing">' + spinner +
+        '<span class="col"><input class="input title-edit" data-input="libraryName" data-id="' + id + '" value="' + name + '" maxlength="60" aria-label="Disc name" spellcheck="false">' +
+        meta + '</span>' + bar + '</div></div>';
+    }
+    var corner = ui.removingLib === e.id
+      ? '<div class="confirm disc-confirm" role="alertdialog" aria-label="Remove from your library?"><p>Remove “' + name + '” from your library?</p><div class="btn-row">' +
+          '<button class="btn-ghost btn-small" data-action="removeLibraryNo">Keep it</button>' +
+          '<button class="btn-ghost btn-small btn-danger" data-action="removeLibraryYes" data-id="' + id + '">Remove</button></div></div>'
+      : '<div class="disc-tools">' +
+          '<button class="icon-btn plain" data-action="renameLibrary" data-id="' + id + '" aria-label="Rename ' + name + '">' + I.pencil + '</button>' +
+          '<button class="icon-btn plain" data-action="removeLibrary" data-id="' + id + '" aria-label="Remove ' + name + ' from your library">' + I.x + '</button></div>';
+    return '<div class="disc-slot"><button class="disc-card" data-action="openDisc" data-id="' + id + '">' + spinner +
+      '<span class="col"><span class="name">' + name + '</span>' + meta + '</span>' + bar + '</button>' + corner + '</div>';
+  }
+
   S.library = {
     title: 'Library', nav: 'library',
     shell: function () {
@@ -118,18 +142,11 @@
         if (!st.disc.tracks.length) { return note; }
         return esc(note) + ' <button class="link-btn" data-action="newDisc">Or start a new disc</button>';
       },
-      shelf: function (st) {
+      shelf: function (st, ui) {
         if (!st.library.length) {
           return '<div class="empty"><strong>Nothing burnt yet</strong><span>Discs you burn show up here, so you can make another copy later.</span></div>';
         }
-        return '<div class="shelf">' + st.library.map(function (e) {
-          var fill = Math.min(100, Math.round(100 * e.total / capacityFor(e.mode, st)));
-          return '<button class="disc-card" data-action="openDisc" data-id="' + esc(e.id) + '">' +
-            '<span class="spinner" data-spin="shelf" data-grab data-id="' + esc(e.id) + '">' + B.disc.collage(e.colors, null, e.id) + '</span>' +
-            '<span class="col"><span class="name">' + esc(e.name) + '</span>' +
-            '<span class="muted small">' + esc(B.plural(e.count, 'track') + ' · ' + fmt(e.total) + ' · ' + B.date(e.burned_at)) + '</span></span>' +
-            '<span class="fill-bar" aria-hidden="true"><span style="width:' + fill + '%"></span></span></button>';
-        }).join('') + '</div>';
+        return '<div class="shelf">' + st.library.map(function (e) { return shelfCard(st, ui, e); }).join('') + '</div>';
       }
     }
   };
@@ -270,7 +287,7 @@
       erase: ['Wiping', 'warn', 'Wiping the CD-RW', 'Clearing the old music off, so the new version can go on. This takes a minute or two.'],
       download: ['Getting ready', 'info', 'Getting the tracks ready', 'A few downloads are still finishing. Burning starts as soon as they’re done.'],
       convert: ['Getting ready', 'info', 'Preparing the audio', (st.settings.level_volume ? 'Evening out the volume and t' : 'T') + 'urning the songs into CD audio: ' + (b.converted || 0) + ' of ' + count + ' done.'],
-      burn: ['Laser on · ' + speedLabel(b.speed), 'pink', 'Burning “' + name + '”', 'Keep your computer awake and leave the tray shut. Sleep or logging off mid-burn ruins the disc.'],
+      burn: ['Laser on · ' + speedLabel(b.speed), 'pink', 'Burning “' + name + '”', 'Leave the tray shut, and don’t log off or close a laptop’s lid until it’s done. Either would ruin the disc.'],
       finalise: ['Finalising', 'pink', 'Finishing the disc', 'Closing the disc so it plays in any CD player, car stereos included.']
     }[b.step] || ['', 'info', '', ''];
     return { b: b, chip: text[0], tone: text[1], headline: text[2], subline: text[3] };

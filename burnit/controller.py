@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 
 from . import APP_NAME, __version__, capacity
 from .audio import Ffmpeg, gain_for
+from .awake import NoKeepAwake
 from .cache import AudioCache
 from .engines import BurnItem, Cancelled, DiscTrack, EngineError, Engines, TrackInfo
 from .engines.ytdlp import safe_key, video_id
@@ -83,8 +84,9 @@ class Controller:
     MAX_PARALLEL_DOWNLOADS = 2
 
     def __init__(self, engines: Engines, settings, library, cache: AudioCache, ffmpeg: Ffmpeg,
-                 data_dir: Path | None = None, media_base: str = ""):
+                 data_dir: Path | None = None, media_base: str = "", keep_awake=None):
         self._engines = engines
+        self._awake = keep_awake or NoKeepAwake()  # holds off sleep for the length of each burn
         self._settings = settings
         self._library = library
         self._cache = cache
@@ -393,6 +395,22 @@ class Controller:
         self._changed()
         for track_id in unread:  # only links whose length was never known need a quick look
             self._background(self._resolve, track_id, False)
+        return ok()
+
+    def rename_library_disc(self, disc_id: str, name: str) -> dict:
+        name = " ".join(str(name or "").split())[:60]
+        if not name:
+            return refuse("Give the disc a name.")
+        if not self._library.rename(disc_id, name):
+            return refuse("That disc isn’t in your library any more.")
+        self._changed()
+        return ok(name=name)
+
+    def remove_library_disc(self, disc_id: str) -> dict:
+        entry = self._library.get(disc_id)
+        if entry is None or not self._library.remove(disc_id):
+            return refuse("That disc isn’t in your library any more.")
+        self._notify(f"Removed “{entry.get('name') or 'Untitled mix'}” from your library.")
         return ok()
 
     def edit_disc(self) -> dict:
@@ -914,6 +932,7 @@ class Controller:
     def _run_burn(self, drive_id: str, skip_failed: bool, erase: bool) -> None:
         cancel = self._burn_cancel
         work: Path | None = None
+        self._awake.start()  # the computer going to sleep mid-burn would ruin the disc
         try:
             # 0. Wipe a CD-RW first, if asked.
             if erase:
@@ -1035,6 +1054,7 @@ class Controller:
             time.sleep(0.6)
             self._finish_done(speed)
         finally:
+            self._awake.stop()
             if work is not None:
                 shutil.rmtree(work, ignore_errors=True)
 

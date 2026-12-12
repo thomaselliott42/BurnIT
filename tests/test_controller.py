@@ -349,6 +349,53 @@ def test_reopening_a_library_disc_downloads_nothing_until_you_burn(tmp_path):
     wait_for(c, done, timeout=40)
 
 
+def test_library_discs_can_be_renamed_and_removed(tmp_path):
+    c, _, lib = make(tmp_path)
+    seed_library(lib)
+    first, last = lib.summaries()[0], lib.summaries()[-1]
+
+    assert c.rename_library_disc(first["id"], "  Car   mix ")["name"] == "Car mix"
+    assert not c.rename_library_disc(first["id"], "   ")["ok"]  # a disc needs a name
+    assert not c.rename_library_disc("nope", "Anything")["ok"]
+    assert c.snapshot()["library"][0]["name"] == "Car mix"
+
+    assert c.remove_library_disc(last["id"])["ok"]
+    assert "Removed" in c.snapshot()["notice"]["text"]
+    assert not c.remove_library_disc(last["id"])["ok"]  # already gone
+    assert not c.open_disc(last["id"])["ok"]
+
+    again = Library(tmp_path / "library.json")  # both changes are saved
+    assert [e["name"] for e in again.summaries()][0] == "Car mix"
+    assert last["id"] not in [e["id"] for e in again.summaries()]
+    assert len(again.summaries()) == 3
+
+
+class Awake:
+    """Stands in for KeepAwake, noting whether sleep is being held off."""
+
+    held = False
+
+    def start(self):
+        self.held = True
+
+    def stop(self):
+        self.held = False
+
+
+@needs_ffmpeg
+def test_the_computer_is_kept_awake_for_the_whole_burn(tmp_path):
+    c, _, _ = make(tmp_path)
+    c._awake = awake = Awake()
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    assert not awake.held
+    c.start_burn()
+    wait_for(c, lambda s: s["burn"] and s["burn"]["step"] == "burn")
+    assert awake.held
+    wait_for(c, done)
+    wait_for(c, lambda s: not awake.held, timeout=5)
+
+
 @needs_ffmpeg
 def test_a_reopened_disc_uses_audio_it_already_has(tmp_path):
     c, _, lib = make(tmp_path)

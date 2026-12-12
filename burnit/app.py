@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import paths
 from .audio import Ffmpeg
+from .awake import KeepAwake
 from .cache import AudioCache
 from .controller import Controller
 from .engines import Engines
@@ -57,5 +58,6 @@ def create(data: Path | None = None, demo: bool = False, pace: float = 1.0, ui_d
         engines = real_engines(data, ffmpeg)
     server = AppServer(ui_dir or paths.resource_dir() / "ui", cache, ffmpeg)
     server.start()
-    controller = Controller(engines, settings, library, cache, ffmpeg, data_dir=data, media_base=server.media_base)
+    controller = Controller(engines, settings, library, cache, ffmpeg, data_dir=data, media_base=server.media_base,
+                            keep_awake=None if demo else KeepAwake())  # the demo burns nothing
     return App(controller, server, settings, library, cache, engines, data)
