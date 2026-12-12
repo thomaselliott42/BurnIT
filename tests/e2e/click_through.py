@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import math
 import sys
 import tempfile
 import threading
@@ -33,11 +34,22 @@ from burnit.app import create  # noqa: E402
 from burnit.publisher import StatePublisher  # noqa: E402
 
 
+class PickerWindow:
+    """Where the Api opens the system's file picker, pywebview's window would: this one picks the given files."""
+
+    def __init__(self, files):
+        self.files = tuple(str(f) for f in files)
+
+    def create_file_dialog(self, *args, **kwargs):
+        return self.files
+
+
 class Shim:
     """The real controller and Api, with the state kept for the page to collect."""
 
-    def __init__(self, app):
+    def __init__(self, app, picked=()):
         self.api = Api(app.controller)
+        self.api._attach(PickerWindow(picked))
         self.version, self.app = 0, None
         self.library, self.library_version = None, 0
         self.changed = threading.Condition()
@@ -198,8 +210,45 @@ def click_through(page, shot, problems: list[str], python: bool) -> None:
     page.press("[data-input=trackTitle]", "Enter")
     page.wait_for_function("() => [...document.querySelectorAll('.track .title')].some(e => e.textContent === 'Our song')", timeout=5000)
 
-    # Scratch the capacity disc
+    # Scratch the capacity disc, then leave the page while it's still coasting: the sound stops
     drag_disc("[data-spin=capacity]")
+    box = page.locator("[data-spin=capacity]").bounding_box()
+    cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    page.mouse.move(cx + 60, cy)
+    page.mouse.down()
+    for i in range(1, 10):  # a quick throw
+        page.mouse.move(cx + 60 * math.cos(i * 0.5), cy + 60 * math.sin(i * 0.5))
+        time.sleep(0.016)
+    page.mouse.up()
+    page.click("[data-nav=library]")
+    time.sleep(0.2)
+    expect(not page.evaluate("BurnIT.scratch.busy()"), "a disc's sound stops when you leave its page")
+    page.click("[data-nav=burn]")
+    wait_text("Music URLs")
+
+    # Songs already on this computer: Add files (the picker picks two), and dropping files on the window
+    page.click("[data-action=chooseFiles]")
+    page.wait_for_function("() => document.querySelectorAll('.track').length === 11", timeout=20000)
+    page.wait_for_function("() => !document.body.innerText.match(/Copying \\d|Waiting to copy|Reading file/)", timeout=60000)
+    titles = page.locator(".track .title").all_inner_texts()
+    expect("Night Drive" in titles and "Paper Planes" in titles, f"picked files become tracks ({titles[-2:]})")
+    expect(page.locator(".track .chip:has-text('Ready')").count() >= 2, "picked files are copied in and ready")
+    if not python:  # in the app, Python takes dropped files (with their paths) straight from the system
+        page.evaluate("""() => {
+            const dt = new DataTransfer();
+            dt.items.add(new File(['x'], '03 - Dropped In.wav', {type: 'audio/wav'}));
+            dt.items.add(new File(['x'], 'notes.txt', {type: 'text/plain'}));
+            document.body.dispatchEvent(new DragEvent('drop', {dataTransfer: dt, bubbles: true, cancelable: true}));
+        }""")
+        page.wait_for_function("() => document.querySelectorAll('.track').length === 12", timeout=20000)
+        expect("notes.txt" in page.inner_text("#toast"), "a dropped file that isn't music is called out")
+    shot("04b-burn-files")
+    for title in ["Night Drive", "Paper Planes", "Dropped In"]:
+        row = page.locator(".track", has=page.locator(".title", has_text=title))
+        if row.count():
+            row.locator("[data-action=remove]").click()
+            time.sleep(0.3)
+    page.wait_for_function("() => document.querySelectorAll('.track').length === 9", timeout=10000)
 
     # Over capacity: audio CD vs MP3 CD
     page.click("[data-mode=mp3]")
@@ -264,6 +313,7 @@ def click_through(page, shot, problems: list[str], python: bool) -> None:
     wait_text("Demo engine")
     page.click("[data-bind=\"pick_accent__#D6246E\"]")
     page.locator("label.switch-row:has-text('Make burns fail') input").check()
+    expect(page.locator("label.switch-row:has-text('Disc spin sound') input").is_checked(), "the disc spin sound is on to start with")
     time.sleep(0.4)
     shot("10-settings")
     page.click("[data-nav=library]")
@@ -322,7 +372,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         app = create(data=Path(tmp), demo=True, pace=args.pace)
         if python:
-            Shim(app)
+            picked = [Path(tmp) / "picked" / "01 - Night Drive.mp3", Path(tmp) / "picked" / "02 - Paper Planes.flac"]
+            picked[0].parent.mkdir()
+            for i, f in enumerate(picked):  # two short songs for the file picker to pick
+                app.controller._ffmpeg.run(["-y", "-f", "lavfi", "-i", f"sine=frequency={440 + 110 * i}:duration=3", str(f)])
+            Shim(app, picked)
         url = app.server.url + "/index.html" + ("#app" if python else "")
         shots = Path(args.shots) if args.shots else None
         if shots:

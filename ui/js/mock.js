@@ -24,7 +24,7 @@
 
     var settings = {
       default_mode: 'audio', disc_minutes: 80, burn_speed: '16', level_volume: true, verify: true, eject: true,
-      auto_start: true, auto_update: true, keep_audio: true, sounds: true, burn_preview: true, animations: true,
+      auto_start: true, auto_update: true, keep_audio: true, sounds: true, burn_preview: true, spin_sound: true, disc_music: true, animations: true,
       accent: '#2D4BFF', setup_done: false, demo_no_disc: false, demo_fail_burn: false
     };
     var listeners = [];
@@ -66,7 +66,56 @@
     function makeTrack(url) {
       var v = videoId(url);
       return { id: 'm' + (ids++), url: url, title: url, artist: '', duration: 0, status: 'resolving', progress: 0,
-               error_kind: '', error: '', color: (colorSeq++) % 8, key: v ? safeKey(v) : '', source: 'youtube', disc_track: 0 };
+               error_kind: '', error: '', color: (colorSeq++) % 8, key: v ? safeKey(v) : '', source: 'youtube', disc_track: 0, path: '' };
+    }
+
+    /* Music files, as Python's add_files: the preview only knows their names. */
+    var MUSIC = /\.(mp3|m4a|m4b|aac|flac|wav|wave|aif|aiff|aifc|ogg|oga|opus|wma|ape|wv|mka|caf|alac|webm|mp4|m4v|mov|mkv)$/i;
+    var knownFiles = {};  // the pretend files on this computer
+    function addFiles(names) {
+      if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
+      names = (names || []).map(String).filter(function (n) { return n && n.charAt(0) !== '.'; });
+      var music = [], skipped = [];
+      names.forEach(function (n) {
+        if (MUSIC.test(n)) { music.push(n); }
+        else if (n.indexOf('.') < 0) { music.push(n + '/01 - ' + n + ' One.mp3', n + '/02 - ' + n + ' Two.mp3'); }  // a folder
+        else { skipped.push(n); }
+      });
+      music = music.slice(0, 300);
+      var added = [], already = 0;
+      music.forEach(function (name) {
+        var key = 'f-' + (hash(name) % 1000000);
+        if (s.disc.tracks.some(function (t) { return t.key === key; })) { already += 1; return; }
+        var t = makeTrack('');
+        var base = name.split('/').pop();
+        t.source = 'file'; t.key = key; t.path = '/Users/you/Music/' + name;
+        t.title = (base.replace(/\.[^.]+$/, '').replace(/_/g, ' ').replace(/^(?:\d{1,3}\s*[-.)]\s*|0\d\s+)/, '')
+          .split(/\s+/).filter(Boolean).join(' ') || base).slice(0, 120);
+        knownFiles[t.path] = true;
+        s.disc.tracks.push(t);
+        added.push(t.id);
+      });
+      if (added.length) { emit(); readFiles(added); }
+      var notes = [];
+      if (skipped.length) { notes.push('Skipped ' + skipped.slice(0, 3).join(', ') + (skipped.length > 3 ? ' and ' + (skipped.length - 3) + ' more' : '') + ': only music files can go on a disc.'); }
+      if (already) { notes.push(already === 1 && !added.length ? 'That file is already on this disc.' : already + ' of them ' + (already === 1 ? 'was' : 'were') + ' already on this disc.'); }
+      if (!added.length) {
+        return refuse(notes.join(' ') || 'There’s no music in there. BurnIT takes MP3, M4A, FLAC, WAV, AIFF, OGG and other music files.');
+      }
+      if (notes.length) { notify(notes.join(' ')); }
+      return ok({ added: added.length, ids: added });
+    }
+    function readFiles(ids) {
+      setTimeout(function () {  // reading the tags
+        ids.forEach(function (id) {
+          var t = find(id);
+          if (!t || t.status !== 'resolving') { return; }
+          if (!knownFiles[t.path]) { fail(id, 'missing', '“' + t.path.split('/').pop() + '” isn’t where it was on this computer any more. Put it back and retry, or remove this track.'); return; }
+          t.duration = pick(t.path)[2]; t.status = 'queued';
+          queueDownload(id);
+        });
+        emit();
+      }, 400);
     }
     function apply(t, info) {
       t.url = info.url; t.title = info.title; t.artist = info.artist; t.duration = info.duration;
@@ -332,7 +381,7 @@
       function finish() {
         var b = s.burn, written = s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; });
         var tracks = written.map(function (t) {
-          return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source };
+          return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
         });
         var entry = { id: 'mock' + Date.now(), name: s.disc.name, mode: s.disc.mode, burned_at: new Date().toISOString(), total: b.total, tracks: tracks };
         library.unshift(entry);
@@ -394,11 +443,19 @@
         resolve(t.id);
         return ok({ id: t.id });
       },
+      // The file picker: the preview pretends two songs were picked.
+      choose_files: function () { return addFiles(['01 - Night Drive.mp3', '02 - Paper Planes.flac']); },
+      // Files dropped on the window (in the app, Python gets these with their full paths).
+      drop_files: function (names) { return addFiles(names); },
       remove_track: function (id) {
         if (s.phase === 'burning') { return refuse('The tracks can’t change while the disc is burning.'); }
         var t = find(id);
         if (!t) { return refuse('That track is already gone.'); }
         s.disc.tracks.splice(s.disc.tracks.indexOf(t), 1);
+        // Like Python: its audio goes too, unless another track or a library disc still uses it.
+        var used = s.disc.tracks.some(function (x) { return x.key === t.key; }) ||
+          library.some(function (e) { return e.tracks.some(function (x) { return x.key === t.key; }); });
+        if (!used) { delete audioKeys[t.key]; }
         emit();
         return ok();
       },
@@ -428,6 +485,7 @@
         if (!t || t.status !== 'error') { return refuse('There’s nothing to retry for that track.'); }
         t.error_kind = ''; t.error = '';
         if (t.source === 'disc') { t.status = 'queued'; emit(); ripAll(); return ok(); }
+        if (t.source === 'file') { t.status = 'resolving'; emit(); readFiles([id]); return ok(); }  // read again
         var known = t.duration > 0;
         t.status = known ? 'queued' : 'resolving';
         emit();
@@ -438,6 +496,8 @@
         var t = find(id);
         if (!t) { return refuse('That track is already gone.'); }
         if (t.source === 'disc') { return refuse('This one was copied off a CD, so there’s nothing to search for.'); }
+        if (t.source === 'file') { return refuse('This one is a file from your computer, so there’s nothing to search for.'); }
+        if (t.status !== 'error') { return refuse('That track is fine now, or another copy is already being looked for.'); }
         if (!t.title || t.title === t.url) { return refuse('There’s no song name to search for, so remove this one instead.'); }
         var length = t.duration;
         t.status = 'resolving'; t.error_kind = ''; t.error = '';
@@ -502,7 +562,12 @@
           var t = makeTrack(item.url);
           apply(t, item);
           t.source = item.source || 'youtube';
+          t.path = item.path || '';
           t.status = audioKeys[t.key] ? 'ready' : 'saved';  // nothing downloads until you burn
+          if (t.source === 'file' && t.status === 'saved' && !knownFiles[t.path]) {  // the file's gone
+            t.status = 'error'; t.error_kind = 'missing';
+            t.error = '“' + t.path.split('/').pop() + '” isn’t where it was on this computer any more. Put it back and retry, or remove this track.';
+          }
           s.disc.tracks.push(t);
         });
         s.phase = 'idle'; s.done = null; s.failure = null;
@@ -511,9 +576,12 @@
       },
       edit_disc: function () {
         if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
+        if (s.reading) { return refuse('Already reading the disc.'); }
         var d = drives()[0];
+        if (!d) { return refuse('No CD drive found. Plug one in and try again.'); }
         if (d.media === 'none') { return refuse('Put the CD you want to edit in the drive first.'); }
         if (d.media === 'blank') { return refuse('That disc is blank, so there’s nothing on it to edit.'); }
+        if (d.media === 'wrong') { return refuse('That isn’t an audio CD.'); }
         s.reading = true; emit();
         return new Promise(function (done) {
           setTimeout(function () {
@@ -539,7 +607,8 @@
       start_burn: function (skipFailed) {
         if (s.phase === 'burning') { return refuse('Already burning.'); }
         var sum = summarize().summary;
-        if (sum.count === 0 && sum.waiting === 0) { return refuse('Add some tracks first.'); }
+        if (sum.count === 0 && sum.waiting === 0 && !sum.failed) { return refuse('Add some tracks first.'); }
+        if (sum.count === 0 && sum.waiting === 0 && skipFailed === true) { return refuse('Every track has a problem, so there’s nothing to burn yet.'); }
         if (sum.over) { return refuse('These tracks are too long for one disc.'); }
         var step;
         if (sum.failed && skipFailed !== true) { s.phase = 'download_problems'; step = 'problems'; }
@@ -597,6 +666,7 @@
       },
       open_data_folder: function () { notify('Preview: this opens the library folder in the real app.'); return ok(); },
       clear_cache: function () {
+        if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
         if (s.disc.tracks.some(function (t) { return t.status === 'downloading' || t.status === 'ripping'; })) {
           return refuse('Wait for the songs that are downloading or copying to finish first.');
         }

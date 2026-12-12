@@ -93,6 +93,7 @@ class AppServer:
                 bottle.abort(500, "couldn't read the audio")
             bottle.response.content_type = "audio/wav"
             bottle.response.set_header("Cache-Control", "no-store")
+            bottle.response.set_header("X-Start", f"{at:.3f}")  # where it starts: earlier than asked near the end
             return data
 
         @app.get("/<path:path>")

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from burnit.audio import Ffmpeg, gain_for, parse_duration, parse_ebur128
+from burnit.audio import Ffmpeg, gain_for, parse_duration, parse_ebur128, parse_probe
 from burnit.engines import BurnItem, Cancelled, EngineError, TrackInfo
 from burnit.engines.alternatives import Candidate, choose, judge, queries
 from burnit.engines.burners import linux, macos, overall
@@ -185,6 +185,9 @@ def test_checksums_and_assets():
     assert expected_sum(sums, "yt-dlp.exe") == "b" * 64
     assert expected_sum(("C" * 64) + "  deno-x.zip\r\n", "deno-x.zip") == "c" * 64
     assert expected_sum("nothing here", "x") is None
+    windows = ("\r\nAlgorithm : SHA256\r\nHash      : " + "D" * 64 +
+               "\r\nPath      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\r\n\r\n")
+    assert expected_sum(windows, "deno-x86_64-pc-windows-msvc.zip") == "d" * 64  # how Deno publishes it for Windows
     assert version_tuple("deno 2.6.5 (stable, release, x86_64)") == (2, 6, 5)
     assert ytdlp_asset() and deno_asset()
 
@@ -206,14 +209,17 @@ def test_loudness_and_gain():
 @needs_ffmpeg
 def test_cd_audio_formats(tmp_path):
     src = tmp_path / "a.flac"
-    FFMPEG.synth(src, "fmt", 3)
+    FFMPEG.synth(src, "fmt", 5)
     for fmt in ("wav", "aiff", "raw"):
         FFMPEG.to_cd_audio(src, tmp_path / f"a.{fmt}", fmt, 2.0)
     assert (tmp_path / "a.raw").stat().st_size % 2352 == 0
-    assert (tmp_path / "a.raw").stat().st_size == pytest.approx(3 * 44100 * 4, abs=2352)
-    assert macos.aiff_duration(tmp_path / "a.aiff") == pytest.approx(3.0, abs=0.01)
+    assert (tmp_path / "a.raw").stat().st_size == pytest.approx(5 * 44100 * 4, abs=2352)
+    assert macos.aiff_duration(tmp_path / "a.aiff") == pytest.approx(5.0, abs=0.01)
     FFMPEG.to_mp3(src, tmp_path / "a.mp3", "Title", "Artist", 1, "Album")
-    assert FFMPEG.duration(tmp_path / "a.mp3") == pytest.approx(3.0, abs=0.1)
+    assert FFMPEG.duration(tmp_path / "a.mp3") == pytest.approx(5.0, abs=0.1)
+    FFMPEG.synth(tmp_path / "blip.flac", "blip", 1)
+    FFMPEG.to_cd_audio(tmp_path / "blip.flac", tmp_path / "blip.aiff", "aiff")
+    assert macos.aiff_duration(tmp_path / "blip.aiff") == pytest.approx(4.0, abs=0.01)  # a CD track's least
 
 
 # ---------------------------------------------------------------------- Linux burning
@@ -361,6 +367,90 @@ def test_windows_table_of_contents():
     entry(2, 3, 8, 12, 3, True)  # a data track: skipped
     entry(3, 0xAA, 9, 0, 0)      # lead-out
     tracks = win.toc_tracks(toc)
-    assert tracks == [(1, 0, 16503), (2, 16503, 20250)]
+    # An Enhanced CD: the last song stops short of the data session by the gap between sessions.
+    assert tracks == [(1, 0, 16503), (2, 16503, 20250 - win.SESSION_GAP)]
     assert win.wav_header(4)[:4] == b"RIFF" and len(win.wav_header(4)) == 44
     assert ctypes.sizeof(win.CDROM_TOC) == 804
+
+
+def test_reading_a_music_files_tags():
+    text = """Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/x/03 Song.m4a':
+  Metadata:
+    major_brand     : M4A
+    title           : Song Title
+    album_artist    : The Band
+  Duration: 00:03:21.50, start: 0.000000, bitrate: 256 kb/s
+    Chapter #0:0: start 0.000000, end 60.000000
+      Metadata:
+        title           : Chapter One
+  Stream #0:0[0x1](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, stereo
+    Metadata:
+      title           : Stream title
+"""
+    assert parse_probe(text) == {"duration": 201.5, "title": "Song Title", "artist": "The Band", "audio": True}
+    untagged = parse_probe(text.replace("    title           : Song Title\n", ""))
+    assert untagged["title"] == ""  # never a chapter's or a stream's
+    assert not parse_probe("/x/notes.txt: Invalid data found when processing input")["audio"]
+    named = parse_probe(text.replace("/x/03 Song.m4a", "/x/Mix Duration: 01:00:00 Stream #0:1: Audio: x.m4a"))
+    assert named["duration"] == 201.5 and named["title"] == "Song Title"  # the file's name isn't the report
+    ogg = parse_probe("""Input #0, ogg, from 'x.opus':
+  Duration: 00:00:02.01, start: 0.000000, bitrate: 72 kb/s
+  Stream #0:0: Audio: opus, 48000 Hz, mono, fltp
+    Metadata:
+      encoder         : Lavc63.1.100 libopus
+      title           : Opus Song
+      artist          : Opus Band
+""")
+    assert (ogg["title"], ogg["artist"]) == ("Opus Song", "Opus Band")  # Ogg keeps its tags with the stream
+
+
+def test_only_paths_the_system_dropped_are_believed():
+    from burnit.drops import NativeDrops, dropped_paths
+
+    drops = NativeDrops()
+    drops += [("a b.mp3", "/Users/x/a%20b.mp3"), ("Album", "/Users/x/Album")]  # as pywebview's platform code adds them
+    event = {"type": "drop", "dataTransfer": {"files": [
+        {"name": "a b.mp3", "pywebviewFullPath": "/Users/x/a b.mp3"},
+        {"name": "forged", "pywebviewFullPath": "/Users"},  # put there by the page itself
+        {"name": "from a web page"},
+    ]}}
+    assert dropped_paths(event, drops) == (["/Users/x/a b.mp3"], 2)
+    assert dropped_paths(event, drops) == ([], 3)  # each drop is believed once
+    assert dropped_paths({"dataTransfer": None}, drops) == ([], 0)
+
+
+def test_only_one_burnit_runs_per_data_folder(tmp_path):
+    from burnit.instance import InstanceLock
+
+    first, second = InstanceLock(tmp_path), InstanceLock(tmp_path)
+    assert first.acquire()
+    assert not second.acquire()
+    first.release()
+    assert second.acquire()
+    second.release()
+
+
+def test_picking_music_out_of_a_drop(tmp_path):
+    from burnit.controller import file_key, music_files, title_from_file
+
+    (tmp_path / "Album" / "CD2").mkdir(parents=True)
+    for name in ("Album/2 b.mp3", "Album/10 c.mp3", "Album/CD2/1 d.flac", "Album/.hidden.mp3", "Album/cover.jpg",
+                 "one.WAV", "readme.txt"):
+        (tmp_path / name).write_bytes(b"x")
+    (tmp_path / "link.wav").symlink_to(tmp_path / "one.WAV")
+    picked = music_files([str(tmp_path / "one.WAV"), str(tmp_path / "Album"), str(tmp_path / "readme.txt"),
+                          str(tmp_path / "one.WAV"), str(tmp_path / "link.wav"), "not/absolute.mp3",
+                          str(tmp_path / "gone.mp3")])
+    assert [p.relative_to(tmp_path).as_posix() for p in picked.found] == [
+        "one.WAV", "Album/2 b.mp3", "Album/10 c.mp3", "Album/CD2/1 d.flac", "gone.mp3"]  # the same file once
+    assert picked.skipped == ["readme.txt"] and not picked.too_big
+    assert file_key(tmp_path / "link.wav") == file_key(tmp_path / "one.WAV")
+    assert title_from_file(tmp_path / "01 - Intro.mp3") == "Intro"
+    assert title_from_file(tmp_path / "07 Song_name.flac") == "Song name"
+    assert title_from_file(tmp_path / "99 Problems.mp3") == "99 Problems"  # a number that's part of the name
+    key = file_key(tmp_path / "one.WAV")
+    assert key.startswith("f-") and key == file_key(tmp_path / "one.WAV")
+    (tmp_path / "one.WAV").write_bytes(b"changed")
+    import os
+    os.utime(tmp_path / "one.WAV", ns=(1, 1))
+    assert file_key(tmp_path / "one.WAV") != key  # a changed file is copied in again

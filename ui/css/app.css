@@ -352,3 +352,6 @@ details summary { min-height: 32px; font-size: 14px; font-weight: 700; color: va
   h1, .h1 { font-size: 32px; }
   .track .chip { min-width: 0; }
 }
+
+/* A long name with no spaces (a file called "my_really_long_mix_2024_final.mp3") wraps rather than pushing the page sideways. */
+.toast, .problem .why, .error-text, .alert, .banner .small { overflow-wrap: anywhere; }

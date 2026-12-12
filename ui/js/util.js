@@ -72,4 +72,10 @@ window.BurnIT = window.BurnIT || {};
   B.icon.star = function (size, color, style) {
     return '<svg class="spark" aria-hidden="true" width="' + size + '" height="' + size + '" viewBox="0 0 24 24" style="' + (style || '') + '"><path d="M12 0C13 8 16 11 24 12C16 13 13 16 12 24C11 16 8 13 0 12C8 11 11 8 12 0Z" fill="' + color + '"/></svg>';
   };
+
+  /* Whether nobody can see the window. Some web views (WebView2 on Windows) don't count a
+     minimised window as hidden, so main.py says so itself with a 'burnit:minimized' event. */
+  var minimised = false;
+  window.addEventListener('burnit:minimized', function (e) { minimised = !!(e && e.detail); });
+  B.pageHidden = function () { return document.hidden || minimised; };
 })(window.BurnIT);

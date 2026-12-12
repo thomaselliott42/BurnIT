@@ -8,7 +8,7 @@
   'use strict';
 
   var ctx = null, out = null, sfxBus = null, musicBus = null;
-  var cfg = { sounds: true, media: '' };
+  var cfg = { sounds: true, spinSound: true, media: '' };
   var noiseCache = null, crackleCache = null;
   var unlocked = false;   // the person has touched the page, so sound is allowed
   var napTimer = null;
@@ -35,12 +35,16 @@
   /* Browsers only allow sound after the person has touched the page, so nothing is set up
      before then. */
   function unlock() {
+    discMusic.lastInput = Date.now();
+    if (discMusic.idle) { discMusic.idle = false; discUpdate(); }  // someone's back: the disc plays again
+    if (discMusic.blocked) { discMusic.blocked = false; discUpdate(); }  // inside the click: now it may play
     if (unlocked) { return; }
     var c = context();
     if (!c) { return; }
     unlocked = true;
     if (c.state !== 'running') { c.resume().catch(function () {}); }
     napSoon();
+    discUpdate();  // the disc on screen may start its music now
   }
   ['pointerdown', 'keydown'].forEach(function (type) { document.addEventListener(type, unlock, true); });
 
@@ -56,7 +60,7 @@
     napTimer = null;
     if (!ctx || ctx.state !== 'running') { return; }
     if (laser || preview.src || listening.src || scratch.active) { napSoon(); return; }
-    if (scratch.node) { scratch.node.port.postMessage({ type: 'clear' }); }  // lets go of the scratch audio too
+    if (scratch.node) { scratch.node.port.postMessage({ type: 'clear' }); scratch.win = null; }  // lets go of the scratch audio too
     ctx.suspend().catch(function () {});
   }
 
@@ -72,6 +76,7 @@
   B.audio = {
     configure: function (next) {
       cfg.sounds = next.sounds !== false;
+      cfg.spinSound = next.spinSound !== false;
       cfg.media = next.media || '';
     },
     url: function (kind, key, query) {
@@ -284,9 +289,13 @@
   }
 
   B.tune = function (seed, seconds, offset) {
-    var c = context();
     var id = seed + '|' + seconds + '|' + (offset || 0);
-    if (tunes[id]) { return tunes[id]; }
+    if (!tunes[id]) { tunes[id] = makeTune(seed, seconds, offset); }
+    return tunes[id];
+  };
+
+  function makeTune(seed, seconds, offset) {
+    var c = context();
     var rate = 22050, len = Math.floor(rate * seconds), buf = c.createBuffer(1, len, rate), d = buf.getChannelData(0);
     var h = hash(seed), base = 196 * Math.pow(2, (h % 7) / 12), tempo = 3 + (h >>> 3) % 3;
     var pattern = [[0, 4, 7, 12, 7, 4, 7, 11], [0, 3, 7, 10, 12, 10, 7, 3], [0, 7, 4, 12, 7, 16, 12, 7]][(h >>> 5) % 3];
@@ -302,9 +311,8 @@
       var swell = Math.sin(Math.PI * ((t * tempo / 8) % 1));
       d[i] = 0.32 * pluck * Math.sin(phase) + 0.14 * swell * Math.sin(bassPhase);
     }
-    tunes[id] = buf;
     return buf;
-  };
+  }
 
   function fetchBuffer(url) {
     return fetch(url).then(function (r) {
@@ -359,9 +367,182 @@
     }
   };
 
+  /* ------------------------------------------------------------------ the disc on screen plays its music
+
+     While the disc on the Burn or Done screen turns by itself, its songs play one after
+     another, like a CD in a player. Grabbing it takes over (see scratching below); let go
+     and it plays on from wherever the needle was left. The browser streams each song from
+     the local server, so nothing big is held in memory, and the sound card isn't needed by
+     the page's own sound for it. */
+  var DISC_LEVEL = 0.45;
+  // list: the songs it can play, in order [{key, length}]; key/index: the one playing;
+  // on: playing; held: a hand is on the disc; last: {key, at} where it stopped; allowed: from app.js
+  // blocked: not allowed to play until a click; failed: songs that wouldn't play (until the list
+  // changes); idle: stopped after a long while with nobody at the computer, so it can sleep;
+  // paused: paused from outside BurnIT (media keys), so it stays paused on this disc.
+  var discMusic = { el: null, list: [], key: null, index: 0, on: false, held: false, last: null, allowed: false,
+    blocked: false, failed: {}, fade: null, startAt: 0, startedAt: 0, lastInput: Date.now(), idle: false,
+    paused: false, listKey: '' };
+  var IDLE_AFTER = 10 * 60 * 1000;  // ms with no input before the disc stops playing by itself
+
+  function discEl() {
+    if (discMusic.el) { return discMusic.el; }
+    var el = new Audio();
+    el.preload = 'auto';
+    el.addEventListener('ended', function () { if (discMusic.on) { discNext(); } });  // (not one fading out)
+    el.addEventListener('error', function () {
+      if (!discMusic.on) { return; }
+      discMusic.failed[discMusic.key] = true;  // not tried again until the disc's songs change
+      discNext();
+    });
+    el.addEventListener('pause', function () {
+      // Paused from outside (media keys, the system): stay paused. Our own pauses set `on`
+      // first; a new song's src fires a pause of its own as it starts, and so does a song ending.
+      if (!discMusic.on || el.ended || Date.now() - discMusic.startedAt < 1000) { return; }
+      discMusic.on = false;
+      discMusic.paused = true;
+      discMusic.last = { key: discMusic.key, at: el.currentTime || 0 };
+    });
+    discMusic.el = el;
+    return el;
+  }
+
+  function discFade(target, ms, then) {
+    var el = discMusic.el;
+    clearInterval(discMusic.fade);
+    discMusic.fade = null;
+    if (B.pageHidden() || ms <= 0) { el.volume = target; if (then) { then(); } return; }
+    var from = el.volume, steps = Math.max(1, Math.round(ms / 30)), i = 0;
+    discMusic.fade = setInterval(function () {
+      i++;
+      el.volume = Math.max(0, Math.min(1, from + (target - from) * i / steps));
+      if (i >= steps) { clearInterval(discMusic.fade); discMusic.fade = null; if (then) { then(); } }
+    }, 30);
+  }
+
+  function discIndexOf(key) {
+    for (var i = 0; i < discMusic.list.length; i++) { if (discMusic.list[i].key === key) { return i; } }
+    return -1;
+  }
+
+  function discStart(index, at) {
+    var el = discEl(), song = discMusic.list[index];
+    discMusic.index = index;
+    discMusic.key = song.key;
+    discMusic.on = true;
+    discMusic.startAt = at || 0;
+    discMusic.startedAt = Date.now();
+    clearInterval(discMusic.fade);
+    el.volume = 0;
+    el.src = B.audio.url('track', song.key) + (at > 0.5 ? '#t=' + at.toFixed(2) : '');
+    var p = el.play();
+    if (p && p.then) {
+      p.then(function () { discMusic.blocked = false; if (discMusic.on) { discFade(DISC_LEVEL, 400); } }, function (e) {
+        // Not allowed to start without a click: the next click starts it (see unlock).
+        if (e && e.name === 'NotAllowedError') {
+          discMusic.blocked = true;
+          discMusic.on = false;
+          discMusic.last = { key: song.key, at: at || 0 };
+        }
+      });
+    } else {
+      discFade(DISC_LEVEL, 400);
+    }
+  }
+
+  /* The next song that will play, from index on (round again after the last), or -1. */
+  function discPlayable(index) {
+    var n = discMusic.list.length;
+    for (var i = 0; i < n; i++) {
+      var j = (index + i) % n;
+      if (!discMusic.failed[discMusic.list[j].key]) { return j; }
+    }
+    return -1;
+  }
+
+  function discNext() {
+    if (Date.now() - discMusic.lastInput > IDLE_AFTER) {  // nobody's there: let the computer sleep
+      discMusic.idle = true;
+      discPause(true);
+      return;
+    }
+    var next = discMusic.list.length ? discPlayable(discMusic.index + 1) : -1;
+    if (next < 0) { discPause(true); return; }  // none of them will play
+    discStart(next, 0);
+  }
+
+  function discPause(now) {
+    var el = discMusic.el;
+    if (!el || !discMusic.on) { return; }
+    discMusic.on = false;
+    // Before the song has loaded its position reads 0: keep where it was asked to start.
+    discMusic.last = { key: discMusic.key, at: el.readyState >= 1 ? (el.currentTime || 0) : discMusic.startAt };
+    discFade(0, now ? 0 : 250, function () { if (!discMusic.on) { el.pause(); } });
+  }
+
+  function discUpdate() {
+    var d = discMusic;
+    var hidden = B.pageHidden();
+    var want = d.allowed && d.list.length > 0 && !d.held && !d.blocked && !d.idle && !d.paused && unlocked &&
+      !hidden && B.audio.hasServer();
+    if (!want) { discPause(hidden); return; }
+    if (d.on) {
+      var i = discIndexOf(d.key);
+      if (i >= 0) { d.index = i; return; }  // carry on
+      var after = discPlayable(Math.min(d.index, d.list.length - 1));  // its song was taken off: the next one
+      if (after >= 0) { discStart(after, 0); } else { discPause(true); }
+      return;
+    }
+    var from = d.last && discIndexOf(d.last.key) >= 0 && !d.failed[d.last.key] ? d.last : null;
+    var first = from ? discIndexOf(from.key) : discPlayable(0);
+    if (first >= 0) { discStart(first, from ? from.at : 0); }
+  }
+
+  B.discMusic = {
+    /* list: the songs on the disc on screen that can be heard, in order ([{key, length}]), or
+       none away from its screens. allowed: the setting is on and nothing else is playing. */
+    update: function (list, allowed) {
+      discMusic.list = list || [];
+      discMusic.allowed = !!allowed;
+      var listKey = discMusic.list.map(function (s) { return s.key; }).join(' ');
+      if (listKey !== discMusic.listKey) {  // another disc, or its songs changed: try them all again
+        discMusic.listKey = listKey;
+        discMusic.failed = {};
+        discMusic.paused = false;
+      }
+      discUpdate();
+    },
+    /* a hand is on a disc */
+    hold: function () {
+      discMusic.held = true;
+      discPause(false);
+    },
+    /* the hand let go: carry on from {key, at} if given. Waits a moment, so a redraw that is
+       leaving the screen gets to say so first. */
+    resume: function (from) {
+      discMusic.held = false;
+      // Only a song on this disc: a disc elsewhere (the shelf, say) never sets what plays here.
+      if (from && from.key && discIndexOf(from.key) >= 0) { discMusic.last = { key: from.key, at: from.at }; }
+      setTimeout(discUpdate, 0);
+    },
+    playing: function () { return discMusic.on ? discMusic.key : null; }
+  };
+
   /* ------------------------------------------------------------------ listening to a track */
 
-  var listening = { id: null, el: null, src: null, started: 0, duration: 0, onchange: null };
+  var listening = { id: null, el: null, src: null, gain: null, started: 0, duration: 0, onchange: null, ducked: false };
+  var LISTEN_LEVEL = 0.8;
+
+  function listenLevel() { return listening.ducked ? LISTEN_LEVEL * 0.25 : LISTEN_LEVEL; }
+
+  /* Stop what's playing without telling anyone: toggle() says what plays next. */
+  function listenHalt() {
+    if (listening.el) { listening.el.pause(); listening.el.removeAttribute('src'); }
+    if (listening.src) { try { listening.src.stop(); } catch (e) { /* ended */ } }
+    var had = listening.id !== null;
+    listening.id = listening.el = listening.src = listening.gain = null;
+    return had;
+  }
 
   function listenChanged() { if (listening.onchange) { listening.onchange(listening.id); } }
 
@@ -375,12 +556,15 @@
     },
     toggle: function (id, key, seed, duration) {
       var same = listening.id === id;
-      B.listen.stop();
-      if (same) { return; }
+      // Straight from one track to another: never a moment of "nothing playing", which would
+      // start the disc's own music for an instant and lose its place.
+      var had = listenHalt();
+      if (same) { if (had) { listenChanged(); } return; }
       listening.id = id;
       listening.duration = duration || 0;
       if (B.audio.hasServer()) {
         var el = new Audio(B.audio.url('track', key));
+        el.volume = listenLevel();
         el.addEventListener('ended', function () { if (listening.el === el) { B.listen.stop(); } });
         el.addEventListener('error', function () { if (listening.el === el) { B.listen.stop(); } });
         listening.el = el;
@@ -390,7 +574,8 @@
         if (!c) { listening.id = null; return; }
         var buf = B.tune(seed || key, 30, 0), src = c.createBufferSource(), g = c.createGain();
         src.buffer = buf;
-        g.gain.value = 0.8;
+        g.gain.value = listenLevel();
+        listening.gain = g;
         src.connect(g);
         g.connect(musicBus);
         src.onended = function () { if (listening.src === src) { B.listen.stop(); } };
@@ -402,11 +587,13 @@
       listenChanged();
     },
     stop: function () {
-      if (listening.el) { listening.el.pause(); listening.el.removeAttribute('src'); }
-      if (listening.src) { try { listening.src.stop(); } catch (e) { /* ended */ } }
-      var had = listening.id !== null;
-      listening.id = listening.el = listening.src = null;
-      if (had) { listenChanged(); }
+      if (listenHalt()) { listenChanged(); }
+    },
+    /* quieter while a disc is being scratched over it */
+    duck: function (on) {
+      listening.ducked = !!on;
+      if (listening.el) { listening.el.volume = listenLevel(); }
+      if (listening.gain) { listening.gain.gain.value = listenLevel(); }
     }
   };
 
@@ -421,7 +608,21 @@
   var SCRATCH_MUSIC_LEVEL = 0.5;
   var SPIN_NOISE_LEVEL = 0.25;
 
-  var scratch = { node: null, ready: null, fallback: null, token: 0, active: false, level: 0 };
+  // Music comes in stretches: a little behind the needle, for turning backwards, and more
+  // ahead. As the needle nears either end of a stretch the next is fetched, so a long spin
+  // either way never runs out. A stretch is mono at 22 kHz: about 2.6 MB once decoded.
+  var BEHIND = 10, AHEAD = 20;
+
+  // win: the stretch the player holds, {key, source, start, end (seconds into the track),
+  // asked (where the last stretch fetched starts), last (it reaches the end of the track),
+  // loading, stuck}
+  // pressed: {key, at} where the disc was grabbed; needle: {key, at} where the music last was.
+  // loads: how many stretches have been sent; loadId: the one the player should be playing
+  // (reports about any other are old news, from a disc let go of a moment ago).
+  var scratch = { node: null, ready: null, token: 0, active: false, level: 0, win: null, pressed: null, needle: null,
+    loads: 0, loadId: -1 };
+
+  function spinNoise() { return cfg.sounds && cfg.spinSound; }
 
   function crackle() {
     if (crackleCache) { return crackleCache; }
@@ -441,15 +642,79 @@
     return buf;
   }
 
+  /* Snippets are decoded at their own 22 kHz rather than the sound card's 48, which halves
+     the memory a stretch takes. */
+  var decoder = null;
+  function decodeSmall(data) {
+    if (!decoder) {
+      var OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      try { decoder = new OAC(1, 1, 22050); } catch (e) { decoder = context(); }
+    }
+    return new Promise(function (resolve, reject) {
+      var p = decoder.decodeAudioData(data, resolve, reject);
+      if (p && p.then) { p.then(resolve, reject); }
+    });
+  }
+
+  /* A stretch of music from `from` seconds in: {buf, start}. The server may start it earlier
+     than asked (never past a song's end), and says where. */
+  function stretch(source, from) {
+    var seconds = BEHIND + AHEAD;
+    if (source.tune || !B.audio.hasServer()) {
+      return Promise.resolve({ buf: makeTune(source.seed || source.key, seconds, from), start: from });
+    }
+    var start = from;
+    return fetch(B.audio.url('snippet', source.key, '?at=' + from.toFixed(2) + '&len=' + seconds)).then(function (r) {
+      if (!r.ok) { throw new Error('audio ' + r.status); }
+      var said = parseFloat(r.headers.get('X-Start'));
+      if (isFinite(said) && said >= 0) { start = said; }
+      return r.arrayBuffer();
+    }).then(decodeSmall).then(function (buf) { return { buf: buf, start: start }; });
+  }
+
+  function hear(msg) {
+    if (msg.id !== scratch.loadId) { return; }  // about a stretch since replaced
+    var w = scratch.win;
+    if (msg.type === 'held' && w && msg.key === w.key) {
+      w.start = msg.start;
+      w.end = msg.end;
+    } else if (msg.type === 'at') {
+      if (w && scratch.active) { scratch.needle = { key: w.key, at: msg.value }; }
+      follow(msg.value);
+    }
+  }
+
+  /* The needle is near the end of what's loaded: fetch the stretch around it. */
+  function follow(at) {
+    var w = scratch.win;
+    if (!w || w.loading || w.stuck || !scratch.active || !scratch.node) { return; }
+    var length = w.source.length || Infinity;
+    var nearEnd = !w.last && at > w.end - 6 && w.end < length - 0.5;
+    var nearStart = w.start > 0 && at < w.start + 4;
+    var from = Math.max(0, at - BEHIND);
+    // Only a stretch that adds something, and never the same one twice running.
+    if ((!nearEnd && !nearStart) || Math.abs(from - w.start) < 1 || Math.abs(from - w.asked) < 1) { return; }
+    w.asked = from;
+    w.loading = true;
+    stretch(w.source, from).then(function (got) {
+      w.loading = false;
+      if (scratch.win !== w || !scratch.node) { return; }
+      w.last = got.buf.duration < BEHIND + AHEAD - 0.5;
+      send(scratch.node, got.buf, { type: 'swap', key: w.key, start: got.start });
+    }, function () { w.loading = false; w.stuck = true; });
+  }
+
   function ensureNode() {
     var c = running();
     if (!c) { return Promise.reject(new Error('no audio yet')); }
     if (scratch.ready) { return scratch.ready; }
     if (c.audioWorklet && window.AudioWorkletNode) {
       scratch.ready = c.audioWorklet.addModule('js/scratch-worklet.js').then(function () {
-        scratch.node = new AudioWorkletNode(c, 'burnit-scratch', { numberOfInputs: 0, outputChannelCount: [2] });
-        scratch.node.connect(musicBus);
-        return scratch.node;
+        var node = new AudioWorkletNode(c, 'burnit-scratch', { numberOfInputs: 0, outputChannelCount: [2] });
+        node.port.onmessage = function (e) { hear(e.data); };
+        node.connect(musicBus);
+        scratch.node = node;
+        return node;
       }).catch(function () { return makeFallback(c); });
     } else {
       scratch.ready = Promise.resolve(makeFallback(c));
@@ -457,9 +722,17 @@
     return scratch.ready;
   }
 
-  /* Older web views without AudioWorklet: the same playback, on the page's own thread. */
+  /* Older web views without AudioWorklet: the same player as scratch-worklet.js, on the
+     page's own thread. Keep the two in step. */
   function makeFallback(c) {
-    var s = { ch: null, len: 0, srcRate: c.sampleRate, pos: 0, rate: 0, target: 0, gain: 0, gainTarget: 0, loop: false, noise: false };
+    var s = { ch: null, len: 0, srcRate: c.sampleRate, start: 0, key: null, id: 0, pos: 0, rate: 0, target: 0, gain: 0,
+      gainTarget: 0, loop: false, noise: false, tick: 0 };
+    function at() { return s.start + s.pos / s.srcRate; }
+    function report(held) {
+      var msgs = held ? [{ type: 'held', id: s.id, key: s.key, start: s.start, end: s.start + s.len / s.srcRate }] : [];
+      msgs.push({ type: 'at', id: s.id, value: at() });
+      setTimeout(function () { msgs.forEach(hear); }, 0);
+    }
     var proc = c.createScriptProcessor(1024, 0, 2);
     proc.onaudioprocess = function (e) {
       var L = e.outputBuffer.getChannelData(0), R = e.outputBuffer.getChannelData(1), n = L.length;
@@ -468,7 +741,6 @@
       for (var i = 0; i < n; i++) {
         s.rate += (s.target - s.rate) * 0.003;
         s.gain += (s.gainTarget - s.gain) * 0.002;
-        // Keep this level the same as in scratch-worklet.js.
         var a = Math.abs(s.rate);
         var g = s.gain * Math.min(1, a * (s.noise ? 0.8 : 1.6)) / (1 + 0.3 * Math.max(0, a - 1));
         var i0 = Math.floor(s.pos), f = s.pos - i0, i1 = i0 + 1;
@@ -479,17 +751,31 @@
         s.pos += s.rate * step;
         if (!s.loop) { s.pos = Math.max(0, Math.min(s.len - 2, s.pos)); }
       }
+      if (!s.loop && (s.gain > 0.001 || s.gainTarget > 0) && ++s.tick * n >= c.sampleRate * 0.1) { s.tick = 0; report(false); }
     };
     proc.connect(musicBus);
     var node = {
       port: {
         postMessage: function (m) {
-          if (m.type === 'load') {
-            s.ch = m.channels; s.len = m.channels[0].length; s.srcRate = m.rate;
-            s.pos = Math.max(0, Math.min(s.len - 2, m.pos * m.rate)); s.loop = !!m.loop; s.noise = !!m.noise;
+          if (m.type === 'load' || m.type === 'swap') {
+            var len = m.channels[0].length, pos;
+            if (m.type === 'swap') {
+              if (!s.ch || s.loop || m.key !== s.key) { return; }
+              pos = (at() - m.start) * m.rate;
+              if (pos < 0 || pos > len - 2) { return; }
+            } else {
+              pos = Math.max(0, Math.min(len - 2, ((m.pos || 0) - (m.start || 0)) * m.rate));
+              s.loop = !!m.loop; s.noise = !!m.noise; s.key = m.key || null; s.id = m.id || 0;
+            }
+            s.ch = m.channels; s.len = len; s.srcRate = m.rate; s.start = m.start || 0; s.pos = pos;
+            if (!s.loop) { report(true); }
+          } else if (m.type === 'seek') {
+            if (!s.ch || s.loop) { return; }
+            s.pos = Math.max(0, Math.min(s.len - 2, (m.pos - s.start) * s.srcRate));
+            report(false);
           } else if (m.type === 'rate') { s.target = m.value; }
           else if (m.type === 'gain') { s.gainTarget = m.value; }
-          else if (m.type === 'clear') { s.ch = null; }
+          else if (m.type === 'clear') { s.ch = null; s.key = null; }
         }
       }
     };
@@ -497,20 +783,33 @@
     return node;
   }
 
-  function load(node, buf, pos, loop, isNoise) {
+  function send(node, buf, msg) {
+    if (msg.type === 'load') { msg.id = scratch.loadId = ++scratch.loads; }
     var channels = [];
     for (var i = 0; i < Math.min(2, buf.numberOfChannels); i++) { channels.push(new Float32Array(buf.getChannelData(i))); }
-    node.port.postMessage({ type: 'load', channels: channels, rate: buf.sampleRate, pos: pos, loop: loop, noise: isNoise },
-      channels.map(function (a) { return a.buffer; }));
+    msg.channels = channels;
+    msg.rate = buf.sampleRate;
+    node.port.postMessage(msg, channels.map(function (a) { return a.buffer; }));
+  }
+
+  function playNoise(node) {
+    scratch.win = null;
+    send(node, crackle(), { type: 'load', start: 0, pos: 0, loop: true, noise: true });
+    scratch.level = SPIN_NOISE_LEVEL;
+    node.port.postMessage({ type: 'gain', value: scratch.level });
   }
 
   B.scratch = {
-    /* source: {key, at, seed} for music, or null for the spin sound */
+    /* source: {key, at, seed, length, tune} for music, or null for the spin sound */
     grab: function (source) {
       var token = ++scratch.token;
       scratch.active = true;
       scratch.level = 0;  // silent until the sound has loaded
-      if (!source && !cfg.sounds) {  // Sound effects are off: no spin sound
+      scratch.pressed = source ? { key: source.key, at: Math.max(0, source.at || 0) } : null;
+      scratch.needle = null;
+      B.discMusic.hold();  // your hand takes over from the disc's own music
+      B.listen.duck(true);  // and a song you're listening to goes quiet under it
+      if (!source && !spinNoise()) {  // the spin sound is switched off
         if (scratch.node) { scratch.node.port.postMessage({ type: 'gain', value: 0 }); }
         return Promise.resolve();
       }
@@ -518,25 +817,31 @@
         if (token !== scratch.token) { return; }
         node.port.postMessage({ type: 'rate', value: 0 });
         node.port.postMessage({ type: 'gain', value: 0 });
-        var lead = source ? Math.min(source.at || 0, 1.5) : 0;  // a little before the needle, for backwards
-        var buffer;
-        if (!source) {
-          buffer = Promise.resolve(crackle());
-        } else if (B.audio.hasServer()) {
-          buffer = fetchBuffer(B.audio.url('snippet', source.key, '?at=' + Math.max(0, (source.at || 0) - lead).toFixed(2) + '&len=30'));
-        } else {
-          buffer = Promise.resolve(B.tune(source.seed || source.key, 30, Math.max(0, (source.at || 0) - lead)));
+        if (!source) { playNoise(node); return; }
+        var at = Math.max(0, source.at || 0), w = scratch.win;
+        if (w && w.key === source.key && at >= w.start + 2 && at <= w.end - 4) {
+          node.port.postMessage({ type: 'seek', pos: at });  // that music is here already: no wait
+          w.source = source;
+          w.stuck = false;  // a fetch that failed last time may work now
+          w.asked = -1e9;
+          scratch.level = SCRATCH_MUSIC_LEVEL;
+          node.port.postMessage({ type: 'gain', value: scratch.level });
+          return;
         }
-        return buffer.then(function (buf) {
+        var from = Math.max(0, at - BEHIND);
+        scratch.win = null;  // what the player holds now is the last disc's, and so is anything it says
+        scratch.loadId = -1;
+        return stretch(source, from).then(function (got) {
           if (token !== scratch.token) { return; }
-          load(node, buf, source ? lead : 0, !source, !source);
-          scratch.level = source ? SCRATCH_MUSIC_LEVEL : SPIN_NOISE_LEVEL;
+          var buf = got.buf;
+          scratch.win = { key: source.key, source: source, start: got.start, end: got.start + buf.duration, asked: got.start,
+            last: buf.duration < BEHIND + AHEAD - 0.5, loading: false, stuck: false };
+          send(node, buf, { type: 'load', key: source.key, start: got.start, pos: at });
+          scratch.level = SCRATCH_MUSIC_LEVEL;
           node.port.postMessage({ type: 'gain', value: scratch.level });
         }, function () {
-          if (token !== scratch.token || !cfg.sounds) { return; }
-          load(node, crackle(), 0, true, true);  // music didn't load: spin sound instead
-          scratch.level = SPIN_NOISE_LEVEL;
-          node.port.postMessage({ type: 'gain', value: scratch.level });
+          if (token !== scratch.token || !spinNoise()) { return; }
+          playNoise(node);  // music didn't load: spin sound instead
         });
       }).catch(function () { /* no sound yet: the disc still spins */ });
     },
@@ -551,12 +856,20 @@
         scratch.node.port.postMessage({ type: 'gain', value: 0 });
         scratch.node.port.postMessage({ type: 'rate', value: 0 });
       }
+      // The disc plays on from wherever the needle was left (or where it was pressed).
+      var p = scratch.pressed, n = scratch.needle;
+      var from = n && p && n.key === p.key ? n : p;
+      scratch.pressed = scratch.needle = null;
+      B.listen.duck(false);
+      B.discMusic.resume(from);
     },
     /* while a let-go disc is still coasting, its sound follows it, never louder than when held */
     coast: function (value, loudness) {
-      if (!scratch.node) { return; }
+      if (!scratch.node || !scratch.active) { return; }
       scratch.node.port.postMessage({ type: 'rate', value: Math.max(-4, Math.min(4, value)) });
       scratch.node.port.postMessage({ type: 'gain', value: Math.max(0, Math.min(1, loudness)) * scratch.level });
-    }
+    },
+    /* for the tests: whether a disc's sound is on */
+    busy: function () { return scratch.active; }
   };
 })(window.BurnIT);

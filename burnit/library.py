@@ -54,6 +54,11 @@ class Library:
             write_json(self._path, self._entries)
         return True
 
+    def keys(self) -> set[str]:
+        """The audio every disc in the library is made of."""
+        with self._lock:
+            return {str(t.get("key")) for e in self._entries for t in e.get("tracks", []) if t.get("key")}
+
     def is_empty(self) -> bool:
         with self._lock:
             return not self._entries

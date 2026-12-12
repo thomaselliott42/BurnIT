@@ -12,7 +12,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from .controller import Controller
+from .controller import MUSIC_FILES, Controller
+
+# What the file picker offers: music files first, anything as a way out.
+FILE_TYPES = ("Music files (" + ";".join(f"*{ext}" for ext in sorted(MUSIC_FILES)) + ")", "All files (*.*)")
 
 
 def _text(value: Any, limit: int = 2000) -> str:
@@ -46,6 +49,22 @@ class Api:
     # Links and tracks
     def add_link(self, url: Any) -> dict:
         return self._controller.add_link(_text(url))
+
+    def choose_files(self) -> dict:
+        """Music files from this computer, picked in the system's own file picker. The page never
+        names a path itself: only what the person picks there gets read."""
+        window = self._window
+        if window is None:
+            return {"ok": False, "message": "The file picker isn’t available here."}
+        try:
+            import webview
+
+            chosen = window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True, file_types=FILE_TYPES)
+        except Exception:
+            return {"ok": False, "message": "Couldn’t open the file picker."}
+        if not chosen:
+            return {"ok": True, "added": 0}  # cancelled
+        return self._controller.add_files([str(p) for p in chosen])
 
     def remove_track(self, track_id: Any) -> dict:
         return self._controller.remove_track(_text(track_id, 40))

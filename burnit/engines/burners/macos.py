@@ -159,6 +159,8 @@ class MacBurner:
             args += ["-speed", str(SPEEDS[speed])]
         if not verify:
             args.append("-noverify")
+        if not eject:
+            args.append("-mount")  # keep the disc in (and open it) rather than pushing it out
         args.append(str(folder))
 
         stage = {"name": ""}
@@ -177,8 +179,6 @@ class MacBurner:
         code, output = stream(args, on_line, cancel)
         if code != 0 or "burn failed" in output.lower():
             raise EngineError("burn", f"The drive stopped: {last_error(output)}")
-        if not eject:
-            pass  # drutil ejects when it's done; there's no option to keep the disc in
 
 
 class MacReader:

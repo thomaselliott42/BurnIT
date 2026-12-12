@@ -133,8 +133,13 @@ def expected_sum(sums: str, name: str) -> str | None:
         parts = line.strip().split()
         if len(parts) >= 2 and parts[-1].lstrip("*") == name and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
             return parts[0].lower()
-    m = re.search(r"\b[0-9a-fA-F]{64}\b", sums)  # a .sha256sum file holding just the one hash
-    return m.group(0).lower() if m and len(sums.split()) <= 3 else None
+    # PowerShell's listing, as Deno publishes for Windows: "Algorithm : SHA256 / Hash : <hash> / Path : ..."
+    m = re.search(r"^\s*Hash\s*:\s*([0-9a-fA-F]{64})\s*$", sums, re.M)
+    if m:
+        return m.group(1).lower()
+    # Otherwise a .sha256sum file holding just the one hash.
+    found = set(h.lower() for h in re.findall(r"\b[0-9a-fA-F]{64}\b", sums))
+    return found.pop() if len(found) == 1 and len(sums.split()) <= 3 else None
 
 
 def run_version(cmd: list[str]) -> str:

@@ -1,11 +1,19 @@
 /* Plays a stretch of audio at whatever speed the disc is being turned, backwards included.
-   Runs on the audio thread, so scratching stays smooth while the page is busy. */
+   Runs on the audio thread, so scratching stays smooth while the page is busy.
+
+   Music comes in stretches of a track (`start` is where the stretch begins in the track).
+   The player says where the needle is, so the page can fetch the next stretch before this
+   one runs out, and 'swap' hands it over without a gap. makeFallback() in audio.js does the
+   same for web views without AudioWorklet: keep the two in step. */
 class BurnItScratch extends AudioWorkletProcessor {
   constructor() {
     super();
     this.ch = null;
     this.len = 0;
     this.srcRate = sampleRate;
+    this.start = 0;
+    this.key = null;
+    this.id = 0;  // which load this is: the page ignores reports about an earlier one
     this.pos = 0;
     this.rate = 0;
     this.target = 0;
@@ -13,23 +21,53 @@ class BurnItScratch extends AudioWorkletProcessor {
     this.gainTarget = 0;
     this.loop = false;
     this.noise = false;
-    this.port.onmessage = (e) => {
-      const m = e.data;
-      if (m.type === 'load') {
-        this.ch = m.channels;
-        this.len = m.channels[0].length;
-        this.srcRate = m.rate;
-        this.pos = Math.max(0, Math.min(this.len - 2, m.pos * m.rate));
+    this.tick = 0;
+    this.port.onmessage = (e) => this.message(e.data);
+  }
+
+  /* Seconds into the track at the needle. */
+  at() {
+    return this.start + this.pos / this.srcRate;
+  }
+
+  message(m) {
+    if (m.type === 'load' || m.type === 'swap') {
+      const len = m.channels[0].length;
+      let pos;
+      if (m.type === 'swap') {
+        if (!this.ch || this.loop || m.key !== this.key) return;
+        pos = (this.at() - m.start) * m.rate;
+        if (pos < 0 || pos > len - 2) return;  // doesn't reach the needle: keep what's playing
+      } else {
+        pos = Math.max(0, Math.min(len - 2, ((m.pos || 0) - (m.start || 0)) * m.rate));
         this.loop = !!m.loop;
         this.noise = !!m.noise;
-      } else if (m.type === 'rate') {
-        this.target = m.value;
-      } else if (m.type === 'gain') {
-        this.gainTarget = m.value;
-      } else if (m.type === 'clear') {
-        this.ch = null;
+        this.key = m.key || null;
+        this.id = m.id || 0;
       }
-    };
+      this.ch = m.channels;
+      this.len = len;
+      this.srcRate = m.rate;
+      this.start = m.start || 0;
+      this.pos = pos;
+      if (!this.loop) this.report(true);
+    } else if (m.type === 'seek') {
+      if (!this.ch || this.loop) return;
+      this.pos = Math.max(0, Math.min(this.len - 2, (m.pos - this.start) * this.srcRate));
+      this.report(false);
+    } else if (m.type === 'rate') {
+      this.target = m.value;
+    } else if (m.type === 'gain') {
+      this.gainTarget = m.value;
+    } else if (m.type === 'clear') {
+      this.ch = null;
+      this.key = null;
+    }
+  }
+
+  report(held) {
+    if (held) this.port.postMessage({ type: 'held', id: this.id, key: this.key, start: this.start, end: this.start + this.len / this.srcRate });
+    this.port.postMessage({ type: 'at', id: this.id, value: this.at() });
   }
 
   process(inputs, outputs) {
@@ -69,6 +107,11 @@ class BurnItScratch extends AudioWorkletProcessor {
         if (this.pos < 0) this.pos = 0;
         else if (this.pos > this.len - 2) this.pos = this.len - 2;
       }
+    }
+    // Ten times a second while music can be heard: where the needle is.
+    if (!this.loop && (this.gain > 0.001 || this.gainTarget > 0) && ++this.tick * n >= sampleRate * 0.1) {
+      this.tick = 0;
+      this.report(false);
     }
     return true;
   }

@@ -20,6 +20,8 @@ DEFAULTS: dict[str, Any] = {
     "keep_audio": True,
     "sounds": True,
     "burn_preview": True,      # play a bit of each song as the laser reaches it
+    "spin_sound": True,        # the scratchy sound a disc makes when spun where there's no music
+    "disc_music": True,        # the disc on the Burn and Done screens plays its songs as it turns
     "animations": True,
     "accent": "#2D4BFF",
     "setup_done": False,

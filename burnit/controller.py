@@ -11,6 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import itertools
+import logging
 import os
 import re
 import shutil
@@ -18,10 +19,11 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import webbrowser
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 from urllib.parse import urlparse
 
 from . import APP_NAME, __version__, capacity
@@ -49,6 +51,9 @@ LASER_STEPS = ("erase", "burn", "finalise")  # burn steps where stopping would s
 CLOSE_AGAIN_SECONDS = 10.0  # closing again this soon after the mid-burn warning closes anyway
 
 
+log = logging.getLogger(__name__)
+
+
 def looks_like_youtube(url: str) -> bool:
     try:
         parts = urlparse(url)
@@ -72,6 +77,102 @@ def file_name(text: str, limit: int = 60) -> str:
     """Safe on every file system: no slashes, colons, quotes or trailing dots."""
     text = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", text or "")
     return " ".join(text.split())[:limit].strip(" .") or "Track"
+
+
+# Music files BurnIT takes from this computer. Videos count too: their soundtrack is used.
+MUSIC_FILES = frozenset({
+    ".mp3", ".m4a", ".m4b", ".aac", ".flac", ".wav", ".wave", ".aif", ".aiff", ".aifc", ".ogg", ".oga",
+    ".opus", ".wma", ".ape", ".wv", ".mka", ".caf", ".alac", ".webm", ".mp4", ".m4v", ".mov", ".mkv",
+})
+MAX_FILES = 300  # in one go: far more than a disc holds
+MAX_LOOKED_AT = 20000  # files and folders looked through for them, so a drop of a whole drive stops soon
+
+
+class Picked(NamedTuple):
+    found: list[Path]       # the music files, in order
+    skipped: list[str]      # names of what was dropped but isn't music
+    unreadable: list[str]   # names of what couldn't be opened
+    too_big: bool           # stopped looking: there was too much to look through
+
+
+def natural_order(name: str) -> list:
+    """"2 Song" before "10 Song", as a file browser lists them."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+
+
+def music_files(paths: list[str]) -> Picked:
+    """The music among dropped or chosen paths, with folders opened up (in name order).
+
+    Hidden files, such as the ._ copies macOS leaves on USB sticks, are passed over without a
+    word, and so are the pictures and playlists that sit in album folders."""
+    picked = Picked([], [], [], False)
+    seen: set[str] = set()
+    looked = 0
+    system = {str(Path.home() / "Library")}  # the Mac's settings and caches: never anyone's music
+
+    def take(path: Path) -> None:
+        where = os.path.normcase(os.path.realpath(path))
+        if where not in seen and len(picked.found) < MAX_FILES:
+            seen.add(where)
+            picked.found.append(path)
+
+    for raw in paths:
+        if len(picked.found) >= MAX_FILES or looked >= MAX_LOOKED_AT:
+            break
+        path = Path(str(raw)).expanduser()
+        if not path.is_absolute():
+            continue  # only real paths, from the system's own drop or file picker
+        if path.name.startswith("."):
+            continue
+        try:
+            folder = path.is_dir()
+        except (OSError, ValueError):
+            picked.unreadable.append(path.name)
+            continue
+        if folder:
+            for here, dirs, files in os.walk(path):
+                looked += len(dirs) + len(files)
+                dirs[:] = sorted((d for d in dirs if not d.startswith(".") and os.path.join(here, d) not in system),
+                                 key=natural_order)
+                for name in sorted(files, key=natural_order):
+                    if not name.startswith(".") and Path(name).suffix.lower() in MUSIC_FILES:
+                        take(Path(here) / name)
+                if len(picked.found) >= MAX_FILES or looked >= MAX_LOOKED_AT:
+                    break
+        elif path.suffix.lower() in MUSIC_FILES:
+            take(path)  # one that can't be opened is found out when its key is made
+        else:
+            picked.skipped.append(path.name)
+    return picked._replace(too_big=looked >= MAX_LOOKED_AT)
+
+
+def file_key(path: Path) -> str:
+    """Names a file's audio in the cache. The same file reached another way (a shortcut, other
+    capitals) gets the same name; a changed file gets a new one, so it's copied in again."""
+    st = path.stat()
+    where = f"{st.st_dev}:{st.st_ino}" if st.st_ino else os.path.normcase(os.path.realpath(path))
+    sig = f"{where}|{st.st_size}|{st.st_mtime_ns}"
+    return "f-" + hashlib.sha1(sig.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def is_file(path: str) -> bool:
+    """Whether a file is there, where some Pythons would raise instead (a folder it may not read)."""
+    try:
+        return bool(path) and Path(path).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def title_from_file(path: Path) -> str:
+    """A name for a song with no title tag: its file name, without a leading track number."""
+    name = path.stem.replace("_", " ")
+    name = re.sub(r"^(?:\d{1,3}\s*[-.)]\s*|0\d\s+)", "", name)  # "01 - ", "3. ", "07 "
+    return " ".join(name.split())[:120] or path.stem[:120] or "Track"
+
+
+def missing_file(path: str) -> str:
+    what = f"“{Path(path).name}”" if path else "The file this came from"
+    return f"{what} isn’t where it was on this computer any more. Put it back and retry, or remove this track."
 
 
 def disc_fingerprint(tracks: list[DiscTrack]) -> str:
@@ -119,6 +220,8 @@ class Controller:
         self._skip_failed = False
         self._reading = False
         self._rip_lock = threading.Lock()
+        self._exporting: list[set[str]] = []  # the audio each folder being saved is made from
+        self._key_locks: dict[str, threading.Lock] = {}  # one download of each song at a time
         self._rip_tracks: dict[int, DiscTrack] = {}  # the CD being edited: track number -> what was read
         self._rip_drive = ""
         self._watching = False
@@ -249,6 +352,74 @@ class Controller:
         self._background(self._resolve, track.id)
         return ok(id=track.id)
 
+    def tell(self, text: str, tone: str = "info") -> None:
+        """Show a message in the window (for main.py, which has nothing else to say it with)."""
+        self._notify(text, tone)
+
+    def add_files(self, paths: list[str], dropped: bool = False) -> dict:
+        """Music files from this computer, dropped on the window or chosen in the file picker.
+
+        Each is copied into the cache like a download (so the original can move afterwards),
+        once its tags have been read for the song's name and length. dropped: nobody waits for
+        the answer, so say what went wrong on screen."""
+        def answer(result: dict) -> dict:
+            if dropped and not result["ok"]:
+                self._notify(result["message"], "error")
+            return result
+
+        with self._lock:
+            if self._phase == BURNING:
+                return answer(refuse("Wait for this burn to finish first."))
+        picked = music_files(list(paths or [])[:MAX_FILES])
+        unreadable = list(picked.unreadable)
+        keyed = []
+        for path in picked.found:
+            try:
+                keyed.append((path, file_key(path)))
+            except (OSError, ValueError):
+                unreadable.append(path.name)
+        added, already = [], 0
+        with self._lock:
+            if self._phase == BURNING:
+                return answer(refuse("Wait for this burn to finish first."))
+            have = {t.key for t in self._disc.tracks if t.key}
+            for path, key in keyed:
+                if key in have:
+                    already += 1
+                    continue
+                have.add(key)
+                track = Track(id=new_id(), url="", title=title_from_file(path), color=self._next_color(),
+                              key=key, source="file", path=str(path))
+                self._disc.tracks.append(track)
+                added.append(track.id)
+        if added:
+            self._changed()
+            self._background(self._read_files, added)
+
+        def names(items: list[str]) -> str:
+            return ", ".join(items[:3]) + (f" and {len(items) - 3} more" if len(items) > 3 else "")
+
+        notes = []
+        if picked.skipped:
+            notes.append(f"Skipped {names(picked.skipped)}: only music files can go on a disc.")
+        if unreadable:
+            notes.append(f"Couldn’t open {names(unreadable)}. Check it’s still there and that you can open it.")
+        if already:
+            notes.append("That file is already on this disc." if already == 1 and not added
+                         else f"{already} of them {'was' if already == 1 else 'were'} already on this disc.")
+        if picked.too_big:
+            notes.append("That was a lot to look through, so BurnIT stopped early. Drop the folders with the music in instead.")
+        elif len(picked.found) >= MAX_FILES:
+            notes.append(f"BurnIT took the first {MAX_FILES} songs. That’s more than a CD holds already.")
+        if not added:
+            if not picked.found and not picked.skipped and not unreadable:
+                return answer(refuse(" ".join(notes) or "There’s no music in there. BurnIT takes MP3, M4A, FLAC, "
+                                                        "WAV, AIFF, OGG and other music files."))
+            return answer(refuse(" ".join(notes) or "None of those could be added."))
+        if notes:
+            self._notify(" ".join(notes))
+        return ok(added=len(added), ids=added)
+
     def remove_track(self, track_id: str) -> dict:
         with self._lock:
             if self._phase == BURNING:
@@ -257,6 +428,15 @@ class Controller:
             if track is None:
                 return refuse("That track is already gone.")
             self._disc.tracks.remove(track)
+            # Its downloaded audio goes too, unless another track here or a disc in the library
+            # still uses it (copies of a CD can't be downloaded again).
+            key = track.key
+            drop = (bool(key) and key in self._audio_keys and all(t.key != key for t in self._disc.tracks)
+                    and not any(key in keys for keys in self._exporting))  # a folder being saved still needs it
+        if drop and key not in self._library.keys():
+            self._cache.remove(key)
+            with self._lock:
+                self._audio_keys.discard(key)
         self._changed()
         return ok()
 
@@ -307,6 +487,9 @@ class Controller:
             if track.source == "disc":
                 track.status = QUEUED
                 job = (self._rip_queue,)
+            elif track.source == "file":
+                track.status = RESOLVING  # read it again: the file may have been put back or replaced
+                job = (self._read_files, [track_id])
             elif track.duration > 0 and track.key:
                 track.status = QUEUED
                 job = (self._download, track_id)
@@ -324,6 +507,10 @@ class Controller:
                 return refuse("That track is already gone.")
             if track.source == "disc":
                 return refuse("This one was copied off a CD, so there’s nothing to search for.")
+            if track.source == "file":
+                return refuse("This one is a file from your computer, so there’s nothing to search for.")
+            if track.status != ERROR:
+                return refuse("That track is fine now, or another copy is already being looked for.")
             if not track.title or track.title == track.url:
                 return refuse("There’s no song name to search for, so remove this one instead.")
             title, artist, duration = track.title, track.artist, track.duration
@@ -375,6 +562,9 @@ class Controller:
         entry = self._library.get(disc_id)
         if entry is None:
             return refuse("That disc isn’t in your library any more.")
+        # Files are looked for first, without holding everything up: one on a sleeping drive can take a while.
+        there = {str(item.get("path")) for item in entry.get("tracks", [])
+                 if item.get("source") == "file" and is_file(str(item.get("path") or ""))}
         with self._lock:
             if self._phase == BURNING:
                 return refuse("Wait for this burn to finish first.")
@@ -387,9 +577,18 @@ class Controller:
                     continue
                 track = Track(id=new_id(), url=url, title=str(item.get("title") or url or "Track"),
                               artist=str(item.get("artist") or ""), duration=float(item.get("duration") or 0),
-                              color=int(item.get("color") or 0) % PALETTE_SIZE, key=key, source=source)
+                              color=int(item.get("color") or 0) % PALETTE_SIZE, key=key, source=source,
+                              path=str(item.get("path") or ""))
                 if key in self._audio_keys:
                     track.status = READY
+                    if source == "file":  # its copy's own length: a file's header can be wrong
+                        track.duration = float(self._cache.meta(key).get("duration") or 0) or track.duration
+                elif source == "file":
+                    if track.path in there:
+                        track.status = SAVED  # copied in again when you burn
+                    else:
+                        track.status, track.error_kind = ERROR, "missing"
+                        track.error = missing_file(track.path)
                 elif source == "disc":
                     track.status, track.error_kind = ERROR, "disc"
                     track.error = "This one was copied off a CD, and that copy was cleared. Use Edit a disc with the original CD."
@@ -498,8 +697,10 @@ class Controller:
             if self._phase == BURNING:
                 return refuse("Already burning.")
             summary = self._summary()
-            if summary["count"] == 0 and summary["waiting"] == 0:
+            if summary["count"] == 0 and summary["waiting"] == 0 and not summary["failed"]:
                 return refuse("Add some tracks first.")
+            if summary["count"] == 0 and summary["waiting"] == 0 and skip_failed:
+                return refuse("Every track has a problem, so there’s nothing to burn yet.")
             if summary["over"]:
                 return refuse("These tracks are too long for one disc.")
             if summary["failed"] and not skip_failed:
@@ -590,13 +791,24 @@ class Controller:
         return ok()
 
     def _run_export(self, tracks: list[Track], mode: str, name: str, target: Path) -> None:
+        keys = {t.key for t in tracks}
+        with self._lock:
+            self._exporting.append(keys)  # removing one of these tracks meanwhile keeps its audio
+        try:
+            self._save_folder(tracks, mode, name, target)
+        finally:
+            with self._lock:
+                self._exporting.remove(keys)
+
+    def _save_folder(self, tracks: list[Track], mode: str, name: str, target: Path) -> None:
         try:
             target.mkdir(parents=True, exist_ok=True)
             lines = [name, ""]
+            width = 3 if len(tracks) > 99 else 2
             for n, t in enumerate(tracks, 1):
                 src = self._cache.path(t.key)
                 gain = gain_for(self._cache.meta(t.key)) if self._settings.get("level_volume") else 0.0
-                base = f"{n:02d} {file_name(t.title)}"
+                base = f"{n:0{width}d} {file_name(t.title)}"
                 if mode == "mp3":
                     self._ffmpeg.to_mp3(src, target / f"{base}.mp3", t.title, t.artist, n, name, gain, t.duration)
                 else:
@@ -660,7 +872,7 @@ class Controller:
             # Downloads and copies off a CD work in the folder that's about to be cleared.
             if any(t.status in (DOWNLOADING, RIPPING) for t in self._disc.tracks):
                 return refuse("Wait for the songs that are downloading or copying to finish first.")
-            keep = {t.key for t in self._disc.tracks if t.key}
+            keep = {t.key for t in self._disc.tracks if t.key}.union(*self._exporting)
             # Still holding the lock, so no download or copy can start while the files go.
             freed = self._cache.clear(keep)
             self._audio_keys = self._cache.keys()
@@ -703,22 +915,35 @@ class Controller:
                 return
             if not download and track.status != RESOLVING:
                 return
-            self._apply(track, infos[0])
-            known = {t.key for t in self._disc.tracks if t.key} | {t.url for t in self._disc.tracks}
-            extra = []
-            for info in infos[1:]:  # a playlist: every video becomes a track
+            # A playlist: every video becomes a track, except songs already on the disc (the
+            # first one included: two copies of one song would fetch it twice at once).
+            others = [t for t in self._disc.tracks if t is not track]
+            known = {t.key for t in others if t.key} | {t.url for t in others if t.url}
+            fresh = []
+            for info in infos:
                 if info.key in known or info.url in known:
                     continue
                 known.update({info.key, info.url})
-                new = Track(id=new_id(), url=info.url, color=self._next_color())
-                self._apply(new, info)
-                extra.append(new)
-            at = self._disc.tracks.index(track) + 1
-            self._disc.tracks[at:at] = extra
-            ids = [track.id] + [t.id for t in extra]
-            if not download:
-                for t in [track, *extra]:
-                    t.status = READY if t.key in self._audio_keys else SAVED
+                fresh.append(info)
+            ids: list[str] = []
+            if not fresh:
+                self._disc.tracks.remove(track)
+                text = ("That song is already on this disc." if len(infos) == 1
+                        else "Every song in that playlist is already on this disc.")
+                self._notice = {"id": next(self._notice_ids), "tone": "info", "text": text}
+            else:
+                self._apply(track, fresh[0])
+                extra = []
+                for info in fresh[1:]:
+                    new = Track(id=new_id(), url=info.url, color=self._next_color())
+                    self._apply(new, info)
+                    extra.append(new)
+                at = self._disc.tracks.index(track) + 1
+                self._disc.tracks[at:at] = extra
+                ids = [track.id] + [t.id for t in extra]
+                if not download:
+                    for t in [track, *extra]:
+                        t.status = READY if t.key in self._audio_keys else SAVED
         self._changed()
         if download:
             for tid in ids:
@@ -755,6 +980,7 @@ class Controller:
                 info = TrackInfo(track.url, track.title, track.artist, track.duration,
                                  track.key or safe_key(video_id(track.url)))
                 track.key = info.key
+                local = Path(track.path) if track.source == "file" else None  # copied in, not downloaded
             self._changed()
 
             def progress(fraction: float) -> None:
@@ -766,25 +992,95 @@ class Controller:
                 self._changed()
 
             dest = self._cache.path(info.key)
-            try:
-                meta = self._engines.downloader.download(info, dest, progress, self._closing)
-            except Cancelled:
-                return
-            except EngineError as e:
-                self._fail(track_id, e)
-                return
-            except Exception:
-                self._fail(track_id, EngineError("network", "The download stopped unexpectedly."))
-                return
-            self._cached(info.key, meta, info.duration)
-            with self._lock:
-                track = self._find(track_id)
-                if track is None or track.status != DOWNLOADING:
+            with self._key_lock(info.key):  # the same song twice (a playlist repeating one being fetched)
+                if info.key in self._audio_keys:  # the other one just fetched it
+                    with self._lock:
+                        track = self._find(track_id)
+                        if track is not None and track.status == DOWNLOADING:
+                            track.status, track.progress = READY, 1.0
+                    self._changed()
                     return
-                track.status, track.progress = READY, 1.0
-                if track.duration <= 0:
-                    track.duration = self._cache.meta(info.key).get("duration", 0.0)
-            self._changed()
+                self._fetch(track_id, info, local, dest, progress)
+
+    def _key_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            return self._key_locks.setdefault(key, threading.Lock())
+
+    def _fetch(self, track_id: str, info: TrackInfo, local: Path | None, dest: Path, progress) -> None:
+        """Download a track's audio (or copy its file in), then mark it ready."""
+        try:
+            if local is not None:
+                meta = self._copy_in(local, dest, info.duration, progress)
+            else:
+                meta = self._engines.downloader.download(info, dest, progress, self._closing)
+        except Cancelled:
+            return
+        except EngineError as e:
+            self._fail(track_id, e)
+            return
+        except Exception:
+            self._fail(track_id, EngineError("file", f"Couldn’t copy “{local.name}”.") if local is not None
+                       else EngineError("network", "The download stopped unexpectedly."))
+            return
+        self._cached(info.key, meta, info.duration)
+        with self._lock:
+            track = self._find(track_id)
+            if track is None or track.status != DOWNLOADING:
+                return
+            track.status, track.progress = READY, 1.0
+            real = float(self._cache.meta(info.key).get("duration") or 0)
+            if track.duration <= 0 or (local is not None and real > 0):
+                # A file's header can be well out (a VBR MP3 without its index): what fits on
+                # the disc goes by the copy's real length.
+                track.duration = real or track.duration
+        self._changed()
+
+    def _read_files(self, track_ids: list[str]) -> None:
+        """Read each new file's tags (its song name, artist and length), then start copying it in."""
+        for track_id in track_ids:
+            try:
+                if self._read_file(track_id):
+                    self._background(self._download, track_id)
+            except Exception:  # one odd file never leaves the rest stuck
+                log.exception("reading a music file failed")
+                self._fail(track_id, EngineError("file", "Couldn’t read this file."))
+
+    def _read_file(self, track_id: str) -> bool:
+        with self._lock:
+            track = self._find(track_id)
+            if track is None or track.status != RESOLVING:
+                return False
+            path, named = Path(track.path), track.title
+        if not is_file(str(path)):
+            self._fail(track_id, EngineError("missing", missing_file(str(path))))
+            return False
+        info = self._ffmpeg.probe(path)
+        if not info["audio"]:
+            self._fail(track_id, EngineError("file", f"There’s no music BurnIT can read in “{path.name}”. "
+                                                     "It may be damaged, or not really a music file."))
+            return False
+        with self._lock:
+            track = self._find(track_id)
+            if track is None or track.status != RESOLVING:
+                return False
+            if track.title == named:  # not renamed meanwhile
+                track.title = " ".join(info["title"].split())[:120] or track.title
+            track.artist = " ".join(info["artist"].split())[:120]
+            track.duration = info["duration"] or track.duration
+            track.status, track.progress = QUEUED, 0.0
+        self._changed()
+        return True
+
+    def _copy_in(self, src: Path, dest: Path, duration: float, progress) -> dict | None:
+        """A music file from this computer into the cache, as FLAC like every download."""
+        if not is_file(str(src)):
+            raise EngineError("missing", missing_file(str(src)))
+        try:
+            return self._ffmpeg.to_flac(src, dest, duration or self._ffmpeg.duration(src), progress, self._closing)
+        except EngineError as e:
+            if not self._ffmpeg.available:
+                raise
+            raise EngineError("file", f"Couldn’t read the music in “{src.name}”. It may be damaged.") from e
 
     def _cached(self, key: str, meta: dict | None, duration: float) -> None:
         """Note a newly cached track: its loudness and length go next to the audio."""
@@ -1012,8 +1308,9 @@ class Controller:
                 gap = capacity.GAP_SECONDS if mode == "audio" else 0.0
                 spans, at = [], 0.0
                 for t in ready:
-                    spans.append((t.id, t.key, at, at + t.duration + gap))
-                    at += t.duration + gap
+                    length = capacity.track_length(t.duration, mode)
+                    spans.append((t.id, t.key, at, at + length + gap))
+                    at += length + gap
                 self._burning_spans = spans
                 self._burning_ids = [t.id for t in ready]
             self._set_burn(step="convert", converted=0, total=at)
@@ -1067,6 +1364,14 @@ class Controller:
             self._set_burn(step="finalise", percent=100, written=self._burn["total"] if self._burn else 0)
             time.sleep(0.6)
             self._finish_done(speed)
+        except Exception as e:  # something unforeseen: never leave the window stuck on "burning"
+            log.exception("the burn stopped unexpectedly")
+            with self._lock:
+                stuck = self._phase == BURNING
+                step = (self._burn or {}).get("step")
+            if stuck:
+                self._finish_failure(EngineError("burn", f"The burn stopped unexpectedly ({type(e).__name__}: {e})."),
+                                     before_burn=step not in LASER_STEPS)
         finally:
             self._awake.stop()
             if work is not None:
@@ -1075,8 +1380,10 @@ class Controller:
     def _convert(self, tracks: list[Track], mode: str, label: str, work: Path, cancel) -> list[BurnItem]:
         fmt = self._engines.burner.audio_format
         level = bool(self._settings.get("level_volume"))
-        folder = work / "disc"
+        # macOS names an MP3 disc after the folder it's burnt from.
+        folder = work / (file_name(label, 32) if mode == "mp3" else "disc")
         folder.mkdir(parents=True, exist_ok=True)
+        width = 3 if len(tracks) > 99 else 2  # so "100" sorts after "99", not after "10"
         done = itertools.count(1)
         abort = threading.Event()
 
@@ -1092,11 +1399,11 @@ class Controller:
                 self._cache.save_meta(t.key, meta)
             gain = gain_for(meta) if level else 0.0
             if mode == "mp3":
-                dest = folder / f"{n:02d} {file_name(t.title, 48)}.mp3"
+                dest = folder / f"{n:0{width}d} {file_name(t.title, 48)}.mp3"
                 self._ffmpeg.to_mp3(src, dest, t.title, t.artist, n, label, gain, t.duration, cancel=abort)
             else:
                 ext = {"wav": "wav", "aiff": "aiff", "raw": "pcm"}[fmt]
-                dest = folder / f"{n:02d}.{ext}"
+                dest = folder / f"{n:0{width}d}.{ext}"
                 self._ffmpeg.to_cd_audio(src, dest, fmt, gain, t.duration, cancel=abort)
             count = next(done)
             self._set_burn(converted=count, percent=int(100 * count / len(tracks)))
@@ -1136,23 +1443,36 @@ class Controller:
         with self._lock:
             written = [t for t in self._disc.tracks if t.id in set(self._burning_ids)]
             tracks = [{"url": t.url, "title": t.title, "artist": t.artist, "duration": t.duration,
-                       "color": t.color, "key": t.key, "source": t.source} for t in written]
+                       "color": t.color, "key": t.key, "source": t.source, **({"path": t.path} if t.path else {})}
+                      for t in written]
             name, mode = self._disc.name, self._disc.mode
             total = self._burn["total"] if self._burn else 0.0
             took = time.monotonic() - (self._burn or {}).get("started", time.monotonic())
-        entry = self._library.add(name, mode, tracks, total)
-        if not self._settings.get("keep_audio"):  # downloads can come back; copies of CDs can't
+        try:
+            entry_id, saved = self._library.add(name, mode, tracks, total)["id"], True
+        except Exception:  # a full disk, say: the CD is fine, so say so and keep the audio for another go
+            log.exception("saving the disc to the library failed")
+            entry_id, saved = uuid.uuid4().hex[:10], False
+        if saved and not self._settings.get("keep_audio"):
+            # Downloads can come back, and so can files still on this computer. Copies of a CD,
+            # or of a file that's gone (a USB stick taken out, say), can't.
+            gone = [t for t in written if t.source == "disc" or (t.source == "file" and not is_file(t.path))]
+            kept = {t.key for t in gone}
             for t in written:
-                if t.source != "disc":
+                if t.key not in kept:
                     self._cache.remove(t.key)
             with self._lock:
                 self._audio_keys = self._cache.keys()
                 for t in written:
-                    if t.source != "disc" and t.status == READY:
+                    if t.key not in kept and t.status == READY:
                         t.status = SAVED
         with self._lock:
+            if not saved:
+                self._notice = {"id": next(self._notice_ids), "tone": "error",
+                                "text": "The disc is fine, but BurnIT couldn’t save it to your library. "
+                                        "Is the computer’s disk full?"}
             self._done = {
-                "id": entry["id"], "name": name, "mode": mode, "count": len(tracks),
+                "id": entry_id, "name": name, "mode": mode, "count": len(tracks),
                 "total": total, "took": took, "speed": speed, "tracks": tracks,
                 "colors": [t["color"] for t in tracks[:4]],
             }

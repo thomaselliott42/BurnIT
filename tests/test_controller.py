@@ -104,6 +104,18 @@ def test_a_playlist_link_becomes_several_tracks_but_a_watch_link_is_one_song(tmp
     snap = wait_for(c, lambda s: len(s["disc"]["tracks"]) == 4 and all_ready(s))
 
 
+def test_a_playlist_starting_with_a_song_already_here_skips_it(tmp_path):
+    c, _, _ = make(tmp_path)
+    c.add_link(YT + "aaa")
+    wait_for(c, all_ready)
+    first = c._engines.resolver.resolve(YT + "aaa")[0]
+    others = [first]
+    c._engines.resolver.resolve = lambda url: others  # a "playlist" of just that song
+    c.add_link("https://www.youtube.com/playlist?list=PLsame")
+    snap = wait_for(c, lambda s: s["notice"] and "already on this disc" in s["notice"]["text"])
+    assert [t["key"] for t in snap["disc"]["tracks"]] == ["aaa"]
+
+
 def test_a_private_video_blocks_the_burn_until_it_is_removed(tmp_path):
     c, _, lib = make(tmp_path)
     c.add_link(YT + "good1")
@@ -119,6 +131,15 @@ def test_a_private_video_blocks_the_burn_until_it_is_removed(tmp_path):
     assert c.start_burn()["step"] == "burning"
     wait_for(c, done)
     assert lib.summaries()[0]["count"] == 1
+
+
+def test_a_disc_of_only_broken_tracks_shows_its_problems(tmp_path):
+    c, _, _ = make(tmp_path)
+    c.add_link(YT + "private1")
+    wait_for(c, lambda s: statuses(s) == ["error"])
+    assert c.start_burn()["step"] == "problems"
+    assert c.snapshot()["phase"] == "download_problems"
+    assert not c.start_burn(skip_failed=True)["ok"]  # nothing left to burn
 
 
 def test_burn_without_the_broken_tracks_keeps_them_in_the_list(tmp_path):
@@ -366,6 +387,219 @@ def test_reopening_a_library_disc_downloads_nothing_until_you_burn(tmp_path):
     assert snap["capacity"]["count"] == first["count"]  # but it still knows how much fits
     assert c.start_burn()["step"] == "burning"  # burning is what fetches them
     wait_for(c, done, timeout=40)
+
+
+@needs_ffmpeg
+def test_removing_a_downloaded_track_deletes_its_audio_unless_still_used(tmp_path):
+    c, _, lib = make(tmp_path)
+    for vid in ("aaa", "bbb", "ccc"):
+        c.add_link(YT + vid)
+    wait_for(c, lambda s: all(t["has_audio"] for t in s["disc"]["tracks"]))
+    lib.add("Old mix", "audio", [{"key": "ccc", "title": "C", "duration": 60.0}], 62.0)
+    ids = {t["key"]: t["id"] for t in c.snapshot()["disc"]["tracks"]}
+
+    assert c.remove_track(ids["aaa"])["ok"]
+    assert not c._cache.has("aaa")  # downloaded, removed: gone
+    assert c.remove_track(ids["ccc"])["ok"]
+    assert c._cache.has("ccc")  # a disc in the library still uses it
+    assert c._cache.has("bbb")
+    assert [t["has_audio"] for t in c.snapshot()["disc"]["tracks"]] == [True]
+
+
+def tone(path, seconds, title="", artist=""):
+    """A short music file made with ffmpeg, tagged if asked."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tags = [*(["-metadata", f"title={title}"] if title else []), *(["-metadata", f"artist={artist}"] if artist else [])]
+    FFMPEG.run(["-y", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}", *tags, str(path)])
+    return path
+
+
+@needs_ffmpeg
+def test_music_files_from_this_computer_are_read_and_copied_in(tmp_path):
+    c, _, lib = make(tmp_path)
+    music = tmp_path / "music"
+    tone(music / "01 - Tagged.mp3", 3, title="Sunrise", artist="The Tones")
+    tone(music / "02 untagged_song.wav", 2)
+    tone(music / "sub" / "10 deep.flac", 2)
+    tone(music / "sub" / "9 shallow.flac", 1)  # folders are taken in name order: 9 before 10
+    (music / "._01 - Tagged.mp3").write_bytes(b"macOS leaves these on USB sticks")
+    (music / "cover.jpg").write_bytes(b"not music")
+    notes = tmp_path / "notes.txt"
+    notes.write_text("not music either")
+
+    result = c.add_files([str(music), str(notes), "relative/path.mp3"])
+    assert result["ok"] and result["added"] == 4
+    assert "notes.txt" in c.snapshot()["notice"]["text"]
+    snap = wait_for(c, all_ready)
+    tracks = snap["disc"]["tracks"]
+    assert [t["title"] for t in tracks] == ["Sunrise", "untagged song", "9 shallow", "10 deep"]
+    assert tracks[0]["artist"] == "The Tones"
+    assert [round(t["duration"]) for t in tracks] == [3, 2, 1, 2]
+    assert all(t["source"] == "file" and t["has_audio"] and not t["can_open"] for t in tracks)
+    assert all(c._cache.has(t["key"]) for t in tracks)
+
+    again = c.add_files([str(music / "02 untagged_song.wav")])
+    assert not again["ok"] and "already on this disc" in again["message"]
+    assert not c.add_files([str(notes)])["ok"]
+    assert not c.find_another(tracks[0]["id"])["ok"]
+
+    # The copies are what get burnt: the originals can go.
+    (music / "01 - Tagged.mp3").unlink()
+    assert c.start_burn()["step"] == "burning"
+    wait_for(c, done)
+    saved = lib.get(lib.summaries()[0]["id"])["tracks"]
+    assert saved[1]["source"] == "file" and saved[1]["path"] == str(music / "02 untagged_song.wav")
+
+
+@needs_ffmpeg
+def test_a_library_disc_made_of_files_copies_them_in_again_or_says_one_has_gone(tmp_path):
+    c, _, lib = make(tmp_path, keep_audio=False)
+    kept = tone(tmp_path / "kept.wav", 2)
+    moved = tone(tmp_path / "moved.wav", 2)
+    c.add_files([str(kept), str(moved)])
+    wait_for(c, all_ready)
+    c.start_burn()
+    wait_for(c, done)
+    assert statuses(c.snapshot()) == ["saved", "saved"]  # the copies went after the burn
+    moved.rename(tmp_path / "elsewhere.wav")
+
+    c.dismiss()
+    assert c.open_disc(lib.summaries()[0]["id"])["ok"]
+    tracks = c.snapshot()["disc"]["tracks"]
+    assert [t["status"] for t in tracks] == ["saved", "error"]
+    assert tracks[1]["error_kind"] == "missing" and "moved.wav" in tracks[1]["error"]
+
+    (tmp_path / "elsewhere.wav").rename(moved)  # put back
+    assert c.retry_track(tracks[1]["id"])["ok"]
+    wait_for(c, lambda s: statuses(s) == ["saved", "ready"])
+    assert c.start_burn()["step"] in ("burning", "no_disc")
+    snap = wait_for(c, lambda s: all(t["has_audio"] for t in s["disc"]["tracks"]))
+    assert all(t["status"] == "ready" for t in snap["disc"]["tracks"])
+
+
+@needs_ffmpeg
+def test_a_file_with_no_music_in_it_is_a_problem_to_fix(tmp_path):
+    c, _, _ = make(tmp_path)
+    broken = tmp_path / "broken.mp3"
+    broken.write_bytes(b"this is not an mp3")
+    assert c.add_files([str(broken)])["ok"]
+    snap = wait_for(c, lambda s: statuses(s) == ["error"])
+    track = snap["disc"]["tracks"][0]
+    assert track["error_kind"] == "file" and "broken.mp3" in track["error"]
+    tone(broken, 1)  # replaced with a real song
+    assert c.retry_track(track["id"])["ok"]
+    wait_for(c, all_ready)
+
+
+@needs_ffmpeg
+def test_a_file_whose_header_gets_its_length_wrong_is_measured_once_copied(tmp_path):
+    c, _, _ = make(tmp_path)
+    song = tone(tmp_path / "vbr.wav", 3)
+    real_probe = c._ffmpeg.probe
+    # The original's header is wrong, as a VBR MP3's without its index can be; the FLAC copy's isn't.
+    c._ffmpeg.probe = lambda path: {**real_probe(path), "duration": 1.0} if path == song else real_probe(path)
+    c.add_files([str(song)])
+    snap = wait_for(c, all_ready)
+    assert round(snap["disc"]["tracks"][0]["duration"]) == 3  # what fits goes by the copy's real length
+
+
+@needs_ffmpeg
+def test_a_burn_that_cannot_be_saved_to_the_library_still_finishes(tmp_path):
+    c, _, lib = make(tmp_path, keep_audio=False)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    lib.add = full
+    c.start_burn()
+    snap = wait_for(c, done)
+    assert "couldn’t save it to your library" in snap["notice"]["text"]
+    assert statuses(snap) == ["ready"]  # its audio is kept for another go
+
+
+def test_an_unexpected_error_never_leaves_the_burn_stuck(tmp_path):
+    c, _, _ = make(tmp_path)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+
+    def broken(name):
+        raise OSError(13, "Permission denied")
+
+    c._cache.scratch_dir = broken
+    c.start_burn()
+    snap = wait_for(c, lambda s: s["phase"] == "burn_failed")
+    assert snap["failure"]["before_burn"] and "Permission denied" in snap["failure"]["message"]
+
+
+@needs_ffmpeg
+def test_not_keeping_audio_still_keeps_copies_of_files_that_have_gone(tmp_path):
+    c, _, _ = make(tmp_path, keep_audio=False)
+    stays, goes = tone(tmp_path / "stays.wav", 1), tone(tmp_path / "usb" / "goes.wav", 1)
+    c.add_files([str(stays), str(goes)])
+    wait_for(c, all_ready)
+    goes.unlink()  # the USB stick was taken out
+    c.start_burn()
+    snap = wait_for(c, done)
+    assert statuses(snap) == ["saved", "ready"]  # the copy of the gone file is all there is now
+
+
+@needs_ffmpeg
+def test_removing_a_track_while_its_folder_is_being_saved_keeps_its_audio(tmp_path):
+    c, _, _ = make(tmp_path)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    track = c.snapshot()["disc"]["tracks"][0]
+    release = hold(c._ffmpeg, "to_cd_audio")
+    c.export_folder(str(tmp_path / "out"))
+    time.sleep(0.2)
+    c.remove_track(track["id"])
+    assert c._cache.has("one")  # the folder still needs it
+    release.set()
+    wait_for(c, lambda s: s["notice"] and "Saved 1 track" in s["notice"]["text"])
+
+
+@needs_ffmpeg
+def test_a_file_removed_and_added_again_mid_copy_still_copies(tmp_path):
+    c, _, _ = make(tmp_path)
+    song = tone(tmp_path / "long.wav", 20)
+    c.add_files([str(song)])
+    wait_for(c, lambda s: statuses(s) == ["downloading"], timeout=20)
+    c.remove_track(c.snapshot()["disc"]["tracks"][0]["id"])
+    c.add_files([str(song)])
+    wait_for(c, all_ready, timeout=30)
+    assert not list(c._cache.folder.glob("*.part"))
+
+
+def test_files_are_not_added_mid_burn_or_when_there_is_no_music(tmp_path):
+    c, _, _ = make(tmp_path)
+    folder = tmp_path / "empty"
+    folder.mkdir()
+    refused = c.add_files([str(folder)], dropped=True)
+    assert not refused["ok"] and "no music" in refused["message"]
+    assert c.snapshot()["notice"]["text"] == refused["message"]  # a drop has nobody else to tell
+    c._phase = "burning"
+    assert not c.add_files([str(folder)])["ok"]
+
+
+def test_the_file_picker_adds_only_what_was_picked(tmp_path):
+    c, _, _ = make(tmp_path)
+    api = Api(c)
+    assert not api.choose_files()["ok"]  # no window yet
+
+    class Window:
+        picked = None
+
+        def create_file_dialog(self, kind, allow_multiple, file_types):
+            assert allow_multiple and file_types[0].startswith("Music files (")
+            return self.picked
+
+    window = Window()
+    api._attach(window)
+    assert api.choose_files() == {"ok": True, "added": 0}  # cancelled
+    window.picked = (str(tmp_path / "x.txt"),)
+    assert not api.choose_files()["ok"]
 
 
 def test_library_discs_can_be_renamed_and_removed(tmp_path):
