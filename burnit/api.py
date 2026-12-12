@@ -79,6 +79,13 @@ class Api:
     def edit_disc(self) -> dict:
         return self._controller.edit_disc()
 
+    # The library
+    def rename_library_disc(self, disc_id: Any, name: Any) -> dict:
+        return self._controller.rename_library_disc(_text(disc_id, 40), _text(name, 200))
+
+    def remove_library_disc(self, disc_id: Any) -> dict:
+        return self._controller.remove_library_disc(_text(disc_id, 40))
+
     # Burning
     def start_burn(self, skip_failed: Any = False) -> dict:
         return self._controller.start_burn(skip_failed is True)

@@ -476,6 +476,21 @@
         emit();
         return ok();
       },
+      rename_library_disc: function (id, name) {
+        name = String(name || '').split(/\s+/).filter(Boolean).join(' ').slice(0, 60);
+        if (!name) { return refuse('Give the disc a name.'); }
+        var entry = library.filter(function (e) { return e.id === id; })[0];
+        if (!entry) { return refuse('That disc isn’t in your library any more.'); }
+        entry.name = name; emit();
+        return ok({ name: name });
+      },
+      remove_library_disc: function (id) {
+        var entry = library.filter(function (e) { return e.id === id; })[0];
+        if (!entry) { return refuse('That disc isn’t in your library any more.'); }
+        library.splice(library.indexOf(entry), 1);
+        notify('Removed “' + entry.name + '” from your library.');
+        return ok();
+      },
       open_disc: function (id) {
         var entry = library.filter(function (e) { return e.id === id; })[0];
         if (!entry) { return refuse('That disc isn’t in your library any more.'); }
@@ -581,6 +596,9 @@
       },
       open_data_folder: function () { notify('Preview: this opens the library folder in the real app.'); return ok(); },
       clear_cache: function () {
+        if (s.disc.tracks.some(function (t) { return t.status === 'downloading' || t.status === 'ripping'; })) {
+          return refuse('Wait for the songs that are downloading or copying to finish first.');
+        }
         var keep = {};
         s.disc.tracks.forEach(function (t) { keep[t.key] = true; });
         Object.keys(audioKeys).forEach(function (k) { if (!keep[k]) { delete audioKeys[k]; } });

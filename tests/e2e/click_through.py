@@ -261,6 +261,27 @@ def click_through(page, shot, problems: list[str], python: bool) -> None:
     time.sleep(0.4)
     shot("10-settings")
     page.click("[data-nav=library]")
+
+    # Rename a library disc, think about removing it, then remove it
+    wait_text("Previously burnt")
+    cards = page.locator(".disc-card").count()
+    oldest = page.locator(".disc-slot").last
+    oldest.hover()
+    oldest.locator("[data-action=renameLibrary]").click()
+    page.fill("[data-input=libraryName]", "Renamed <i>mix</i>")
+    page.press("[data-input=libraryName]", "Enter")
+    page.wait_for_function("() => [...document.querySelectorAll('.disc-card .name')]"
+                           ".some(e => e.textContent === 'Renamed <i>mix</i>')", timeout=5000)
+    expect(page.locator(".disc-card i").count() == 0, "a disc's new name is shown as text, not HTML")
+    oldest.hover()
+    oldest.locator("[data-action=removeLibrary]").click()
+    page.click("[data-action=removeLibraryNo]")
+    expect(page.locator(".disc-card").count() == cards, "keeping a disc leaves it on the shelf")
+    oldest.hover()
+    oldest.locator("[data-action=removeLibrary]").click()
+    page.click("[data-action=removeLibraryYes]")
+    page.wait_for_function(f"() => document.querySelectorAll('.disc-card').length === {cards - 1}", timeout=5000)
+
     page.locator(".disc-card").first.click()  # burn the new disc again from the library
     wait_text("Music URLs")
     page.click("[data-action=burn]")

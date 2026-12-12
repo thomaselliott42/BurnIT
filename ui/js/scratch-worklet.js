@@ -45,8 +45,10 @@ class BurnItScratch extends AudioWorkletProcessor {
     for (let i = 0; i < n; i++) {
       this.rate += (this.target - this.rate) * 0.003;
       this.gain += (this.gainTarget - this.gain) * 0.002;
-      // A record held still is silent, and quiet when it barely moves.
-      const g = this.gain * Math.min(1, Math.abs(this.rate) * (this.noise ? 0.8 : 1.6));
+      // A record held still is silent, and quiet when it barely moves. Past normal speed
+      // it eases off, so 4x plays at about half level. Keep this the same as makeFallback().
+      const a = Math.abs(this.rate);
+      const g = this.gain * Math.min(1, a * (this.noise ? 0.8 : 1.6)) / (1 + 0.3 * Math.max(0, a - 1));
       let i0 = Math.floor(this.pos);
       const f = this.pos - i0;
       let i1 = i0 + 1;

@@ -183,8 +183,20 @@ p { margin: 0; }
 /* ---------- library ---------- */
 .shelf { display: flex; flex-wrap: wrap; gap: 24px; }
 .disc-card { flex: 1 1 220px; max-width: 288px; display: flex; flex-direction: column; gap: 16px; padding: 20px; border: 1px solid var(--line); border-radius: 24px; background: var(--card); text-align: left; transition: transform .2s ease, box-shadow .2s ease; }
-.disc-card:hover { transform: translateY(-4px); box-shadow: 0 18px 36px rgba(22,24,39,.12); }
 .disc-card .name { font-weight: 700; font-size: 17px; overflow-wrap: anywhere; }
+/* Each card sits in a slot that also holds its rename and remove buttons (a button can't hold buttons). */
+.disc-slot { position: relative; flex: 1 1 220px; max-width: 288px; display: flex; }
+.disc-slot > .disc-card { flex: 1 1 auto; max-width: none; min-width: 0; }
+.disc-slot:hover > .disc-card:not(.editing) { transform: translateY(-4px); box-shadow: 0 18px 36px rgba(22,24,39,.12); }
+.disc-tools { position: absolute; top: 12px; right: 12px; display: flex; gap: 2px; padding: 2px; border-radius: 14px; background: var(--card); box-shadow: 0 4px 14px rgba(22,24,39,.12); opacity: 0; transition: opacity .15s ease, transform .2s ease; }
+.disc-slot:hover > .disc-tools { opacity: 1; transform: translateY(-4px); }
+.disc-tools:focus-within { opacity: 1; }
+.disc-tools .icon-btn { width: 36px; height: 36px; }
+@media (hover: none) { .disc-tools { opacity: 1; } }
+.disc-confirm { position: absolute; left: 12px; right: 12px; bottom: 12px; box-shadow: 0 10px 24px rgba(22,24,39,.16); }
+.disc-confirm p { overflow-wrap: anywhere; }
+.disc-confirm .btn-row { flex-wrap: wrap; }
+.disc-card.editing .input { height: 44px; }
 .fill-bar { height: 6px; border-radius: 999px; background: var(--line-soft); overflow: hidden; }
 .fill-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
 .empty { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 28px; border: 1.5px dashed var(--chrome); border-radius: 24px; color: var(--muted); }

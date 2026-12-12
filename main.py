@@ -56,12 +56,17 @@ def main() -> None:
 
     publisher = StatePublisher(push)
     controller.set_publisher(publisher.publish)
-    window.events.closing += controller.shutdown
+    # Closing mid-burn is refused once, with a warning (it would ruin the disc); see request_close.
+    window.events.closing += controller.request_close
 
     # A Linux build carries Qt's web view with it; from source, pywebview picks what's installed.
     gui = "qt" if sys.platform.startswith("linux") and paths.is_frozen() else None
     icon = paths.resource_dir() / "packaging" / "icon-512.png"  # the window icon on Linux
     webview.start(debug=args.debug, gui=gui, icon=str(icon) if icon.is_file() else None)
+    # The window is gone. If that stopped a burn, let the burner be stopped properly rather
+    # than left running when this process ends.
+    controller.shutdown()
+    controller.wait_for_burn()
     app.server.stop()
 
 

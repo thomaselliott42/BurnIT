@@ -21,7 +21,8 @@
   var previous = null;
   var ui = {
     screen: 'library', current: null, addError: '', confirmCancel: false, problemIds: [], retrySpeed: '8',
-    lastNotice: 0, toastTimer: null, playing: null, renaming: null, editing: false
+    lastNotice: 0, toastTimer: null, playing: null, renaming: null, editing: false,
+    renamingLib: null, removingLib: null  // the library disc being renamed, or asked about removing
   };
 
   function screenName() { return PHASE_SCREEN[state.phase] || ui.screen; }
@@ -32,6 +33,7 @@
     if (name === 'burnfailed') { ui.retrySpeed = '8'; }
     if (name === 'problems') { ui.problemIds = []; }
     if (name !== 'burn') { ui.renaming = null; }
+    if (name !== 'library') { ui.renamingLib = ui.removingLib = null; }
     if (name === 'burning' || name === 'done') { B.listen.stop(); }
   }
 
@@ -73,8 +75,8 @@
       var heading = root.querySelector('h1');
       if (heading) { heading.setAttribute('tabindex', '-1'); heading.focus({ preventScroll: true }); }
     }
-    if (ui.renaming) {
-      var field = root.querySelector('[data-input="trackTitle"]');
+    if (ui.renaming || ui.renamingLib) {
+      var field = root.querySelector(ui.renaming ? '[data-input="trackTitle"]' : '[data-input="libraryName"]');
       if (field && document.activeElement !== field && !field._focused) { field._focused = true; field.focus(); field.select(); }
     }
   }
@@ -276,12 +278,19 @@
 
   function trackById(id) { return state.disc.tracks.filter(function (t) { return t.id === id; })[0]; }
 
+  /* Renaming in place: a track on the Burn screen, or a disc in the library. */
+  var RENAMES = {
+    trackTitle: { flag: 'renaming', command: 'rename_track' },
+    libraryName: { flag: 'renamingLib', command: 'rename_library_disc' }
+  };
+
   function finishRename(input, save) {
+    var kind = RENAMES[input.getAttribute('data-input')];
     var id = input.getAttribute('data-id'), value = input.value;
-    ui.renaming = null;
+    ui[kind.flag] = null;
     input.blur();
     if (save) {
-      send('rename_track', [id, value]).then(function () { render(); });
+      send(kind.command, [id, value]).then(function () { render(); });
     } else {
       render();
     }
@@ -331,6 +340,13 @@
       ui.renaming = el.getAttribute('data-id');
       render();
     },
+    renameLibrary: function (el) { ui.renamingLib = el.getAttribute('data-id'); ui.removingLib = null; render(); },
+    removeLibrary: function (el) { ui.removingLib = el.getAttribute('data-id'); ui.renamingLib = null; render(); },
+    removeLibraryNo: function () { ui.removingLib = null; render(); },
+    removeLibraryYes: function (el) {
+      ui.removingLib = null;
+      send('remove_library_disc', [el.getAttribute('data-id')]).then(function (r) { if (r.ok) { B.sound.play('snip'); } render(); });
+    },
     continueBurn: function () { B.sound.play('thunk'); send('continue_burn'); },
     eraseBurn: function () { send('erase_and_burn'); },
     exportFolder: function () { send('export_folder'); },
@@ -360,7 +376,7 @@
     notYet: function () { toast('That one comes in a later step.'); }
   };
 
-  var QUIET = { play: 1, rename: 1, remove: 1, continueBurn: 1 };  // these make their own sounds
+  var QUIET = { play: 1, rename: 1, remove: 1, continueBurn: 1, renameLibrary: 1, removeLibraryYes: 1 };  // these make their own sounds
 
   /* ---------- events ---------- */
   document.addEventListener('click', function (e) {
@@ -406,14 +422,15 @@
   document.addEventListener('keydown', function (e) {
     var t = e.target, input = t.getAttribute ? t.getAttribute('data-input') : null;
     if (input === 'rename' && e.key === 'Enter') { t.blur(); }
-    if (input === 'trackTitle') {
+    if (RENAMES[input]) {
       if (e.key === 'Enter') { e.preventDefault(); finishRename(t, true); }
       if (e.key === 'Escape') { e.preventDefault(); finishRename(t, false); }
     }
   });
 
   document.addEventListener('focusout', function (e) {
-    if (e.target.getAttribute && e.target.getAttribute('data-input') === 'trackTitle' && ui.renaming) { finishRename(e.target, true); }
+    var kind = e.target.getAttribute ? RENAMES[e.target.getAttribute('data-input')] : null;
+    if (kind && ui[kind.flag]) { finishRename(e.target, true); }
   });
 
   /* Paste a link anywhere (outside a text box) to add it. */
