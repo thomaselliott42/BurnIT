@@ -82,8 +82,24 @@
     url: function (kind, key, query) {
       return cfg.media ? cfg.media + '/' + kind + '/' + encodeURIComponent(key) + (query || '') : '';
     },
+    /* A whole song for an <audio> element. Songs are kept in the format they came in, and the
+       server makes a copy of any this window can't play; plain: a WAV copy, for one that failed. */
+    track: function (key, plain) {
+      return B.audio.url('track', key, '?can=' + (plain ? 'wav' : playable()));
+    },
     hasServer: function () { return !!cfg.media; }
   };
+
+  var canPlay = null;
+  function playable() {
+    if (canPlay === null) {
+      var el = document.createElement('audio'), types = {
+        webm: 'audio/webm; codecs="opus"', m4a: 'audio/mp4; codecs="mp4a.40.2"', mp3: 'audio/mpeg', flac: 'audio/flac', wav: 'audio/wav'
+      };
+      canPlay = Object.keys(types).filter(function (ext) { return !!(el.canPlayType && el.canPlayType(types[ext])); }).join(',');
+    }
+    return canPlay;
+  }
 
   /* ------------------------------------------------------------------ building blocks */
 
@@ -381,7 +397,7 @@
   // changes); idle: stopped after a long while with nobody at the computer, so it can sleep;
   // paused: paused from outside BurnIT (media keys), so it stays paused on this disc.
   var discMusic = { el: null, list: [], key: null, index: 0, on: false, held: false, last: null, allowed: false,
-    blocked: false, failed: {}, fade: null, startAt: 0, startedAt: 0, lastInput: Date.now(), idle: false,
+    blocked: false, failed: {}, plain: {}, fade: null, startAt: 0, startedAt: 0, lastInput: Date.now(), idle: false,
     paused: false, listKey: '' };
   var IDLE_AFTER = 10 * 60 * 1000;  // ms with no input before the disc stops playing by itself
 
@@ -392,6 +408,13 @@
     el.addEventListener('ended', function () { if (discMusic.on) { discNext(); } });  // (not one fading out)
     el.addEventListener('error', function () {
       if (!discMusic.on) { return; }
+      var key = discMusic.key;
+      if (!discMusic.plain[key]) {  // once more, as a plain WAV copy this window surely plays
+        discMusic.plain[key] = true;
+        // After the failed start has finished failing: a new start inside it would fail with it.
+        setTimeout(function () { if (discMusic.on && discMusic.key === key) { discStart(discMusic.index, discMusic.startAt); } }, 0);
+        return;
+      }
       discMusic.failed[discMusic.key] = true;  // not tried again until the disc's songs change
       discNext();
     });
@@ -434,7 +457,7 @@
     discMusic.startedAt = Date.now();
     clearInterval(discMusic.fade);
     el.volume = 0;
-    el.src = B.audio.url('track', song.key) + (at > 0.5 ? '#t=' + at.toFixed(2) : '');
+    el.src = B.audio.track(song.key, discMusic.plain[song.key]) + (at > 0.5 ? '#t=' + at.toFixed(2) : '');
     var p = el.play();
     if (p && p.then) {
       p.then(function () { discMusic.blocked = false; if (discMusic.on) { discFade(DISC_LEVEL, 400); } }, function (e) {
@@ -563,12 +586,25 @@
       listening.id = id;
       listening.duration = duration || 0;
       if (B.audio.hasServer()) {
-        var el = new Audio(B.audio.url('track', key));
+        var el = new Audio(B.audio.track(key)), retried = false;
         el.volume = listenLevel();
         el.addEventListener('ended', function () { if (listening.el === el) { B.listen.stop(); } });
-        el.addEventListener('error', function () { if (listening.el === el) { B.listen.stop(); } });
+        el.addEventListener('error', function () {
+          if (listening.el !== el) { return; }
+          if (retried) { B.listen.stop(); return; }
+          retried = true;  // once more, as a plain WAV copy this window surely plays
+          setTimeout(function () {  // (once the failed start has finished failing)
+            if (listening.el !== el) { return; }
+            el.src = B.audio.track(key, true);
+            el.play().catch(function (e) { if (listening.el === el && e && e.name === 'NotAllowedError') { B.listen.stop(); } });
+          }, 0);
+        });
         listening.el = el;
-        el.play().catch(function () { if (listening.el === el) { B.listen.stop(); } });
+        el.play().catch(function (e) {
+          // A song that won't play in this format is retried (see 'error'); the retry ends this one.
+          if (listening.el !== el || (e && (e.name === 'NotSupportedError' || e.name === 'AbortError'))) { return; }
+          B.listen.stop();
+        });
       } else {
         var c = running();
         if (!c) { listening.id = null; return; }
@@ -601,7 +637,11 @@
 
      Turning a disc by hand plays its music at the speed you turn it: faster, slower,
      or backwards. One full turn is 1.8 seconds of music, the same as a 33 rpm record.
-     A disc whose music isn't downloaded makes a DJ-booth spin sound instead. */
+     A disc whose music isn't downloaded makes a DJ-booth spin sound instead.
+
+     On a disc whose songs follow one another (the Burn screen's), the needle runs from song
+     to song, and spinning faster than the music can play skims ahead through them, the way
+     a CD player's fast-forward does: short bits of each place it passes. */
 
   // How loud a held disc plays. The songs during a burn use 0.7. Noise sounds louder than
   // music at the same level, so the spin sound sits lower.
@@ -613,14 +653,28 @@
   // either way never runs out. A stretch is mono at 22 kHz: about 2.6 MB once decoded.
   var BEHIND = 10, AHEAD = 20;
 
+  // Music plays at up to 4 times its speed. Up to a turn a second (1.8 s of music a second)
+  // the needle moves exactly as fast as the hand: scratching. Spun faster than that, and kept
+  // spinning (a quick back-and-forth scratch doesn't count), it skims ahead faster and faster:
+  // about 2 turns a second covers a 3-minute song in 10 seconds, 3 turns a second in 2.
+  var PLAY_MAX = 4, SKIM_FROM = 1.8, SKIM_MAX = 240;  // seconds of music a second
+  function skimSpeed(speed) {
+    return speed <= SKIM_FROM ? speed : Math.min(SKIM_MAX, speed + 10 * (speed - SKIM_FROM) * (speed - SKIM_FROM));
+  }
+
   // win: the stretch the player holds, {key, source, start, end (seconds into the track),
   // asked (where the last stretch fetched starts), last (it reaches the end of the track),
   // loading, stuck}
   // pressed: {key, at} where the disc was grabbed; needle: {key, at} where the music last was.
   // loads: how many stretches have been sent; loadId: the one the player should be playing
   // (reports about any other are old news, from a disc let go of a moment ago).
+  // line: the songs of a disc whose music runs on from one to the next, {tracks: [{key, id, title,
+  // start, end, length, seed, heard}] (start and end: seconds into the disc), t: where the needle
+  // is on the disc, loading, jumped (when the player was last moved to catch up), spin: how fast
+  // the disc has been turning lately (seconds of music a second), moved: when it last turned}.
+  // pos: where the player is in its song, as it last said. noise: the spin sound is on.
   var scratch = { node: null, ready: null, token: 0, active: false, level: 0, win: null, pressed: null, needle: null,
-    loads: 0, loadId: -1 };
+    loads: 0, loadId: -1, line: null, pos: null, noise: false };
 
   function spinNoise() { return cfg.sounds && cfg.spinSound; }
 
@@ -679,9 +733,94 @@
       w.start = msg.start;
       w.end = msg.end;
     } else if (msg.type === 'at') {
+      scratch.pos = msg.value;
       if (w && scratch.active) { scratch.needle = { key: w.key, at: msg.value }; }
       follow(msg.value);
     }
+  }
+
+  /* ---- a disc whose songs run on from one to the next ---- */
+
+  /* The song at t seconds into the disc, and how far into it. In the gap after a song: its end. */
+  function lineAt(line, t) {
+    var ts = line.tracks, x = null, i;
+    for (i = 0; i < ts.length && ts[i].start <= t; i++) { x = ts[i]; }
+    if (!x) { return { x: ts[0], i: 0, offset: 0, gap: false }; }
+    i--;
+    var into = t - x.start, end = Math.max(0, x.length - 0.5);
+    return { x: x, i: i, offset: Math.min(into, end), gap: into > end };
+  }
+
+  /* Tell the page where the needle is, once a frame at most (see app.js). */
+  var needleFrame = null, needleShown = null;
+  function needle(info) {
+    needleShown = info;
+    if (needleFrame !== null) { return; }
+    needleFrame = requestAnimationFrame(function () {
+      needleFrame = null;
+      window.dispatchEvent(new CustomEvent('burnit:needle', { detail: needleShown }));
+    });
+  }
+
+  /* Keep the player with the needle: the same song, near the same place. */
+  function sync() {
+    var line = scratch.line;
+    if (!line || !scratch.active) { return; }
+    var here = lineAt(line, line.t);
+    needle({ t: line.t, id: here.x.id, number: here.i + 1, count: line.tracks.length, title: here.x.title,
+      offset: here.offset, length: here.x.length });
+    var node = scratch.node;
+    if (!node || line.loading) { return; }  // not ready yet, or a stretch is on its way: it catches up after
+    if (!here.x.heard) {  // a song that isn't downloaded yet: the spin sound while the needle's over it
+      if (scratch.win || (!scratch.noise && scratch.level > 0)) {
+        if (spinNoise()) { playNoise(node); } else {
+          scratch.win = null;
+          scratch.level = 0;
+          node.port.postMessage({ type: 'gain', value: 0 });
+        }
+      }
+      return;
+    }
+    var w = scratch.win, now = performance.now();
+    if (w && w.key === here.x.key) {
+      if (scratch.pos === null || Math.abs(scratch.pos - here.offset) < 1.5) { return; }  // keeping up
+      if (now - line.jumped < 130) { return; }  // skimming: let each bit be heard for a moment
+      if (here.offset >= w.start + 0.5 && here.offset <= w.end - 1) {
+        node.port.postMessage({ type: 'seek', pos: here.offset });
+        scratch.pos = here.offset;
+        line.jumped = now;
+        return;
+      }
+    }
+    lineLoad(line, here.x, here.offset);
+  }
+
+  function lineLoad(line, x, at) {
+    var token = scratch.token, node = scratch.node;
+    var source = { key: x.key, at: at, seed: x.seed, length: x.length, tune: !!x.tune };
+    line.loading = true;
+    stretch(source, Math.max(0, at - BEHIND)).then(function (got) {
+      line.loading = false;
+      if (token !== scratch.token || scratch.line !== line) { return; }
+      // The needle may have moved on while this came: where it is now, if it's still in here.
+      var now = lineAt(line, line.t), pos = now.x.key === x.key ? now.offset : at;
+      var end = got.start + got.buf.duration;
+      if ((pos < got.start || pos > end - 0.5) && Math.abs(pos - at) > 1) { sync(); return; }  // already past: again
+      pos = Math.max(got.start, Math.min(Math.max(got.start, end - 0.5), pos));  // (a song shorter than it said)
+      scratch.win = { key: x.key, source: source, start: got.start, end: end, asked: got.start,
+        last: got.buf.duration < BEHIND + AHEAD - 0.5, loading: false, stuck: false };
+      scratch.noise = false;
+      scratch.pos = pos;
+      line.jumped = performance.now();
+      send(node, got.buf, { type: 'load', key: x.key, start: got.start, pos: pos });
+      scratch.level = SCRATCH_MUSIC_LEVEL;
+      node.port.postMessage({ type: 'gain', value: scratch.level });
+      sync();
+    }, function () {
+      line.loading = false;
+      x.heard = false;  // won't load: treated as not downloaded until the disc is grabbed again
+      if (token === scratch.token && scratch.line === line) { sync(); }
+    });
   }
 
   /* The needle is near the end of what's loaded: fetch the stretch around it. */
@@ -794,52 +933,70 @@
 
   function playNoise(node) {
     scratch.win = null;
+    scratch.noise = true;
     send(node, crackle(), { type: 'load', start: 0, pos: 0, loop: true, noise: true });
     scratch.level = SPIN_NOISE_LEVEL;
     node.port.postMessage({ type: 'gain', value: scratch.level });
   }
 
   B.scratch = {
-    /* source: {key, at, seed, length, tune} for music, or null for the spin sound */
+    /* source: {key, at, seed, length, tune} for music, or null for the spin sound. A disc whose
+       songs run on from one to the next also gives line: {tracks, t} (see scratch.line), and
+       key is null where there's no music to hear where it was pressed. */
     grab: function (source) {
       var token = ++scratch.token;
       scratch.active = true;
       scratch.level = 0;  // silent until the sound has loaded
+      scratch.line = source && source.line ? { tracks: source.line.tracks, t: source.line.t, loading: false, jumped: 0,
+        spin: 0, moved: 0 } : null;
+      scratch.pos = null;
+      scratch.noise = false;
+      if (source && !source.key) { source = null; }
       scratch.pressed = source ? { key: source.key, at: Math.max(0, source.at || 0) } : null;
       scratch.needle = null;
+      if (scratch.line) { sync(); }  // shows where the needle is
       B.discMusic.hold();  // your hand takes over from the disc's own music
       B.listen.duck(true);  // and a song you're listening to goes quiet under it
       if (!source && !spinNoise()) {  // the spin sound is switched off
         if (scratch.node) { scratch.node.port.postMessage({ type: 'gain', value: 0 }); }
-        return Promise.resolve();
+        if (!scratch.line) { return Promise.resolve(); }
+        // Quiet here, but the needle can still be turned to music further along.
+        return ensureNode().then(function () { if (token === scratch.token) { sync(); } }).catch(function () {});
       }
       return ensureNode().then(function (node) {
         if (token !== scratch.token) { return; }
         node.port.postMessage({ type: 'rate', value: 0 });
         node.port.postMessage({ type: 'gain', value: 0 });
-        if (!source) { playNoise(node); return; }
+        if (!source) { playNoise(node); sync(); return; }
         var at = Math.max(0, source.at || 0), w = scratch.win;
-        if (w && w.key === source.key && at >= w.start + 2 && at <= w.end - 4) {
+        if (w && w.key === source.key && at >= w.start + 2 && at <= w.end - 4 && !scratch.noise) {
           node.port.postMessage({ type: 'seek', pos: at });  // that music is here already: no wait
           w.source = source;
           w.stuck = false;  // a fetch that failed last time may work now
           w.asked = -1e9;
+          scratch.pos = at;
           scratch.level = SCRATCH_MUSIC_LEVEL;
           node.port.postMessage({ type: 'gain', value: scratch.level });
+          sync();
           return;
         }
+        if (scratch.line) { scratch.line.loading = true; }  // this is the stretch the needle waits for
         var from = Math.max(0, at - BEHIND);
         scratch.win = null;  // what the player holds now is the last disc's, and so is anything it says
         scratch.loadId = -1;
         return stretch(source, from).then(function (got) {
+          if (scratch.line) { scratch.line.loading = false; }
           if (token !== scratch.token) { return; }
           var buf = got.buf;
           scratch.win = { key: source.key, source: source, start: got.start, end: got.start + buf.duration, asked: got.start,
             last: buf.duration < BEHIND + AHEAD - 0.5, loading: false, stuck: false };
+          scratch.pos = at;
           send(node, buf, { type: 'load', key: source.key, start: got.start, pos: at });
           scratch.level = SCRATCH_MUSIC_LEVEL;
           node.port.postMessage({ type: 'gain', value: scratch.level });
+          sync();  // the needle may have moved on while it loaded
         }, function () {
+          if (scratch.line) { scratch.line.loading = false; }
           if (token !== scratch.token || !spinNoise()) { return; }
           playNoise(node);  // music didn't load: spin sound instead
         });
@@ -847,7 +1004,22 @@
     },
     /* rate: 1 = normal speed, -1 = backwards, 0 = held still */
     rate: function (value) {
-      if (scratch.node && scratch.active) { scratch.node.port.postMessage({ type: 'rate', value: Math.max(-4, Math.min(4, value)) }); }
+      if (scratch.node && scratch.active) { scratch.node.port.postMessage({ type: 'rate', value: Math.max(-PLAY_MAX, Math.min(PLAY_MAX, value)) }); }
+    },
+    /* The disc turned by `seconds` of music, at `speed` seconds a second: on a disc whose songs
+       run on, the needle moves along them (skimming when it's quicker than the music plays). */
+    travel: function (seconds, speed) {
+      var line = scratch.line;
+      if (!line || !scratch.active || !seconds) { return; }
+      var ts = line.tracks, last = ts[ts.length - 1], now = performance.now();
+      // Kept spinning one way for a while (a quarter of a second or so), not a flick.
+      var dt = line.moved ? Math.min(0.2, (now - line.moved) / 1000) : 0;
+      line.moved = now;
+      line.spin += (speed - line.spin) * (1 - Math.exp(-dt / 0.25));
+      var steady = Math.abs(line.spin), boost = 1;
+      if (steady > SKIM_FROM && (line.spin > 0) === (seconds > 0)) { boost = skimSpeed(steady) / steady; }
+      line.t = Math.max(ts[0].start, Math.min(last.start + last.length, line.t + seconds * boost));
+      sync();
     },
     release: function () {
       scratch.active = false;
@@ -859,6 +1031,15 @@
       // The disc plays on from wherever the needle was left (or where it was pressed).
       var p = scratch.pressed, n = scratch.needle;
       var from = n && p && n.key === p.key ? n : p;
+      var line = scratch.line;
+      if (line) {  // the needle on the disc, wherever it went: in the gap after a song, the next one
+        var here = lineAt(line, line.t), ts = line.tracks;
+        var i = here.gap && here.i + 1 < ts.length ? here.i + 1 : here.i, at = i === here.i ? here.offset : 0;
+        while (i < ts.length && !ts[i].heard) { i++; at = 0; }  // one not downloaded yet: the next that is
+        if (i < ts.length) { from = { key: ts[i].key, at: at }; }
+        needle(null);
+      }
+      scratch.line = null;
       scratch.pressed = scratch.needle = null;
       B.listen.duck(false);
       B.discMusic.resume(from);
@@ -866,7 +1047,7 @@
     /* while a let-go disc is still coasting, its sound follows it, never louder than when held */
     coast: function (value, loudness) {
       if (!scratch.node || !scratch.active) { return; }
-      scratch.node.port.postMessage({ type: 'rate', value: Math.max(-4, Math.min(4, value)) });
+      scratch.node.port.postMessage({ type: 'rate', value: Math.max(-PLAY_MAX, Math.min(PLAY_MAX, value)) });
       scratch.node.port.postMessage({ type: 'gain', value: Math.max(0, Math.min(1, loudness)) * scratch.level });
     },
     /* for the tests: whether a disc's sound is on */

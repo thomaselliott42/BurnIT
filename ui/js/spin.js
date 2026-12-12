@@ -155,6 +155,7 @@
     grabbed.time = now;
     if (Math.hypot(e.clientX - grabbed.x, e.clientY - grabbed.y) > 6) { grabbed.moved = true; }
     B.scratch.rate(grabbed.vel / 360 * SECONDS_PER_TURN);
+    B.scratch.travel(delta / 360 * SECONDS_PER_TURN, grabbed.vel / 360 * SECONDS_PER_TURN);
     d.el.style.transform = 'rotate(' + d.angle.toFixed(2) + 'deg)';
   });
 
@@ -241,6 +242,7 @@
         var speed = d.vel / 360 * SECONDS_PER_TURN;
         var loud = Math.max(0, Math.min(1, (Math.abs(d.vel) - Math.abs(target) - 20) / 160));
         B.scratch.coast(speed, loud);
+        B.scratch.travel(speed * dt, speed);  // a thrown disc carries the needle on through its songs
         if (loud <= 0) { d.coasting = false; B.scratch.release(); }
       }
       // Within 1% of its resting speed: nobody can see the difference, so let it cruise.

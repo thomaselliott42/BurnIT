@@ -212,7 +212,7 @@ class YtDlp:
                 raise EngineError("unavailable", "The download finished but no audio came with it.")
             source = max(files, key=lambda p: p.stat().st_size)
             length = info.duration or self._ffmpeg.duration(source)
-            return self._ffmpeg.to_flac(source, dest, length, lambda f: progress(0.9 + 0.1 * f), cancel)
+            return self._ffmpeg.store(source, dest, length, lambda f: progress(0.9 + 0.1 * f), cancel)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 

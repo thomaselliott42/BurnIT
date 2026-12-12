@@ -728,10 +728,12 @@ def test_clearing_downloads_keeps_the_disc_you_are_working_on(tmp_path):
     c, _, _ = make(tmp_path)
     c.add_link(YT + "keepme")
     wait_for(c, all_ready)
-    (tmp_path / "audio" / "oldsong.flac").write_bytes(b"x" * 2048)
+    assert (tmp_path / "audio" / "keepme.webm").is_file()  # kept as the demo "sent" it: Opus, like YouTube
+    for old in ("oldsong.flac", "oldsong2.m4a", "oldsong3.mp3"):
+        (tmp_path / "audio" / old).write_bytes(b"x" * 2048)
     assert c.clear_cache()["ok"]
-    assert not (tmp_path / "audio" / "oldsong.flac").exists()
-    assert c.snapshot()["disc"]["tracks"][0]["has_audio"]
+    assert not [p for p in (tmp_path / "audio").iterdir() if p.name.startswith("oldsong")]
+    assert c.snapshot()["disc"]["tracks"][0]["has_audio"] and (tmp_path / "audio" / "keepme.webm").is_file()
 
 
 def test_clearing_downloads_waits_for_the_ones_in_progress(tmp_path):

@@ -177,7 +177,7 @@
     var titleHtml = ui.renaming === t.id
       ? '<input class="input title-edit" data-input="trackTitle" data-id="' + id + '" value="' + name + '" maxlength="120" aria-label="Track name" spellcheck="false">'
       : '<span class="title" title="' + name + '">' + name + '</span>';
-    return '<li class="track' + (t.fits ? '' : ' over') + (playing ? ' current' : '') + '">' + badge +
+    return '<li class="track' + (t.fits ? '' : ' over') + (playing ? ' current' : '') + (ui.needleId === t.id ? ' skim' : '') + '">' + badge +
       '<span class="text">' + titleHtml + '<span class="sub">' + esc(sub) + '</span>' + bar + '</span>' +
       '<span class="time">' + (t.duration ? fmt(t.duration) : '—') + '</span>' +
       chip(c[0], esc(c[1])) +
@@ -214,7 +214,7 @@
               '<span class="chip big" data-bind="left"></span></div>' +
             '<div data-region="overMsg"></div>' +
             '<p class="muted small">A CD is written from the centre out, so each ring is one track. Outer rings look thinner because every lap out there holds more music. Faint rings aren’t downloaded yet.</p>' +
-            '<p class="muted small tip">' + I.disc + 'Press and drag the disc to scratch through the music.</p>' +
+            '<p class="muted small tip" data-needle aria-live="off">' + I.disc + 'Press and drag the disc to scratch through the music. Spin it fast to skip through the tracks.</p>' +
           '</section>' +
           '<section class="card grow" aria-labelledby="urls-h">' +
             '<div class="section-head"><h2 id="urls-h">Music URLs</h2><span class="muted small" data-bind="summary"></span></div>' +
