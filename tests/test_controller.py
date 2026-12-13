@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import html
 import json
 import threading
 import time
@@ -1304,7 +1305,7 @@ def test_a_burn_that_cannot_be_saved_to_the_library_still_finishes(tmp_path):
     def full(*args, **kwargs):
         raise OSError(28, "No space left on device")
 
-    lib.add = full
+    lib.put = full
     c.start_burn()
     snap = wait_for(c, done)
     assert "couldn’t save it to your library" in snap["notice"]["text"]
@@ -1588,6 +1589,78 @@ def test_the_done_screen_saves_its_cover_and_prints_a_case_insert(tmp_path, monk
     c.continue_burn()
     wait_for(c, done)
     assert not c.cover_name()["ok"] and not c.print_insert(cover)["ok"]  # a disc image has no cover
+
+
+def test_a_disc_can_be_saved_for_later_and_burned_later(tmp_path):
+    c, _, lib = make(tmp_path, auto_start=False, verify=False)
+    assert c.save_disc() == {"ok": False, "message": "Add some tracks first."}
+    c.add_link(YT + "one")
+    c.add_link(YT + "two")
+    c.add_link(YT + "private1")
+    wait_for(c, lambda s: statuses(s).count("ready") == 2 and "error" in statuses(s))
+    c.rename_disc("Road trip")
+    assert Api(c).save_disc() == {"ok": True}
+    [entry] = lib.summaries()
+    assert (entry["name"], entry["count"], entry["burned_at"]) == ("Road trip", 2, "") and entry["saved_at"]
+    assert entry["id"] == c.snapshot()["disc"]["id"]
+    assert c.snapshot()["notice"]["text"] == \
+        "Saved “Road trip” to your library, to burn later. Left out 1 track with a problem."
+    c.add_link(YT + "three")
+    wait_for(c, lambda s: statuses(s).count("ready") == 3)
+    assert c.save_disc()["ok"]  # saved again: the same disc, now with three songs
+    assert [(e["id"], e["count"]) for e in lib.summaries()] == [(entry["id"], 3)]
+    assert c.snapshot()["notice"]["text"].startswith("Updated “Road trip” in your library.")
+
+    c.new_disc()  # another day
+    assert c.open_disc(entry["id"])["ok"]
+    snap = c.snapshot()
+    assert (snap["disc"]["id"], snap["disc"]["name"], len(snap["disc"]["tracks"])) == (entry["id"], "Road trip", 3)
+    assert c.start_burn()["step"] == "burning"
+    snap = wait_for(c, done)
+    [burned] = lib.summaries()  # the one saved for later is now the disc burned
+    assert burned["id"] == entry["id"] == snap["done"]["id"] and burned["burned_at"] and not burned["saved_at"]
+
+    # Burned again, it's another disc on the shelf; saved after that, it's a new one for later
+    c.dismiss()
+    assert c.start_burn()["step"] == "no_disc"
+    c.continue_burn()
+    second = wait_for(c, done)["done"]["id"]
+    assert second != entry["id"] and [e["id"] for e in lib.summaries()] == [second, entry["id"]]
+    assert c.save_disc()["ok"]
+    assert [bool(e["burned_at"]) for e in lib.summaries()] == [False, True, True]
+    assert c.snapshot()["notice"]["text"] == "Saved “Road trip” to your library, to burn later."
+
+
+def test_the_burn_screen_saves_a_cover_and_prints_an_insert_before_burning(tmp_path, monkeypatch):
+    from burnit import controller as controller_module
+    from test_insert import data_url, png_bytes
+
+    c, _, _ = make(tmp_path)
+    cover, api = data_url(png_bytes()), Api(c)
+    assert api.print_insert(cover, "disc")["message"] == "Add some tracks first, to print an insert for them."
+    assert api.save_cover(cover, "nonsense") == {"ok": False, "message": "BurnIT doesn’t know which disc that cover is for."}
+    release = hold(c._engines.resolver, "resolve")
+    c.add_link(YT + "one")
+    assert c.cover_name("disc")["message"] == "Wait until every song’s name and length have been read."
+    release.set()
+    wait_for(c, all_ready)
+    c.rename_disc("For the car")
+
+    class Window:
+        def create_file_dialog(self, kind, save_filename, file_types):
+            return str(tmp_path / save_filename)
+
+    api._attach(Window())
+    assert api.save_cover(cover, "disc") == {"ok": True}
+    assert (tmp_path / "For the car cover.png").read_bytes() == png_bytes()
+    opened = []
+    monkeypatch.setattr(controller_module.webbrowser, "open", lambda url: opened.append(url) or True)
+    assert api.print_insert(cover, "disc") == {"ok": True}
+    page = tmp_path / "inserts" / "For the car.html"
+    assert opened == [page.as_uri()]
+    title = c.snapshot()["disc"]["tracks"][0]["title"]
+    assert html.escape(title) in page.read_text(encoding="utf-8")
+    assert not c.cover_name()["ok"]  # the Done screen's: nothing's burned yet
 
 
 def test_the_file_picker_adds_only_what_was_picked(tmp_path):

@@ -1,4 +1,5 @@
-"""Discs you've burnt, kept in library.json so you can burn them again."""
+"""Discs you've burnt, kept in library.json so you can burn them again, and discs saved to burn
+later (with no burned_at, and saved_at instead)."""
 
 from __future__ import annotations
 
@@ -29,6 +30,18 @@ class Library:
         with self._lock:
             self._entries.insert(0, entry)
             write_json(self._path, self._entries)
+        return entry
+
+    def put(self, disc_id: str, name: str, mode: str, tracks: list[dict], total: float, burned: bool) -> dict:
+        """Keep a disc under this id, first on the shelf: burned just now, or saved to burn later.
+        One kept under the same id before (saved for later, say) is replaced."""
+        now = datetime.now().isoformat(timespec="seconds")
+        entry = {"id": disc_id, "name": name, "mode": mode, "burned_at": now if burned else "",
+                 **({} if burned else {"saved_at": now}), "total": round(total, 1), "tracks": tracks}
+        with self._lock:
+            entries = [entry] + [e for e in self._entries if e.get("id") != disc_id]
+            write_json(self._path, entries)
+            self._entries = entries
         return entry
 
     def get(self, disc_id: str) -> dict | None:
@@ -71,7 +84,8 @@ class Library:
                     "id": e.get("id"),
                     "name": e.get("name", "Untitled mix"),
                     "mode": e.get("mode", "audio"),
-                    "burned_at": e.get("burned_at", ""),
+                    "burned_at": e.get("burned_at", ""),  # "" until it's burned
+                    "saved_at": e.get("saved_at", ""),
                     "total": e.get("total", 0),
                     "count": len(e.get("tracks", [])),
                     "colors": [t.get("color", i) for i, t in enumerate(e.get("tracks", [])[:4])],

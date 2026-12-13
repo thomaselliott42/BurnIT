@@ -75,6 +75,10 @@ a minute.
 - **Previously burnt.** Click a disc in your library to burn it again. Nothing downloads until you
   press Burn, and only songs that aren't already on your computer. The buttons in a disc's corner
   rename it or remove it from your library, and BurnIT asks before removing anything.
+- **Save for later.** Not burning it yet? **Save for later** on the Burn screen keeps the disc in
+  your library under **Saved for later**, and clicking it there picks up where you left off. The
+  Burn and Done screens can also save the disc's cover as a picture, and print a case insert with
+  the cover and tracklist for a jewel case.
 - **Edit a disc.** BurnIT reads the CD in your drive and copies its songs onto your computer. If
   BurnIT burnt that disc, the song names come back too. Remove, reorder or add songs, then burn
   the new version onto a blank CD-R. A used CD-RW can be wiped and reused.
@@ -178,7 +182,7 @@ ui/ (HTML, CSS, JS)  ──commands──▶  burnit/api.py ─▶ burnit/contro
 | `burnit/api.py` | The short list of commands the page may call, each checking its input |
 | `burnit/server.py` | The page, and audio for listening, burn previews and scratching |
 | `burnit/audio.py` | ffmpeg: FLAC cache, loudness levelling, CD audio, MP3s, clips |
-| `burnit/library.py` | Your previously burnt discs, kept so you can burn them again |
+| `burnit/library.py` | Your previously burnt discs, kept so you can burn them again, and discs saved for later |
 | `burnit/cache.py` | The downloaded audio kept on this computer |
 | `burnit/capacity.py` | Works out what fits on a disc |
 | `burnit/drops.py` | Which dropped files the system really dropped, so the page can't make up a path |

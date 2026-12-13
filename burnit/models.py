@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import uuid
 from dataclasses import asdict, dataclass, field
 
 # Track statuses, in the order a track normally moves through them.
@@ -52,3 +53,6 @@ class Disc:
     mode: str = "audio"     # audio | mp3
     tracks: list[Track] = field(default_factory=list)
     origin: dict | None = None  # set when the tracks were read off a CD: {"drive": ..., "matched": ...}
+    # Its id in the library once it's saved there or burned (a disc opened from the library takes
+    # that one's), and the seed its cover's collage is drawn from.
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])

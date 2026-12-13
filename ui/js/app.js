@@ -617,14 +617,22 @@
       }
     },
     // The Done screen's cover, drawn here as a picture: Python saves it, or prints it on a case insert.
-    saveCover: function () { return sendCover('save_cover'); },
-    printInsert: function () { return sendCover('print_insert'); }
+    saveCover: function () { return sendCover('save_cover', 'done'); },
+    printInsert: function () { return sendCover('print_insert', 'done'); },
+    // Not burning it yet: the Burn screen's disc, kept for later, or its cover and case insert
+    saveForLater: function () { return send('save_disc'); },
+    saveDiscCover: function () { return sendCover('save_cover', 'disc'); },
+    printDiscInsert: function () { return sendCover('print_insert', 'disc'); }
   };
 
-  /* The Done screen's cover, drawn as a PNG, for Python to save or print on a case insert. */
-  function sendCover(command) {
-    var d = state.done;
-    return d ? send(command, [B.disc.coverImage(d.colors, d.id, COVER_PIXELS)]) : null;
+  /* A disc's cover, drawn as a PNG, for Python to save or print on a case insert: the Done
+     screen's disc ('done'), or the one being made ('disc'), from its first four tracks' colours.
+     With no disc to draw, Python says why. */
+  function sendCover(command, which) {
+    var kept = state.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+    var art = which === 'done' ? state.done
+      : kept.length ? { id: state.disc.id, colors: kept.slice(0, 4).map(function (t) { return t.color; }) } : null;
+    return send(command, [art ? B.disc.coverImage(art.colors, art.id, COVER_PIXELS) : '', which]);
   }
 
   var QUIET = { play: 1, rename: 1, remove: 1, continueBurn: 1, renameLibrary: 1, removeLibraryYes: 1 };  // these make their own sounds

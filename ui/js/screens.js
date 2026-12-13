@@ -154,12 +154,13 @@
 
   /* ------------------------------------------------------------------ Library */
 
-  /* One disc on the shelf: click it to burn it again, or rename or remove it from its corner. */
+  /* One disc on the shelf: click it to burn it (again), or rename or remove it from its corner. */
   function shelfCard(st, ui, e) {
     var id = esc(e.id), name = esc(e.name);
     var fill = Math.min(100, Math.round(100 * e.total / capacityFor(e.mode, st)));
     var spinner = '<span class="spinner" data-spin="shelf" data-grab data-id="' + id + '">' + B.disc.collage(e.colors, e.id) + '</span>';
-    var meta = '<span class="muted small">' + esc(B.plural(e.count, 'track') + ' · ' + fmt(e.total) + ' · ' + B.date(e.burned_at)) + '</span>';
+    var when = e.burned_at ? B.date(e.burned_at) : 'saved ' + B.date(e.saved_at);  // not burned yet: saved for later
+    var meta = '<span class="muted small">' + esc(B.plural(e.count, 'track') + ' · ' + fmt(e.total) + ' · ' + when) + '</span>';
     var bar = '<span class="fill-bar" aria-hidden="true"><span style="width:' + fill + '%"></span></span>';
     if (ui.renamingLib === e.id) {
       return '<div class="disc-slot"><div class="disc-card editing">' + spinner +
@@ -197,6 +198,7 @@
             '<div class="disc bright hero-disc" data-spin="hero" data-grab><div class="ring-line"></div><div class="hub"></div></div>' +
           '</div>' +
         '</section>' +
+        '<div data-region="savedShelf"></div>' +
         '<section class="stack" aria-labelledby="shelf-h">' +
           '<div class="section-head"><h2 id="shelf-h">Previously burnt</h2><p class="muted small" data-bind="shelfNote"></p></div>' +
           '<div data-region="shelf"></div>' +
@@ -215,7 +217,10 @@
       heroLabel: function (st) { return { text: st.disc.tracks.length ? 'Back to ' + st.disc.name : 'Start a new disc' }; },
       editLabel: function (st, ui) { return { text: st.reading_disc || ui.editing ? 'Reading the disc…' : 'Edit a disc' }; },
       editBtn: function (st, ui) { return { disabled: !!(st.reading_disc || ui.editing), attrs: { 'aria-busy': String(!!(st.reading_disc || ui.editing)) } }; },
-      shelfNote: function (st) { return { text: st.library.length ? B.plural(st.library.length, 'disc') + ' · click one to burn it again, or hold and spin it' : '' }; }
+      shelfNote: function (st) {
+        var burned = st.library.filter(function (e) { return e.burned_at; }).length;
+        return { text: burned ? B.plural(burned, 'disc') + ' · click one to burn it again, or hold and spin it' : '' };
+      }
     },
     regions: {
       heroNote: function (st) {
@@ -223,11 +228,20 @@
         if (!st.disc.tracks.length) { return note; }
         return esc(note) + ' <button class="link-btn" data-action="newDisc">Or start a new disc</button>';
       },
+      savedShelf: function (st, ui) {
+        var saved = st.library.filter(function (e) { return !e.burned_at; });
+        if (!saved.length) { return ''; }
+        return '<section class="stack" aria-labelledby="saved-h">' +
+          '<div class="section-head"><h2 id="saved-h">Saved for later</h2><p class="muted small">' +
+            esc(B.plural(saved.length, 'disc') + ' not burned yet · click one to carry on with it') + '</p></div>' +
+          '<div class="shelf">' + saved.map(function (e) { return shelfCard(st, ui, e); }).join('') + '</div></section>';
+      },
       shelf: function (st, ui) {
-        if (!st.library.length) {
+        var burned = st.library.filter(function (e) { return e.burned_at; });
+        if (!burned.length) {
           return '<div class="empty"><strong>Nothing burnt yet</strong><span>Discs you burn show up here, so you can make another copy later.</span></div>';
         }
-        return '<div class="shelf">' + st.library.map(function (e) { return shelfCard(st, ui, e); }).join('') + '</div>';
+        return '<div class="shelf">' + burned.map(function (e) { return shelfCard(st, ui, e); }).join('') + '</div>';
       }
     }
   };
@@ -310,6 +324,7 @@
               '<button class="btn display" data-action="burn" data-bind="burnBtn">' + I.disc + '<span data-bind="burnLabel"></span></button>' +
               '<div class="drive-speed" data-region="driveSpeed"></div>' +
             '</div>' +
+            '<div class="later" data-region="later"></div>' +
           '</section>' +
         '</div></div>';
     },
@@ -335,6 +350,14 @@
       burnLabel: function (st) { return { text: st.capacity.over ? 'Too long to burn' : st.copies > 1 ? 'Burn ' + st.copies + ' CDs' : 'Burn CD' }; }
     },
     regions: {
+      later: function (st) {
+        if (!st.disc.tracks.some(function (t) { return t.status !== 'error'; })) { return ''; }
+        var saved = st.library.some(function (e) { return e.id === st.disc.id && !e.burned_at; });
+        return '<span class="muted small">' + (saved ? 'It’s saved in your library for later.' : 'Not burning it yet?') + '</span>' +
+          '<button class="btn-ghost btn-small" data-action="saveForLater">' + I.download + (saved ? 'Save changes' : 'Save for later') + '</button>' +
+          '<button class="btn-ghost btn-small" data-action="saveDiscCover">' + I.image + 'Save the cover</button>' +
+          '<button class="btn-ghost btn-small" data-action="printDiscInsert">' + I.printer + 'Print a case insert</button>';
+      },
       origin: function (st) {
         var o = st.disc.origin;
         if (!o) { return ''; }
