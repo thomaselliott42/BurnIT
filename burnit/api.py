@@ -117,6 +117,20 @@ class Api:
     def continue_burn(self) -> dict:
         return self._controller.continue_burn()
 
+    def set_copies(self, count: Any) -> dict:
+        """How many copies the next burn makes, 1 to 10."""
+        return self._controller.set_copies(_int(count))
+
+    def burn_more(self, count: Any) -> dict:
+        """From the Done screen: burn the same disc again, 1 to 10 more times."""
+        return self._controller.burn_more(_int(count))
+
+    def skip_copy(self) -> dict:
+        return self._controller.skip_copy()
+
+    def stop_copies(self) -> dict:
+        return self._controller.stop_copies()
+
     def erase_and_burn(self) -> dict:
         return self._controller.erase_and_burn()
 

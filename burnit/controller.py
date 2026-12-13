@@ -51,7 +51,8 @@ BURN_FAILED = "burn_failed"
 
 SPEED_FACTOR = {"max": 24, "24": 24, "16": 16, "8": 8}
 
-LASER_STEPS = ("erase", "burn", "finalise")  # burn steps where stopping would spoil the disc
+LASER_STEPS = ("erase", "burn", "finalise")
+MAX_COPIES = 10  # copies in one go  # burn steps where stopping would spoil the disc
 CLOSE_AGAIN_SECONDS = 10.0  # closing again this soon after the mid-burn warning closes anyway
 
 
@@ -224,6 +225,10 @@ class Controller:
         self._burn_log: BurnLog | None = None  # the latest burn's (see burnlog.py)
         self._speeds = DriveSpeeds(data_dir / "drive-speeds.json" if data_dir else None)
         self._burning_on: tuple[str, str] = ("", "")  # the drive's name and the disc's maker, for the speeds
+        self._copies = 1  # how many copies the next burn makes
+        self._run: dict | None = None  # the copies being burned (see _burn_copies)
+        self._disc_ready = threading.Event()  # the next copy's blank disc is in
+        self._chosen = threading.Event()  # after a failed copy: try again, skip it or stop
         self._notice: dict | None = None
         self._notice_ids = itertools.count(1)
         self._tools = engines.tools.status()
@@ -336,6 +341,9 @@ class Controller:
                 "done": self._done,
                 "failure": self._failure,
                 "drives": [dict(asdict(d), speed=self._speed_for(d)) for d in self._drives],
+                "copies": self._copies,
+                "run": {k: self._run[k] for k in ("copies", "copy", "burned", "waiting", "choosing")}
+                if self._run else None,
                 "library": library,
                 "settings": self._settings.to_dict(),
                 "tools": [dict(t) for t in self._tools],
@@ -771,7 +779,7 @@ class Controller:
             drive = self._drives[0] if self._drives else None
             if drive is None or drive.media != "used" or not drive.rewritable:
                 return refuse("Only a CD-RW can be wiped.")
-            result = self._begin(drive, erase=True)
+            result = self._disc_in(drive, erase=True)
         self._changed()
         return ok(step=result)
 
@@ -782,10 +790,62 @@ class Controller:
             name, maker = self._burning_on
             if speed in CHOICES["burn_speed"] and name:
                 self._speeds.choose(name, maker, speed, self._settings.get("burn_speed"))
-            self._failure = None
-            result = self._check_disc_and_begin()
+            run = self._run
+            if run and run.get("choosing"):  # a copy failed: try it again on the next blank disc
+                run["choice"] = "retry"
+                self._ask_for_next_disc()
+                self._chosen.set()
+                result = "no_disc"
+            else:
+                self._failure = None
+                result = self._check_disc_and_begin()
         self._changed()
         return ok(step=result)
+
+    def skip_copy(self) -> dict:
+        """A copy failed: leave it out and go on to the next one."""
+        with self._lock:
+            run = self._run
+            if self._phase != BURN_FAILED or not run or not run.get("choosing"):
+                return refuse("There’s no copy to skip.")
+            run["choice"] = "skip"
+            if run["copy"] < run["copies"]:
+                self._ask_for_next_disc()
+            self._chosen.set()
+        self._changed()
+        return ok()
+
+    def stop_copies(self) -> dict:
+        """Stop making copies: the ones burned so far are done."""
+        with self._lock:
+            run = self._run
+            if not run or not (run.get("choosing") or run.get("waiting")):
+                return refuse("No copies are waiting.")
+            run["stop"] = True
+            self._chosen.set()
+            self._disc_ready.set()
+        return ok()
+
+    def set_copies(self, count: int) -> dict:
+        """How many copies the next burn makes."""
+        if not 1 <= count <= MAX_COPIES:
+            return refuse(f"Make between 1 and {MAX_COPIES} copies.")
+        with self._lock:
+            if self._run is not None:
+                return refuse("Wait for these copies to finish first.")
+            self._copies = count
+        self._changed()
+        return ok()
+
+    def burn_more(self, count: int) -> dict:
+        """From the Done screen: burn this disc again, count more times."""
+        if not 1 <= count <= MAX_COPIES:
+            return refuse(f"Make between 1 and {MAX_COPIES} copies.")
+        with self._lock:
+            if self._phase != DONE or self._run is not None:
+                return refuse("There’s no finished disc to copy.")
+            self._phase, self._done, self._copies = IDLE, None, count
+        return self.start_burn()
 
     def set_drive_speed(self, speed: str) -> dict:
         """The person picked the speed for the burner (and the kind of disc in it)."""
@@ -809,8 +869,14 @@ class Controller:
         return ok()
 
     def dismiss(self) -> dict:
-        """Leave a result or problem screen and go back to editing the disc."""
+        """Leave a result or problem screen and go back to editing the disc. Leaving while copies
+        wait for the next disc (or for what to do about a failed one) stops them."""
         with self._lock:
+            run = self._run
+            if run and (run.get("waiting") or run.get("choosing")):
+                run.update(stop=True, quiet=True)
+                self._chosen.set()
+                self._disc_ready.set()
             if self._phase in (DONE, NO_DISC, DOWNLOAD_PROBLEMS, BURN_FAILED):
                 self._phase, self._done, self._failure = IDLE, None, None
         self._changed()
@@ -1241,18 +1307,15 @@ class Controller:
             self._phase = NO_DISC
             self._watch_for_disc()
             return "no_disc"
-        return self._begin(drive, erase=False)
+        return self._disc_in(drive)
 
     def _speed_for(self, drive) -> dict:
         """The speed this drive burns at, and why (see speeds.py)."""
         return self._speeds.advice(drive.name, drive.maker, self._settings.get("burn_speed"))
 
-    def _begin(self, drive, erase: bool) -> str:
-        self._phase = BURNING
-        self._burn_cancel.clear()
-        self._burning_on = (drive.name, drive.maker)
-        self._burn = {
-            "step": "erase" if erase else "download",
+    def _new_burn(self, drive, step: str) -> dict:
+        return {
+            "step": step,
             "drive": drive.id,
             "speed": self._speed_for(drive)["speed"],
             "written": 0.0,
@@ -1264,8 +1327,17 @@ class Controller:
             # the disc gets read back after burning (where the burning tool doesn't check it itself)
             "check": bool(self._settings.get("verify")) and not self._engines.burner.verifies_itself,
         }
+
+    def _begin(self, drive, erase: bool) -> str:
+        """Call with the lock held. Start a run: one or more copies of the disc."""
+        self._phase = BURNING
+        self._burn_cancel.clear()
+        self._burning_on = (drive.name, drive.maker)
+        self._burn = self._new_burn(drive, "erase" if erase else "download")
         self._burning_spans = []
-        self._burn_thread = self._background(self._run_burn, drive.id, self._skip_failed, erase)
+        self._run = {"copies": self._copies, "copy": 1, "burned": 0, "waiting": False, "choosing": False,
+                     "stop": False, "started": None}
+        self._burn_thread = self._background(self._run_burn, drive.id, self._skip_failed, erase, self._burn_thread)
         return "burning"
 
     def _watch_for_disc(self) -> None:
@@ -1288,7 +1360,7 @@ class Controller:
                         self._drives = drives
                         go = bool(drives) and drives[0].media == "blank" and self._settings.get("auto_start")
                         if go:
-                            self._begin(drives[0], erase=False)
+                            self._disc_in(drives[0])
                     if go or changed:
                         self._changed()
                     if go:
@@ -1319,33 +1391,26 @@ class Controller:
                        f"eject {'on' if s.get('eject') else 'off'}, even out volume {'on' if s.get('level_volume') else 'off'}")
         return burn_log
 
-    def _run_burn(self, drive_id: str, skip_failed: bool, erase: bool) -> None:
+    def _run_burn(self, drive_id: str, skip_failed: bool, erase: bool, previous: threading.Thread | None) -> None:
+        if previous is not None:
+            previous.join(60)  # it's tidying away its converted audio, in the same scratch folder
         cancel = self._burn_cancel
+        with self._lock:
+            run = self._run
         work: Path | None = None
         burn_log = self._start_log(drive_id)
         self._awake.start()  # the computer going to sleep mid-burn would ruin the disc
         try:
             # 0. Wipe a CD-RW first, if asked.
             if erase:
-                burn_log.step("Wiping the CD-RW")
-                try:
-                    self._engines.burner.erase(drive_id, lambda f: self._set_burn(percent=int(100 * f)), cancel,
-                                               log=burn_log.tool)
-                except Cancelled:
+                wiped = self._wipe(drive_id, burn_log, cancel, in_run=False)
+                if wiped[0] == "cancelled":
                     self._finish_cancel(ruined=False)
                     return
-                except EngineError as e:
-                    self._finish_failure(e)
+                if wiped[0] == "failed":
+                    self._finish_failure(wiped[1])
                     return
-                self._refresh_drives()
-                with self._lock:
-                    drive = self._drives[0] if self._drives else None
-                    if drive is None or drive.media != "blank":
-                        self._phase, self._burn = NO_DISC, None
-                        self._notice = {"id": next(self._notice_ids), "tone": "info",
-                                        "text": "The disc is wiped. Put it back in to burn."}
-                        self._watch_for_disc()
-                if self._phase != BURNING:
+                if wiped[0] == "reinsert":
                     self._changed()
                     return
                 self._set_burn(step="download", percent=0, erased=True)
@@ -1416,85 +1481,8 @@ class Controller:
                 self._finish_failure(e, before_burn=True)
                 return
 
-            # 4. Burn, at the speed that suits this drive.
-            with self._lock:
-                speed = self._burn["speed"]
-            burner = self._engines.burner
-            verify, eject = bool(self._settings.get("verify")), bool(self._settings.get("eject"))
-            check_after = verify and not burner.verifies_itself  # then the disc stays in until it's checked
-            burn_log.step(f"Burning at speed {speed}")
-            with self._lock:
-                total = self._burn["total"]
-                self._burn.update(step="burn", written=0.0, percent=0, started=time.monotonic(), speed=speed,
-                                  eta=total / SPEED_FACTOR.get(speed, 16), check=check_after)
-            self._changed()
-
-            def progress(fraction: float) -> None:
-                with self._lock:
-                    b = self._burn
-                    if b is None:
-                        return
-                    b["written"] = max(b["written"], min(float(fraction), 1.0) * b["total"])
-                    b["percent"] = int(100 * b["written"] / b["total"]) if b["total"] else 100
-                    elapsed = time.monotonic() - b["started"]
-                    remaining = b["total"] - b["written"]
-                    if b["written"] > 0.02 * b["total"] and elapsed > 0:
-                        b["eta"] = remaining * elapsed / b["written"]  # based on the real pace so far
-                    else:
-                        b["eta"] = remaining / SPEED_FACTOR.get(speed, 16)
-                self._changed()
-
-            try:
-                burner.burn(drive_id, items, mode, speed, verify, eject and not check_after, label, progress, cancel,
-                            log=burn_log.tool)
-            except Cancelled:
-                self._finish_cancel(ruined=True)
-                return
-            except EngineError as e:
-                self._finish_failure(e, after_burn=e.kind == "verify")  # a burner that checks as it burns
-                return
-            except Exception as e:
-                burn_log.write(traceback.format_exc().rstrip())
-                self._finish_failure(EngineError("burn", f"The burn stopped unexpectedly ({type(e).__name__})."))
-                return
-
-            # 5. Finalise (the burning tool has closed the disc by now: this is a moment to say so).
-            burn_log.step("Finishing")
-            self._set_burn(step="finalise", percent=100, written=self._burn["total"] if self._burn else 0)
-            time.sleep(0.6)
-
-            # 6. Check the disc reads back, where the burning tool didn't do that itself.
-            checked = verify and burner.verifies_itself
-            unchecked = ""
-            if check_after:
-                burn_log.step("Checking the disc")
-                self._set_burn(step="verify", percent=100, written=self._burn["total"] if self._burn else 0)
-                expected = [pcm_seconds(i.path) or capacity.track_length(i.duration, mode) for i in items] \
-                    if mode == "audio" else []
-                files = [(Path(i.path).name, Path(i.path).stat().st_size) for i in items] if mode == "mp3" else []
-                try:
-                    self._engines.reader.check(drive_id, expected, files, mode, cancel, log=burn_log.tool)
-                    checked = True
-                    burn_log.write("The disc reads back properly.")
-                except Cancelled:
-                    unchecked = "The check was stopped before it finished."
-                except EngineError as e:
-                    if e.kind == "verify":
-                        if eject:
-                            self._eject(drive_id)
-                        self._finish_failure(e, after_burn=True)
-                        return
-                    unchecked = e.message
-                except Exception:
-                    burn_log.write(traceback.format_exc().rstrip())
-                    unchecked = "Something went wrong while checking it."
-                if unchecked:
-                    burn_log.write(f"Not checked: {unchecked}")
-                if eject:
-                    self._eject(drive_id)
-
-            # 7. Save it to the library.
-            self._finish_done(speed, checked, unchecked)
+            # 4–6. Burn, check and eject each copy asked for, then save the disc to the library.
+            self._burn_copies(drive_id, items, mode, label, burn_log, cancel)
         except Exception as e:  # something unforeseen: never leave the window stuck on "burning"
             log.exception("the burn stopped unexpectedly")
             burn_log.write(traceback.format_exc().rstrip())
@@ -1508,6 +1496,249 @@ class Controller:
             self._awake.stop()
             if work is not None:
                 shutil.rmtree(work, ignore_errors=True)
+            with self._lock:
+                if self._run is run:  # a new run may have begun already (after a wiped disc came out)
+                    self._run, self._copies = None, 1
+                    if self._phase == NO_DISC and run.get("waiting"):  # stopped while asking for a disc
+                        self._phase = IDLE
+            self._changed()
+
+    def _burn_copies(self, drive_id: str, items: list[BurnItem], mode: str, label: str, burn_log: BurnLog,
+                     cancel: threading.Event) -> None:
+        """Burn the converted tracks onto as many discs as were asked for, one after another.
+
+        Between copies the disc comes out and the window asks for the next blank one (with
+        "Start as soon as a disc goes in" on, it carries straight on). A copy that fails asks
+        whether to try it again, skip it or stop. Cancelling drops the copies not yet started."""
+        with self._lock:
+            run = self._run
+            copies = run["copies"]
+            run.update(total=self._burn["total"], spans=list(self._burning_spans))
+        results: list[tuple[str, bool, str]] = []  # (speed, checked, why not checked) for each good copy
+        skipped, copy, ruined = 0, 1, None
+        while copy <= copies:
+            with self._lock:
+                run["copy"] = copy
+                wipe = run.pop("wipe", False)
+            if copies > 1:
+                burn_log.step(f"Copy {copy} of {copies}")
+            outcome = self._wipe(drive_id, burn_log, cancel, in_run=True) if wipe else ("wiped",)
+            if outcome[0] == "reinsert":  # wiped, but it came out: the window asks for it back
+                self._changed()
+                if not self._wait_for_disc():
+                    break
+                continue
+            if outcome[0] == "wiped":
+                outcome = self._burn_copy(drive_id, items, mode, label, burn_log, cancel, last=copy == copies)
+            if outcome[0] == "done":
+                speed = outcome[1]
+                self._speeds.worked(*self._burning_on, speed)  # this drive starts at this speed next time
+                results.append(outcome[1:])
+                copy += 1
+                with self._lock:
+                    run.update(burned=len(results), copy=min(copy, copies))
+                if copy <= copies:
+                    with self._lock:
+                        self._ask_for_next_disc()
+                    self._refresh_drives()  # the disc just burned isn't blank any more
+                    self._changed()
+                    if not self._wait_for_disc():
+                        break
+                continue
+            if outcome[0] == "cancelled":
+                ruined = outcome[1]
+                break
+            error, after_burn = outcome[1], outcome[2]
+            if copies == 1:
+                self._finish_failure(error, after_burn=after_burn)
+                return
+            # The window asks: try this copy again, skip it, or stop (see retry_burn, skip_copy, stop_copies).
+            with self._lock:
+                run.update(choosing=True, choice="")
+                self._chosen.clear()
+            self._finish_failure(error, after_burn=after_burn)
+            while not self._chosen.wait(0.5):
+                if self._closing.is_set():
+                    break
+            with self._lock:
+                run["choosing"] = False
+                choice = "" if run.get("stop") else run.get("choice", "")
+            burn_log.write(f"Chosen after copy {copy} failed: {choice or 'stop'}")
+            if choice == "skip":
+                skipped += 1
+                copy += 1
+                with self._lock:
+                    run["copy"] = min(copy, copies)
+            if choice not in ("retry", "skip") or copy > copies or not self._wait_for_disc():
+                break
+        self._finish_run(results, skipped, copies, ruined)
+
+    def _wipe(self, drive_id: str, burn_log: BurnLog, cancel: threading.Event, in_run: bool) -> tuple:
+        """Quick-erase the CD-RW in the drive. Returns ("wiped",) with it blank and in the drive,
+        ("reinsert",) when it came out (the window asks for it back), ("cancelled", False) or
+        ("failed", EngineError, False)."""
+        burn_log.step("Wiping the CD-RW")
+        try:
+            self._engines.burner.erase(drive_id, lambda f: self._set_burn(percent=int(100 * f)), cancel,
+                                       log=burn_log.tool)
+        except Cancelled:
+            return ("cancelled", False)
+        except EngineError as e:
+            return ("failed", e, False)
+        self._refresh_drives()
+        with self._lock:
+            drive = self._drives[0] if self._drives else None
+            if drive is not None and drive.media == "blank":
+                return ("wiped",)
+            self._notice = {"id": next(self._notice_ids), "tone": "info", "text": "The disc is wiped. Put it back in to burn."}
+            if in_run:
+                self._ask_for_next_disc()
+            else:
+                self._phase, self._burn = NO_DISC, None
+                self._watch_for_disc()
+        return ("reinsert",)
+
+    def _wait_for_disc(self) -> bool:
+        """Between copies, with the window asking for the next blank disc (_ask_for_next_disc):
+        wait for it. False if the copies were stopped."""
+        while not self._disc_ready.wait(0.5):
+            if self._closing.is_set():
+                return False
+        with self._lock:
+            return not self._run.get("stop")
+
+    def _ask_for_next_disc(self) -> None:
+        """Call with the lock held. The disc watcher, or "Disc's in", carries on (see _disc_in)."""
+        self._run["waiting"] = True
+        self._disc_ready.clear()
+        self._phase, self._burn, self._burning_spans, self._failure = NO_DISC, None, [], None
+        self._watch_for_disc()
+
+    def _disc_in(self, drive, erase: bool = False) -> str:
+        """Call with the lock held. A blank disc (or a CD-RW to wipe) is in: start burning onto it,
+        or carry on with the next copy if a run of copies is waiting for one."""
+        run = self._run
+        if run is None or not run.get("waiting"):
+            return self._begin(drive, erase=erase)
+        run.update(waiting=False, wipe=erase)
+        self._phase = BURNING
+        self._burn_cancel.clear()
+        self._burning_on = (drive.name, drive.maker)
+        self._burn = self._new_burn(drive, "erase" if erase else "burn")
+        self._burn["total"] = run["total"]
+        self._burning_spans = list(run["spans"])
+        self._disc_ready.set()
+        return "burning"
+
+    def _burn_copy(self, drive_id: str, items: list[BurnItem], mode: str, label: str, burn_log: BurnLog,
+                   cancel: threading.Event, last: bool) -> tuple:
+        """Burn one disc, then check it if asked. Returns ("done", speed, checked, why not checked),
+        ("cancelled", whether the disc is ruined) or ("failed", EngineError, whether it burned but
+        didn't read back)."""
+        with self._lock:
+            speed = self._burn["speed"]
+        burner = self._engines.burner
+        verify = bool(self._settings.get("verify"))
+        eject = bool(self._settings.get("eject")) or not last  # between copies it always comes out
+        check_after = verify and not burner.verifies_itself  # then the disc stays in until it's checked
+        burn_log.step(f"Burning at speed {speed}")
+        with self._lock:
+            total = self._burn["total"]
+            self._burn.update(step="burn", written=0.0, percent=0, started=time.monotonic(), speed=speed,
+                              eta=total / SPEED_FACTOR.get(speed, 16), check=check_after)
+            if self._run and self._run.get("started") is None:
+                self._run["started"] = self._burn["started"]
+        self._changed()
+
+        def progress(fraction: float) -> None:
+            with self._lock:
+                b = self._burn
+                if b is None:
+                    return
+                b["written"] = max(b["written"], min(float(fraction), 1.0) * b["total"])
+                b["percent"] = int(100 * b["written"] / b["total"]) if b["total"] else 100
+                elapsed = time.monotonic() - b["started"]
+                remaining = b["total"] - b["written"]
+                if b["written"] > 0.02 * b["total"] and elapsed > 0:
+                    b["eta"] = remaining * elapsed / b["written"]  # based on the real pace so far
+                else:
+                    b["eta"] = remaining / SPEED_FACTOR.get(speed, 16)
+            self._changed()
+
+        try:
+            burner.burn(drive_id, items, mode, speed, verify, eject and not check_after, label, progress, cancel,
+                        log=burn_log.tool)
+        except Cancelled:
+            return ("cancelled", True)
+        except EngineError as e:
+            return ("failed", e, e.kind == "verify")  # verify: a burner that checks as it burns
+        except Exception as e:
+            burn_log.write(traceback.format_exc().rstrip())
+            return ("failed", EngineError("burn", f"The burn stopped unexpectedly ({type(e).__name__})."), False)
+
+        # Finalise (the burning tool has closed the disc by now: this is a moment to say so).
+        burn_log.step("Finishing")
+        self._set_burn(step="finalise", percent=100, written=self._burn["total"] if self._burn else 0)
+        time.sleep(0.6)
+
+        # Check the disc reads back, where the burning tool didn't do that itself.
+        checked = verify and burner.verifies_itself
+        unchecked = ""
+        if check_after:
+            burn_log.step("Checking the disc")
+            self._set_burn(step="verify", percent=100, written=self._burn["total"] if self._burn else 0)
+            expected = [pcm_seconds(i.path) or capacity.track_length(i.duration, mode) for i in items] \
+                if mode == "audio" else []
+            files = [(Path(i.path).name, Path(i.path).stat().st_size) for i in items] if mode == "mp3" else []
+            try:
+                self._engines.reader.check(drive_id, expected, files, mode, cancel, log=burn_log.tool)
+                checked = True
+                burn_log.write("The disc reads back properly.")
+            except Cancelled:
+                unchecked = "The check was stopped before it finished."
+            except EngineError as e:
+                if e.kind == "verify":
+                    if eject:
+                        self._eject(drive_id)
+                    return ("failed", e, True)
+                unchecked = e.message
+            except Exception:
+                burn_log.write(traceback.format_exc().rstrip())
+                unchecked = "Something went wrong while checking it."
+            if unchecked:
+                burn_log.write(f"Not checked: {unchecked}")
+            if eject:
+                self._eject(drive_id)
+        return ("done", speed, checked, unchecked)
+
+    def _finish_run(self, results: list[tuple[str, bool, str]], skipped: int, copies: int,
+                    ruined: bool | None) -> None:
+        """The run of copies is over: show what was burned (or, with nothing burned, go back)."""
+        with self._lock:
+            quiet = bool(self._run and self._run.get("quiet"))
+        if not results:
+            if ruined is not None:
+                self._finish_cancel(ruined)
+                return
+            self._note("== Stopped: no copies were burned")
+            with self._lock:
+                if self._phase in (BURNING, NO_DISC, BURN_FAILED):
+                    self._phase = IDLE
+                self._burn, self._failure, self._burning_spans = None, None, []
+                self._notice = {"id": next(self._notice_ids), "tone": "info", "text": "Stopped. No copies were burned."}
+            self._refresh_drives()
+            self._changed()
+            return
+        speed = results[-1][0]
+        checked = all(r[1] for r in results)
+        unchecked = next((r[2] for r in results if r[2]), "")
+        stopped = len(results) + skipped < copies
+        if stopped:
+            self._note(f"== Stopped after {len(results)} of {copies} copies")
+        self._finish_done(speed, checked, unchecked, copies=len(results), wanted=copies, skipped=skipped,
+                          quiet=quiet)
+        if ruined:
+            self._notify("Stopped. The disc in the drive can’t be used now, so grab a fresh one next time.")
 
     def _convert(self, tracks: list[Track], mode: str, label: str, work: Path, cancel) -> list[BurnItem]:
         fmt = self._engines.burner.audio_format
@@ -1578,17 +1809,21 @@ class Controller:
             log.exception("couldn't eject the disc")
             self._note(traceback.format_exc().rstrip())
 
-    def _finish_done(self, speed: str, checked: bool = False, unchecked: str = "") -> None:
-        self._note("== Done")
-        self._speeds.worked(*self._burning_on, speed)  # this drive starts at this speed next time
+    def _finish_done(self, speed: str, checked: bool = False, unchecked: str = "", copies: int = 1, wanted: int = 1,
+                     skipped: int = 0, quiet: bool = False) -> None:
+        """Save the disc to the library and show it. quiet: the run of copies was left (dismissed)
+        part way, so it's saved but the window stays where the person went."""
+        self._note("== Done" + (f": {copies} of {wanted} copies" if wanted > 1 else ""))
         with self._lock:
             written = [t for t in self._disc.tracks if t.id in set(self._burning_ids)]
             tracks = [{"url": t.url, "title": t.title, "artist": t.artist, "duration": t.duration,
                        "color": t.color, "key": t.key, "source": t.source, **({"path": t.path} if t.path else {})}
                       for t in written]
             name, mode = self._disc.name, self._disc.mode
-            total = self._burn["total"] if self._burn else 0.0
-            took = time.monotonic() - (self._burn or {}).get("started", time.monotonic())
+            run = self._run or {}
+            total = run.get("total") or (self._burn["total"] if self._burn else 0.0)
+            started = run.get("started") or (self._burn or {}).get("started") or time.monotonic()
+            took = time.monotonic() - started
         try:
             entry_id, saved = self._library.add(name, mode, tracks, total)["id"], True
         except Exception:  # a full disk, say: the CD is fine, so say so and keep the audio for another go
@@ -1619,9 +1854,16 @@ class Controller:
                 "colors": [t["color"] for t in tracks[:4]],
                 "checked": checked,  # the disc was read back after burning, and it was fine
                 "unchecked": unchecked,  # why it wasn't, when the setting asked for it
+                "copies": copies, "wanted": wanted, "skipped": skipped,
             }
-            self._phase, self._burn = DONE, None
-            self._burning_spans = []
+            self._failure = None
+            if quiet:
+                self._done = None
+                self._notice = {"id": next(self._notice_ids), "tone": "info",
+                                "text": f"Stopped after {copies} of {wanted} copies. It’s saved in your library."}
+            else:
+                self._phase = DONE
+            self._burn, self._burning_spans = None, []
         self._refresh_drives()
         self._changed()
 
@@ -1669,6 +1911,8 @@ class Controller:
                 "message": error.message,
                 "before_burn": before_burn,
                 "after_burn": after_burn,
+                "copy": (self._run or {}).get("copy", 1),
+                "copies": (self._run or {}).get("copies", 1),
             }
             self._phase, self._burn = BURN_FAILED, None
             self._burning_spans = []

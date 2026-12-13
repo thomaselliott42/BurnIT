@@ -33,6 +33,7 @@
     var s = {
       phase: 'setup', burn: null, done: null, failure: null, notice: null, setupComplete: false, toolsBusy: false,
       media: 'used', inserted: false, burning: [], spans: [], skipFailed: false, attempts: {}, reading: false, lastBurn: null,
+      copies: 1, run: null,  // how many copies the next burn makes; the copies being burned
       tools: [
         { id: 'yt-dlp', name: 'yt-dlp', purpose: 'Downloads the audio from YouTube links', status: 'waiting', progress: 0, version: '', note: '' },
         { id: 'deno', name: 'Deno', purpose: 'Solves YouTube’s JavaScript checks for yt-dlp', status: 'waiting', progress: 0, version: '', note: '' },
@@ -236,6 +237,7 @@
           })
         },
         capacity: lay.summary, burn: s.burn ? Object.assign({}, s.burn, current()) : null, done: s.done, failure: s.failure, drives: drives(),
+        copies: s.copies, run: s.run ? { copies: s.run.copies, copy: s.run.copy, burned: s.run.burned, waiting: s.run.waiting, choosing: s.run.choosing } : null,
         library: library.map(function (e) {
           return { id: e.id, name: e.name, mode: e.mode, burned_at: e.burned_at, total: e.total, count: e.tracks.length,
                    colors: e.tracks.slice(0, 4).map(function (t) { return t.color; }),
@@ -347,13 +349,49 @@
     function checkDiscAndBegin() {
       var drive = drives()[0];
       if (drive.media !== 'blank') { s.phase = 'no_disc'; return 'no_disc'; }
+      var resume = s.run && s.run.waiting;  // the next copy's blank disc
       s.phase = 'burning';
       s.burnMaker = drive.maker;
-      s.burn = { step: 'download', drive: drive.id, speed: drive.speed.speed, written: 0, total: 0, percent: 0, converted: 0, eta: null, started: null,
-                 check: !!settings.verify };
+      s.burn = { step: resume ? 'burn' : 'download', drive: drive.id, speed: drive.speed.speed, written: 0, total: resume ? s.run.total : 0,
+                 percent: 0, converted: 0, eta: null, started: null, check: !!settings.verify };
+      if (resume) {
+        s.run.waiting = false; s.spans = s.run.spans.slice(); stopBurn = s.run.stop;
+        s.run.next();
+        return 'burning';
+      }
       s.spans = [];
+      // A run: one or more copies, as controller.py's _burn_copies makes them.
+      s.run = { copies: s.copies, copy: 1, burned: 0, skipped: 0, waiting: false, choosing: false, results: [], started: null };
       runBurn();
       return 'burning';
+    }
+
+    /* Between copies: ask for the next blank disc (continue_burn carries on). */
+    function askForDisc() {
+      s.run.waiting = true; s.run.choosing = false;
+      s.phase = 'no_disc'; s.burn = null; s.spans = []; s.failure = null;
+    }
+
+    /* The run is over: show what was burned. quiet: it was left part way, so just say so. */
+    function finishRun(ruined, quiet) {
+      var r = s.run, results = r.results;
+      s.run = null; s.copies = 1; stopBurn = null; s.burn = null; s.spans = []; s.failure = null;
+      if (!results.length) { s.phase = 'idle'; notify('Stopped. No copies were burned.'); return; }
+      var written = s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; });
+      var tracks = written.map(function (t) {
+        return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
+      });
+      var entry = { id: 'mock' + Date.now(), name: s.disc.name, mode: s.disc.mode, burned_at: new Date().toISOString(), total: r.total, tracks: tracks };
+      library.unshift(entry);
+      s.lastBurn = tracks;
+      var unchecked = results.map(function (x) { return x.unchecked; }).filter(Boolean)[0] || '';
+      s.done = { id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: r.total, took: (Date.now() - r.started) / 1000,
+                 speed: results[results.length - 1].speed, tracks: tracks, colors: tracks.slice(0, 4).map(function (t) { return t.color; }),
+                 checked: results.every(function (x) { return x.checked; }), unchecked: unchecked,
+                 copies: results.length, wanted: r.copies, skipped: r.skipped };
+      if (quiet) { s.done = null; notify('Stopped after ' + results.length + ' of ' + r.copies + ' copies. It’s saved in your library.'); return; }
+      s.phase = 'done';
+      if (ruined) { notify('Stopped. The disc in the drive can’t be used now, so grab a fresh one next time.'); } else { emit(); }
     }
 
     function runBurn() {
@@ -367,9 +405,12 @@
         var ruined = s.burn && s.burn.step === 'burn';
         clearAll();
         if (ruined) { usedUp(); }
+        if (s.run && s.run.results.length) { finishRun(ruined); return; }  // the copies not started are dropped
+        s.run = null; s.copies = 1;
         s.phase = 'idle'; s.burn = null; s.spans = [];
         notify(ruined ? 'Burn stopped. That CD-R can’t be used now, so grab a fresh one.' : 'Burn cancelled. The disc wasn’t touched.');
       };
+      s.run.stop = stopBurn;
 
       queueSaved();
       var wait = every(function () {
@@ -387,13 +428,18 @@
         var n = 0;
         var conv = every(function () {
           n += 1; s.burn.converted = Math.min(ready.length, n); s.burn.percent = Math.round(100 * s.burn.converted / ready.length); emit();
-          if (n >= ready.length) { clearInterval(conv); later(write, 200); }
+          if (n >= ready.length) {  // converted once, for every copy
+            clearInterval(conv);
+            s.run.total = s.burn.total; s.run.spans = s.spans.slice(); s.run.next = write;
+            later(write, 200);
+          }
         }, 120);
       }, 250);
 
       function write() {
         var total = s.burn.total;
         Object.assign(s.burn, { step: 'burn', written: 0, percent: 0, started: Date.now(), eta: total / speedFactor() });
+        if (!s.run.started) { s.run.started = s.burn.started; }
         emit();
         var step = 0, steps = 220;
         var t = every(function () {
@@ -423,22 +469,16 @@
         }, 1800);
       }
 
+      /* One copy is done: on to the next blank disc, or the Done screen. */
       function finish(unchecked) {
-        var b = s.burn, written = s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; });
-        var tracks = written.map(function (t) {
-          return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
-        });
-        var entry = { id: 'mock' + Date.now(), name: s.disc.name, mode: s.disc.mode, burned_at: new Date().toISOString(), total: b.total, tracks: tracks };
-        library.unshift(entry);
-        s.lastBurn = tracks;
-        s.done = { id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: b.total, took: (Date.now() - b.started) / 1000,
-                   speed: b.speed, tracks: tracks, colors: tracks.slice(0, 4).map(function (t) { return t.color; }),
-                   checked: b.check && !unchecked, unchecked: unchecked };
+        var b = s.burn, r = s.run;
         burnLog(['   | Fixating...', '   | (it ended with exit code 0)'].concat(
           b.check ? ['== Checking the disc', unchecked ? 'Not checked: ' + unchecked : 'The disc reads back properly.'] : [], ['== Done']));
         speedWorked(s.burnMaker, b.speed);  // this drive starts at this speed next time
-        s.phase = 'done'; s.burn = null; s.spans = []; stopBurn = null;
-        emit();
+        r.results.push({ speed: b.speed, checked: b.check && !unchecked, unchecked: unchecked });
+        r.burned = r.results.length;
+        if (r.copy < r.copies) { r.copy += 1; usedUp(); askForDisc(); emit(); return; }
+        finishRun();
       }
     }
 
@@ -469,8 +509,10 @@
       for (var i = 0; i < s.spans.length; i++) { if (written < s.spans[i].end) { number = i + 1; break; } }
       if (b.speed) { speedFailed(s.burnMaker, b.speed); }  // next time it starts a step slower
       s.failure = { percent: b.total ? Math.floor(100 * written / b.total) : 0, track_number: number, written: written, total: b.total || 0,
-                    speed: b.speed, drive: b.drive, message: message, before_burn: false, after_burn: !!afterBurn };
+                    speed: b.speed, drive: b.drive, message: message, before_burn: false, after_burn: !!afterBurn,
+                    copy: s.run ? s.run.copy : 1, copies: s.run ? s.run.copies : 1 };
       s.phase = 'burn_failed'; s.burn = null; s.spans = []; stopBurn = null;
+      if (s.run && s.run.copies > 1) { s.run.choosing = true; } else { s.run = null; s.copies = 1; }  // try again, skip it or stop
       emit();
     }
 
@@ -700,10 +742,36 @@
       retry_burn: function (speed) {
         if (s.phase !== 'burn_failed') { return refuse('There’s no failed burn to retry.'); }
         if (CHOICES.burn_speed.indexOf(speed) >= 0) { chooseSpeed(s.burnMaker, speed); }
+        if (s.run && s.run.choosing) { askForDisc(); emit(); return ok({ step: 'no_disc' }); }  // this copy, on a new disc
         s.failure = null;
         var step = checkDiscAndBegin();
         emit();
         return ok({ step: step });
+      },
+      skip_copy: function () {
+        if (s.phase !== 'burn_failed' || !s.run || !s.run.choosing) { return refuse('There’s no copy to skip.'); }
+        s.run.skipped += 1;
+        if (s.run.copy < s.run.copies) { s.run.copy += 1; askForDisc(); emit(); } else { finishRun(); }
+        return ok();
+      },
+      stop_copies: function () {
+        if (!s.run || !(s.run.choosing || s.run.waiting)) { return refuse('No copies are waiting.'); }
+        finishRun();
+        return ok();
+      },
+      set_copies: function (count) {
+        count = Number(count);
+        if (!(count >= 1 && count <= 10 && Math.floor(count) === count)) { return refuse('Make between 1 and 10 copies.'); }
+        if (s.run) { return refuse('Wait for these copies to finish first.'); }
+        s.copies = count; emit();
+        return ok();
+      },
+      burn_more: function (count) {
+        count = Number(count);
+        if (!(count >= 1 && count <= 10 && Math.floor(count) === count)) { return refuse('Make between 1 and 10 copies.'); }
+        if (s.phase !== 'done' || s.run) { return refuse('There’s no finished disc to copy.'); }
+        s.phase = 'idle'; s.done = null; s.copies = count;
+        return api.start_burn(false);
       },
       burn_log: function () {
         return s.burnLog ? ok({ text: s.burnLog }) : refuse('There’s no burn to show details of yet.');
@@ -721,6 +789,7 @@
         return ok();
       },
       dismiss: function () {
+        if (s.run && (s.run.waiting || s.run.choosing)) { finishRun(false, true); }  // leaving stops the copies
         if (['done', 'no_disc', 'download_problems', 'burn_failed'].indexOf(s.phase) >= 0) { s.phase = 'idle'; s.done = null; s.failure = null; }
         emit();
         return ok();

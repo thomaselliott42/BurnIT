@@ -530,7 +530,9 @@
     },
     keepSpeed: function () { ui.changingSpeed = false; render(); },
     backToTracks: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
-    anotherCopy: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
+    burnMore: function (el) { ui.screen = 'burn'; return send('burn_more', [Number(el.getAttribute('data-count'))]); },
+    skipCopy: function () { return send('skip_copy'); },
+    stopCopies: function () { return send('stop_copies'); },
     finish: function () { ui.screen = 'library'; return send('new_disc').then(render); },
     newDisc: function () { B.listen.stop(); ui.screen = 'burn'; return send('new_disc').then(render); },
     finishSetup: function () { ui.screen = 'library'; return send('finish_setup').then(render); },
@@ -606,6 +608,7 @@
     var input = el.getAttribute('data-input');
     if (input === 'rename') { send('rename_disc', [el.value]); }
     if (input === 'retrySpeed') { ui.retrySpeed = el.value; B.sound.play('tick'); }
+    if (input === 'copies') { B.sound.play('tick'); send('set_copies', [Number(el.value)]); }
     if (input === 'driveSpeed') {
       ui.changingSpeed = false;
       B.sound.play('tick');

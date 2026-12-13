@@ -19,3 +19,9 @@
   **Change** picks another. On Linux, where `wodim` says who made the blank disc, speeds are
   also kept for each maker's discs. The speed in Settings is where a new drive starts. The
   record is `drive-speeds.json` in BurnIT's data folder.
+- **Several copies in a row.** Pick how many copies (1 to 10) next to the Burn button, or
+  **Burn another copy** (or 2, 3 or 5 more) on the Done screen. The music is converted once
+  for all of them. After each copy the disc comes out and BurnIT asks for the next blank one;
+  with *Start as soon as a disc goes in* on, it carries straight on. The Burning screen says
+  which copy it's on. If a copy fails, you choose whether to try it again, skip it or stop, and
+  cancelling stops the copies that haven't started. The computer stays awake for the whole run.

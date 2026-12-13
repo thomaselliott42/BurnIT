@@ -471,6 +471,150 @@ def test_the_burner_list_can_change_a_drives_speed(tmp_path):
     assert "Speed for this drive and these discs: 24 (chosen for this drive)" in c.burn_log()["text"]
 
 
+class CountingAwake:
+    def __init__(self):
+        self.starts = self.stops = 0
+
+    def start(self):
+        self.starts += 1
+
+    def stop(self):
+        self.stops += 1
+
+
+def waiting_for_copy(n):
+    return lambda s: s["phase"] == "no_disc" and s["run"] and s["run"]["waiting"] and s["run"]["copy"] == n
+
+
+def scripted_burns(c, script):
+    """Each burn() call does the next thing in script: "ok", "fail", or "hold" (wait to be cancelled)."""
+    calls, original = [], c._engines.burner.burn
+
+    def burn(drive_id, items, mode, speed, verify, eject, label, progress, cancel, log=None):
+        what = script[len(calls)] if len(calls) < len(script) else "ok"
+        calls.append({"eject": eject, "speed": speed, "items": items})
+        if what == "fail":
+            raise EngineError("burn", "The drive reported a write error and stopped.")
+        if what == "hold":
+            progress(0.3)
+            cancel.wait(20)
+            raise Cancelled()
+        return original(drive_id, items, mode, speed, verify, eject, label, progress, cancel, log=log)
+
+    c._engines.burner.burn = burn
+    return calls
+
+
+def test_several_copies_convert_once_and_ask_for_each_blank_disc(tmp_path):
+    c, _, lib = make(tmp_path, auto_start=False, verify=False, eject=False)
+    c._awake = awake = CountingAwake()
+    converts = []
+    convert = c._convert
+    c._convert = lambda *a, **k: converts.append(1) or convert(*a, **k)
+    burns = scripted_burns(c, [])
+    assert Api(c).set_copies(0)["message"] == "Make between 1 and 10 copies."
+    assert Api(c).set_copies("3")["ok"] and c.snapshot()["copies"] == 3
+    burn_two(c)
+    snap = wait_for(c, waiting_for_copy(2))
+    assert snap["run"] == {"copies": 3, "copy": 2, "burned": 1, "waiting": True, "choosing": False}
+    assert Api(c).set_copies(5)["message"] == "Wait for these copies to finish first."
+    c.continue_burn()  # the next blank disc
+    wait_for(c, waiting_for_copy(3))
+    c.continue_burn()
+    snap = wait_for(c, done)
+    assert (snap["done"]["copies"], snap["done"]["wanted"], snap["done"]["skipped"]) == (3, 3, 0)
+    assert len(converts) == 1 and len(burns) == 3
+    assert [b["items"] for b in burns[1:]] == [burns[0]["items"]] * 2  # the same converted audio
+    assert [b["eject"] for b in burns] == [True, True, False]  # out between copies; the last as set
+    snap = wait_for(c, lambda s: s["run"] is None)  # the run tidies up just after
+    assert (awake.starts, awake.stops) == (1, 1)  # awake for the whole run
+    assert len(lib.summaries()) == 1 and snap["copies"] == 1
+    text = c.burn_log()["text"]
+    assert "== Copy 1 of 3" in text and "== Copy 3 of 3" in text and "== Done: 3 of 3 copies" in text
+
+
+def test_with_auto_start_the_next_copy_starts_when_a_blank_disc_goes_in(tmp_path):
+    c, _, _ = make(tmp_path, auto_start=True)
+    c.set_copies(2)
+    burn_two(c)
+    wait_for(c, waiting_for_copy(2))
+    c._engines.burner.close_tray("D:")  # someone puts in a blank disc; the watcher notices
+    snap = wait_for(c, done, timeout=20)
+    assert snap["done"]["copies"] == 2
+
+
+def test_cancelling_stops_the_copies_not_yet_started(tmp_path):
+    c, _, lib = make(tmp_path, auto_start=False)
+    scripted_burns(c, ["ok", "hold"])
+    c.set_copies(3)
+    burn_two(c)
+    wait_for(c, waiting_for_copy(2))
+    c.continue_burn()
+    wait_for(c, lambda s: s["burn"] and s["burn"]["step"] == "burn" and s["burn"]["written"] > 0)
+    assert c.cancel_burn()["ok"]
+    snap = wait_for(c, done)
+    assert (snap["done"]["copies"], snap["done"]["wanted"]) == (1, 3)
+    assert "can’t be used" in snap["notice"]["text"]
+    assert len(lib.summaries()) == 1
+
+
+def test_a_failed_copy_can_be_tried_again_or_skipped(tmp_path):
+    c, _, _ = make(tmp_path, auto_start=False, verify=False)
+    burns = scripted_burns(c, ["ok", "fail", "ok", "fail"])
+    c.set_copies(3)
+    burn_two(c)
+    wait_for(c, waiting_for_copy(2))
+    c.continue_burn()
+    snap = wait_for(c, lambda s: s["phase"] == "burn_failed")
+    assert snap["run"]["choosing"] and (snap["failure"]["copy"], snap["failure"]["copies"]) == (2, 3)
+    assert Api(c).retry_burn("8")["step"] == "no_disc"
+    wait_for(c, waiting_for_copy(2))
+    c.continue_burn()
+    wait_for(c, waiting_for_copy(3))
+    assert burns[2]["speed"] == "8"
+    c.continue_burn()
+    wait_for(c, lambda s: s["phase"] == "burn_failed" and s["run"]["copy"] == 3)
+    assert Api(c).skip_copy()["ok"]  # the last one: nothing left to burn
+    snap = wait_for(c, done)
+    assert (snap["done"]["copies"], snap["done"]["wanted"], snap["done"]["skipped"]) == (2, 3, 1)
+    assert len(burns) == 4
+
+
+def test_stopping_after_a_failed_copy_or_leaving_the_disc_screen(tmp_path):
+    c, _, lib = make(tmp_path, auto_start=False)
+    scripted_burns(c, ["fail"])
+    c.set_copies(2)
+    burn_two(c)
+    wait_for(c, lambda s: s["phase"] == "burn_failed" and s["run"] and s["run"]["choosing"])
+    assert Api(c).stop_copies()["ok"]
+    snap = wait_for(c, lambda s: s["phase"] == "idle" and s["run"] is None)
+    assert snap["notice"]["text"] == "Stopped. No copies were burned." and lib.is_empty()
+
+    c.set_copies(3)
+    c.start_burn()  # the failed disc is still in
+    c.continue_burn()
+    wait_for(c, waiting_for_copy(2))
+    assert c.dismiss()["ok"]  # back to the tracks: the copies stop, and the one burned is kept
+    snap = wait_for(c, lambda s: s["run"] is None)
+    assert snap["phase"] == "idle" and snap["notice"]["text"].startswith("Stopped after 1 of 3 copies")
+    assert len(lib.summaries()) == 1
+    assert not Api(c).skip_copy()["ok"] and not Api(c).stop_copies()["ok"]
+
+
+def test_the_done_screen_can_burn_more(tmp_path):
+    c, _, lib = make(tmp_path, auto_start=False)
+    burn_two(c)
+    wait_for(c, done)
+    assert Api(c).burn_more(11)["message"] == "Make between 1 and 10 copies."
+    assert Api(c).burn_more(2) == {"ok": True, "step": "no_disc"}  # the disc just burned is still in
+    assert c.snapshot()["copies"] == 2
+    c.continue_burn()
+    wait_for(c, waiting_for_copy(2))
+    c.continue_burn()
+    snap = wait_for(c, done)
+    assert snap["done"]["copies"] == 2 and len(lib.summaries()) == 2
+
+
 def test_cancelling_a_burn_goes_back_to_editing(tmp_path):
     c, _, lib = make(tmp_path)
     c.add_link(YT + "one")
