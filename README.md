@@ -41,3 +41,9 @@
   2-second gaps). Accents outside Latin-1 are dropped, as CD-Text can't hold them, and names
   are shortened alike if they wouldn't all fit. The Mac's `drutil` and Windows' IMAPI2 can't
   write CD-Text, so there the switch says so and stays off.
+- **Burn on two burners at once.** The Burner list on the Burn screen now picks which burner to
+  use, and with two or more connected it offers *Every burner at once*. Then copies burn side by
+  side, a disc in each burner: BurnIT waits for a blank disc in each one it needs (or press
+  **Disc's in** to go with what's there). The Burning screen follows the slowest and lists each
+  burner's progress. Each burner keeps its own speed, and if one fails, you choose what to do
+  about its copy while the others' copies count.

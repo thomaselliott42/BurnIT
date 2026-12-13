@@ -91,7 +91,19 @@
      track has made-up audio. */
   function audible(st, t) { return t.status === 'ready' && (t.has_audio || !st.media); }
 
-  function drive(st) { return st.drives[0] || null; }
+  /* The burner picked on the Burn screen (the first, burning on every burner at once). */
+  function drive(st) {
+    return st.drives.filter(function (d) { return d.id === st.drive_choice; })[0] || st.drives[0] || null;
+  }
+  function everyBurner(st) { return st.drive_choice === 'all' && st.drives.length > 1; }
+
+  /* "copy 3", or "copies 3–4" when a round burns several side by side. */
+  function copyWord(r, from, many) {
+    from = from || r.copy;
+    many = Math.max(1, Math.min(many || r.round || 1, r.copies - from + 1));
+    return many > 1 ? 'copies ' + from + '–' + (from + many - 1) : 'copy ' + from;
+  }
+  function capital(text) { return text.charAt(0).toUpperCase() + text.slice(1); }
 
   /* Ways to keep the music without burning it. A disc image is audio only: an MP3 CD's files are the folder. */
   function saveButtons(st) {
@@ -256,7 +268,7 @@
             '<p class="muted small">Playlist links work too, and every video becomes a track. Songs already on this computer work too: click Add files, or drop them (or a whole folder) onto this window. You can also press <span data-bind="pasteKey">Ctrl+V</span> anywhere to paste a link. Once a song is ready, click its number to listen.</p>' +
             '<ul class="tracks" data-region="tracks"></ul>' +
             '<div class="burn-bar">' +
-              '<div class="field"><label class="label" for="drive">Burner</label><select id="drive" class="select" data-region="drives"></select></div>' +
+              '<div class="field"><label class="label" for="drive">Burner</label><select id="drive" class="select" data-input="drive" data-region="drives"></select></div>' +
               '<div class="field copies"><label class="label" for="copies">Copies</label><select id="copies" class="select" data-input="copies" data-region="copyOptions"></select></div>' +
               '<button class="btn display" data-action="burn" data-bind="burnBtn">' + I.disc + '<span data-bind="burnLabel"></span></button>' +
               '<div class="drive-speed" data-region="driveSpeed"></div>' +
@@ -312,6 +324,9 @@
       },
       driveSpeed: function (st, ui) {
         var d = drive(st);
+        if (everyBurner(st)) {
+          return '<span class="muted small">Copies burn ' + st.drives.length + ' at a time, a disc in each burner. Each burner keeps its own speed.</span>';
+        }
         if (!d || !d.speed) { return ''; }
         if (!ui.changingSpeed) {
           return '<span class="muted small">' + esc(speedNote(d)) + '.</span>' +
@@ -325,9 +340,11 @@
       },
       drives: function (st) {
         if (!st.drives.length) { return '<option>No CD burner found</option>'; }
+        var pick = everyBurner(st) ? 'all' : (drive(st) || {}).id;
         return st.drives.map(function (d) {
-          return '<option value="' + esc(d.id) + '">' + esc(d.name + ' · ' + (MEDIA[d.media] || d.media)) + '</option>';
-        }).join('');
+          return '<option value="' + esc(d.id) + '"' + (d.id === pick ? ' selected' : '') + '>' + esc(d.name + ' · ' + (MEDIA[d.media] || d.media)) + '</option>';
+        }).join('') + (st.drives.length > 1
+          ? '<option value="all"' + (pick === 'all' ? ' selected' : '') + '>Every burner at once (' + st.drives.length + ')</option>' : '');
       }
     }
   };
@@ -366,6 +383,7 @@
             '<div class="readout"><div><span class="big-num" data-bind="pct"></span><span class="muted small" data-bind="eta"></span></div>' +
               '<span class="chip big info" data-bind="written"></span></div>' +
             '<div class="progress" role="progressbar" aria-label="Burn progress" aria-valuemin="0" aria-valuemax="100" data-bind="bar"><span data-bind="barFill"></span></div>' +
+            '<p class="muted small" data-bind="burners"></p>' +
             '<div class="burn-bar" style="align-items:center;justify-content:space-between">' +
               '<label class="check"><input type="checkbox" data-setting="eject" data-bind="set_eject">Eject when done</label>' +
               '<label class="check"><input type="checkbox" data-setting="burn_preview" data-bind="set_burn_preview">Play each song</label>' +
@@ -382,7 +400,14 @@
       headline: function (st) { return { text: burnInfo(st).headline }; },
       copyOf: function (st) {
         var r = st.run;
-        return { hidden: !r || r.copies < 2, text: r ? 'Copy ' + r.copy + ' of ' + r.copies : '' };
+        return { hidden: !r || r.copies < 2, text: r ? capital(copyWord(r)) + ' of ' + r.copies : '' };
+      },
+      burners: function (st) {
+        var list = (st.burn && st.burn.burners) || [];
+        var word = { burn: null, finalise: 'finishing', verify: 'checking', done: 'done' };
+        return { hidden: list.length < 2, text: list.map(function (x) {
+          return x.drive + ' ' + (word[x.step] || x.percent + '%');
+        }).join(' · ') };
       },
       subline: function (st) { return { text: burnInfo(st).subline }; },
       grooves: function (st) {
@@ -590,6 +615,7 @@
             switchRow('demo_fail_burn', 'Make burns fail', 'Burns stop at 43%, to show the failure screen') +
             switchRow('demo_fail_check', 'Make checks fail', 'With “Check the disc” on, track 2 won’t read back') +
             switchRow('demo_mini_disc', 'Blank discs are 8 cm minis', 'They hold 21 minutes, to show music that won’t fit the disc that goes in') +
+            switchRow('demo_two_drives', 'Pretend there are two burners', 'So copies can be burned on both at once') +
           '</div></section>';
       return '<div class="page">' +
         '<div class="title-block"><button class="link-back" data-action="go" data-to="library">' + I.left + 'Library</button><h1>Settings</h1></div>' +
@@ -685,7 +711,8 @@
   function copyChoices(st, retry) {
     var r = st.run;
     return '<div class="btn-row"><button class="btn" data-action="' + retry[0] + '">' + I.disc + esc(retry[1]) + '</button>' +
-      '<button class="btn-ghost" data-action="skipCopy">' + (r.copy < r.copies ? 'Skip it, go on to copy ' + (r.copy + 1) : 'Skip it') + '</button>' +
+      '<button class="btn-ghost" data-action="skipCopy">' + (r.round > 1 ? 'Skip them' : 'Skip it') +
+        (r.copy + (r.round || 1) <= r.copies ? ', go on to copy ' + (r.copy + (r.round || 1)) : '') + '</button>' +
       '<button class="btn-ghost" data-action="stopCopies">Stop here</button></div>' +
       '<p class="row-sub">' + (r.burned ? B.plural(r.burned, 'copy', 'copies') + ' of ' + r.copies + ' done so far. ' : '') +
       'Trying again or going on needs a new blank disc.</p>';
@@ -724,14 +751,29 @@
     },
     binds: {
       status: function (st) {
-        var d = drive(st), r = nextCopy(st);
-        if (r && d && d.media !== 'blank') { return { text: 'Copy ' + r.copy + ' of ' + r.copies + ' next' }; }
+        var d = drive(st), r = nextCopy(st), every = everyBurner(st);
+        if (r && (every || (d && d.media !== 'blank'))) {
+          return { text: capital(copyWord(r, r.copy, every ? st.drives.length : 1)) + ' of ' + r.copies + ' next' };
+        }
+        if (every) { return { text: 'Waiting for discs' }; }
         var text = !d ? 'No burner found' : d.media === 'used' ? 'That disc isn’t blank' : d.media === 'wrong' ? 'That’s not a CD' : 'Waiting for a disc';
         return { text: text };
       },
-      headline: function (st) { return { text: nextCopy(st) ? 'Pop in the next blank CD-R' : 'Pop in a blank CD-R' }; },
+      headline: function (st) {
+        var r = nextCopy(st), several = everyBurner(st) && (r ? r.copies - r.copy : st.copies - 1) > 0;
+        return { text: several ? 'Pop in blank CD-Rs' : r ? 'Pop in the next blank CD-R' : 'Pop in a blank CD-R' };
+      },
       lede: function (st) {
         var d = drive(st), n = st.disc.tracks.filter(function (t) { return t.status !== 'error'; }).length, r = nextCopy(st);
+        if (everyBurner(st) && (r || st.copies > 1)) {
+          var soon = st.settings.auto_start ? ' Burning starts as soon as there’s one in.' : '';
+          if (r) {
+            return { text: B.plural(r.burned, 'copy', 'copies') + ' done. Take ' + (r.burned === 1 ? 'it' : 'them') + ' out and put a blank CD-R in each burner for ' +
+              copyWord(r, r.copy, st.drives.length) + ' of ' + r.copies + '.' + soon };
+          }
+          return { text: 'Your ' + B.plural(n, 'track') + ' ' + (n === 1 ? 'is' : 'are') + ' lined up for ' + st.copies + ' copies, burned ' + st.drives.length +
+            ' at a time. Put a blank CD-R in each burner.' + soon };
+        }
         if (r) {
           return { text: B.plural(r.burned, 'copy', 'copies') + ' done. Take ' + (r.burned === 1 ? 'it' : 'the last one') + ' out and put in a blank CD-R for copy ' + r.copy + ' of ' + r.copies + '.' +
             (st.settings.auto_start ? ' Burning starts as soon as it’s in.' : '') };
@@ -859,12 +901,12 @@
           '<span class="sticker" style="left:-6%;bottom:2%">burned, but it won’t read back</span>' +
         '</div></div>' +
         '<div class="hero-text" style="gap:16px">' +
-          '<p class="chip caps bad" role="alert">' + (choosing(st) ? 'Copy ' + st.run.copy + ' of ' + st.run.copies + ' · ' : '') + 'The check failed</p>' +
+          '<p class="chip caps bad" role="alert">' + (choosing(st) ? capital(copyWord(st.run)) + ' of ' + st.run.copies + ' · ' : '') + 'The check failed</p>' +
           '<h1 style="font-size:44px">The disc burned, but doesn’t read back properly</h1>' +
           '<p class="lede">' + esc(f.message + ' It may skip or not play at all. Your music is fine, and ready to go again.') + '</p>' +
           '<div class="note-box" style="align-self:stretch"><span class="row-title" style="font-size:15px">What probably happened</span>' +
             '<span class="row-sub">A cheap or scratched disc, or burning faster than this drive likes. Burning more slowly usually fixes it.</span></div>' +
-          (choosing(st) ? copyChoices(st, ['retrySlow', 'Try copy ' + st.run.copy + ' again at 8×']) :
+          (choosing(st) ? copyChoices(st, ['retrySlow', 'Try ' + copyWord(st.run) + ' again at 8×']) :
           '<div class="btn-row"><button class="btn" data-action="retrySlow">' + I.disc + 'Try again at 8×</button>' +
             saveButtons(st) + '</div>') +
           '<p class="row-sub">Was it a CD-RW? Those can be wiped and used again.</p>' +
@@ -910,7 +952,7 @@
             '<span class="sticker" style="left:-6%;bottom:2%">now a very shiny coaster</span>') +
           '</div></div>' +
           '<div class="hero-text" style="gap:16px">' +
-            '<p class="chip caps bad" role="alert">' + (choosing(st) ? 'Copy ' + st.run.copy + ' of ' + st.run.copies + ' · ' : '') + (before ? 'Couldn’t get the audio ready' : 'Burn stopped at ' + f.percent + '%') + '</p>' +
+            '<p class="chip caps bad" role="alert">' + (choosing(st) ? capital(copyWord(st.run)) + ' of ' + st.run.copies + ' · ' : '') + (before ? 'Couldn’t get the audio ready' : 'Burn stopped at ' + f.percent + '%') + '</p>' +
             '<h1 style="font-size:44px">' + (before ? 'The disc wasn’t touched' : 'That disc didn’t make it') + '</h1>' +
             '<p class="lede">' + esc(before
               ? 'Something went wrong preparing the audio, before the laser came on, so the CD-R is still blank. ' + f.message
@@ -921,7 +963,7 @@
               (down !== last ? radio(down, speedLabel(down) + ', slower but steadier', minutes(down), 'Recommended') : '') +
               radio(last, speedLabel(last) + ', same as last time', down !== last ? 'If you think the disc itself was the problem' : 'As slow as burning goes') +
             '</fieldset>' +
-            (choosing(st) ? copyChoices(st, ['retryBurn', 'Try copy ' + st.run.copy + ' again']) :
+            (choosing(st) ? copyChoices(st, ['retryBurn', 'Try ' + copyWord(st.run) + ' again']) :
             '<div class="btn-row"><button class="btn" data-action="retryBurn">' + I.disc + (before ? 'Try again' : 'Try again with a new disc') + '</button>' +
               saveButtons(st) + '</div>') +
             '<p class="row-sub">Was it a CD-RW? Those can be wiped and used again.</p>' +

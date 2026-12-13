@@ -25,7 +25,8 @@
     var settings = {
       default_mode: 'audio', disc_minutes: 80, burn_speed: '16', level_volume: true, verify: true, cd_text: true, eject: true,
       auto_start: true, auto_update: true, keep_audio: true, sounds: true, burn_preview: true, spin_sound: true, disc_music: true, animations: true,
-      accent: '#2D4BFF', setup_done: false, demo_no_disc: false, demo_fail_burn: false, demo_fail_check: false, demo_mini_disc: false
+      accent: '#2D4BFF', setup_done: false, demo_no_disc: false, demo_fail_burn: false, demo_fail_check: false, demo_mini_disc: false,
+      demo_two_drives: false
     };
     var listeners = [];
     var ids = 1, colorSeq = 0, noticeIds = 1;
@@ -43,6 +44,8 @@
       ]
     };
     s.disc = { name: 'Untitled mix', mode: settings.default_mode, tracks: [], origin: null };
+    s.second = { media: 'none', inserted: false };  // the pretend second burner, E: (empty to start with)
+    s.driveChoice = '';  // the burner picked on the Burn screen, or 'all'
     var library = seedLibrary();
     var stopBurn = null;
 
@@ -154,8 +157,12 @@
 
     function capacitySeconds(mode) { return mode === 'mp3' ? MP3_BYTES / BYTES_PER_SECOND : settings.disc_minutes * 60; }
 
-    /* What the blank disc in the drive holds, as drives() says (null if none is in). */
-    function discSeconds() { var d = drives()[0]; return d.media === 'blank' ? d.capacity : null; }
+    /* What the blank disc in the burner picked holds, as drives() says (burning on every burner, the
+       smallest blank disc among them; null if none is in). */
+    function discSeconds() {
+      var held = burners().filter(function (d) { return d.media === 'blank' && d.capacity; }).map(function (d) { return d.capacity; });
+      return held.length ? Math.min.apply(null, held) : null;
+    }
 
     function summarize() {
       var mode = s.disc.mode, holds = mode === 'audio' ? discSeconds() : null;
@@ -183,12 +190,27 @@
     }
 
     function drives() {
-      var media = s.media;
-      if (settings.demo_no_disc && !s.inserted) { media = 'none'; }
-      var maker = media === 'blank' ? 'Pretend Media' : '';
-      // A blank disc says how much it holds: an 80-minute CD-R a little under 80 minutes, or a mini 21.
-      var holds = media === 'blank' ? (settings.demo_mini_disc ? 21 * 60 : 359847 / 75) : null;
-      return [{ id: 'D:', name: 'DVD-RW drive (pretend)', media: media, rewritable: false, maker: maker, capacity: holds, speed: advice(maker) }];
+      var list = [{ id: 'D:', name: 'DVD-RW drive (pretend)', media: s.media, inserted: s.inserted }];
+      if (settings.demo_two_drives) { list.push({ id: 'E:', name: 'CD-RW drive (pretend)', media: s.second.media, inserted: s.second.inserted }); }
+      return list.map(function (d) {
+        var media = settings.demo_no_disc && !d.inserted ? 'none' : d.media;
+        var maker = media === 'blank' ? 'Pretend Media' : '';
+        // A blank disc says how much it holds: an 80-minute CD-R a little under 80 minutes, or a mini 21.
+        var holds = media === 'blank' ? (settings.demo_mini_disc ? 21 * 60 : 359847 / 75) : null;
+        return { id: d.id, name: d.name, media: media, rewritable: false, maker: maker, capacity: holds, speed: advice(maker) };
+      });
+    }
+
+    /* The burners a burn uses, as controller.py's _burners: the one picked, or every one. */
+    function burners() {
+      var all = drives();
+      if (s.driveChoice === 'all') { return all; }
+      return [all.filter(function (d) { return d.id === s.driveChoice; })[0] || all[0]];
+    }
+    function everyBurner() { return s.driveChoice === 'all' && drives().length > 1; }
+    function setMedia(id, media) {
+      var d = id === 'E:' ? s.second : s;
+      d.media = media; d.inserted = media === 'blank';
     }
 
     /* The speed that suits the drive, as speeds.py keeps it (here, for this visit only). */
@@ -243,7 +265,9 @@
           })
         },
         capacity: lay.summary, burn: s.burn ? Object.assign({}, s.burn, current()) : null, done: s.done, failure: s.failure, drives: drives(),
-        copies: s.copies, run: s.run ? { copies: s.run.copies, copy: s.run.copy, burned: s.run.burned, waiting: s.run.waiting, choosing: s.run.choosing } : null,
+        drive_choice: everyBurner() ? 'all' : burners()[0].id,
+        copies: s.copies, run: s.run ? { copies: s.run.copies, copy: s.run.copy, round: s.run.round || 1, burned: s.run.burned,
+                                         waiting: s.run.waiting, choosing: s.run.choosing } : null,
         library: library.map(function (e) {
           return { id: e.id, name: e.name, mode: e.mode, burned_at: e.burned_at, total: e.total, count: e.tracks.length,
                    colors: e.tracks.slice(0, 4).map(function (t) { return t.color; }),
@@ -343,7 +367,8 @@
       }, 90);
     }
 
-    function usedUp() { s.media = 'used'; s.inserted = false; }
+    /* The discs in this round's burners have been burned (or spoilt). */
+    function usedUp() { (s.roundDrives || ['D:']).forEach(function (id) { setMedia(id, 'used'); }); }
     function speedFactor() { return SPEED[s.burn ? s.burn.speed : settings.burn_speed] || 16; }
 
     function queueSaved() {
@@ -352,9 +377,12 @@
       });
     }
 
-    function checkDiscAndBegin() {
-      var drive = drives()[0];
-      if (drive.media !== 'blank') { s.phase = 'no_disc'; return 'no_disc'; }
+    function checkDiscAndBegin(force) {
+      var chosen = burners(), blank = chosen.filter(function (d) { return d.media === 'blank'; }), drive = blank[0];
+      // Burning on every burner, each one the copies left need gets a blank disc first (or "Disc's in" says go).
+      var left = s.run && s.run.waiting ? s.run.copies - s.run.copy + 1 : s.copies;
+      if (drive && everyBurner() && !force && blank.length < Math.min(left, chosen.length)) { drive = null; }
+      if (!drive) { s.phase = 'no_disc'; return 'no_disc'; }
       var resume = s.run && s.run.waiting;  // the next copy's blank disc
       var lay = summarize().summary;
       if (lay.over && lay.from_disc) {  // the music won't fit the disc that went in: say so, as overfilling does
@@ -450,8 +478,14 @@
       }, 250);
 
       function write() {
-        var total = s.burn.total;
-        Object.assign(s.burn, { step: 'burn', written: 0, percent: 0, started: Date.now(), eta: total / speedFactor() });
+        var total = s.burn.total, r = s.run, left = r.copies - r.results.length - r.skipped;
+        // Burning on every burner, a round takes each one with a blank disc in, up to the copies left.
+        var inRound = everyBurner() ? burners().filter(function (d) { return d.media === 'blank'; }).map(function (d) { return d.id; }).slice(0, left) : [];
+        s.roundDrives = inRound.length ? inRound : [s.burn.drive];
+        r.round = s.roundDrives.length;
+        r.copy = r.results.length + r.skipped + 1;
+        Object.assign(s.burn, { step: 'burn', written: 0, percent: 0, started: Date.now(), eta: total / speedFactor(),
+          burners: r.round > 1 ? s.roundDrives.map(function (id, i) { return { drive: id, step: 'burn', percent: 0, pace: 1 + 0.08 * i }; }) : [] });
         if (!s.run.started) { s.run.started = s.burn.started; }
         emit();
         var step = 0, steps = 220;
@@ -461,6 +495,10 @@
           if (settings.demo_fail_burn && fraction >= 0.43) { clearAll(); usedUp(); failBurn('The drive reported a write error and stopped.'); return; }
           b.written = total * fraction;
           b.percent = Math.floor(100 * fraction);
+          b.burners.forEach(function (x) {  // the others run a little ahead of the first
+            x.percent = Math.min(100, Math.floor(100 * fraction * x.pace));
+            if (x.percent >= 100) { x.step = b.check ? 'verify' : 'done'; }
+          });
           var elapsed = (Date.now() - b.started) / 1000;
           b.eta = b.written > total * 0.02 ? (total - b.written) * elapsed / b.written : (total - b.written) / speedFactor();
           if (step >= steps) {
@@ -474,7 +512,9 @@
 
       /* Like the demo engine: read a little of every track back. */
       function check() {
-        s.burn.step = 'verify'; emit();
+        s.burn.step = 'verify';
+        s.burn.burners.forEach(function (x) { x.step = 'verify'; });
+        emit();
         later(function () {
           if (!settings.demo_fail_check) { finish(''); return; }
           var n = Math.min(2, s.spans.length);
@@ -488,9 +528,10 @@
         burnLog(['   | Fixating...', '   | (it ended with exit code 0)'].concat(
           b.check ? ['== Checking the disc', unchecked ? 'Not checked: ' + unchecked : 'The disc reads back properly.'] : [], ['== Done']));
         speedWorked(s.burnMaker, b.speed);  // this drive starts at this speed next time
-        r.results.push({ speed: b.speed, checked: b.check && !unchecked, unchecked: unchecked });
+        s.roundDrives.forEach(function () { r.results.push({ speed: b.speed, checked: b.check && !unchecked, unchecked: unchecked }); });
         r.burned = r.results.length;
-        if (r.copy < r.copies) { r.copy += 1; usedUp(); askForDisc(); emit(); return; }
+        var next = r.results.length + r.skipped + 1;
+        if (next <= r.copies) { r.copy = next; usedUp(); askForDisc(); emit(); return; }
         finishRun();
       }
     }
@@ -749,8 +790,8 @@
       },
       continue_burn: function () {
         if (s.phase !== 'no_disc') { return refuse('Nothing is waiting for a disc.'); }
-        s.media = 'blank'; s.inserted = true;
-        var step = checkDiscAndBegin();
+        burners().forEach(function (d) { setMedia(d.id, 'blank'); });  // every picked burner's tray closes
+        var step = checkDiscAndBegin(true);
         emit();
         return ok({ step: step });
       },
@@ -767,13 +808,25 @@
       },
       skip_copy: function () {
         if (s.phase !== 'burn_failed' || !s.run || !s.run.choosing) { return refuse('There’s no copy to skip.'); }
-        s.run.skipped += 1;
-        if (s.run.copy < s.run.copies) { s.run.copy += 1; askForDisc(); emit(); } else { finishRun(); }
+        s.run.skipped += s.run.round || 1;
+        var next = s.run.results.length + s.run.skipped + 1;
+        if (next <= s.run.copies) { s.run.copy = next; askForDisc(); emit(); } else { finishRun(); }
         return ok();
       },
       stop_copies: function () {
         if (!s.run || !(s.run.choosing || s.run.waiting)) { return refuse('No copies are waiting.'); }
         finishRun();
+        return ok();
+      },
+      choose_drive: function (choice) {
+        if (s.phase === 'burning' || s.run) { return refuse('Wait for this burn to finish first.'); }
+        var ids = drives().map(function (d) { return d.id; });
+        if (choice === 'all') {
+          if (ids.length < 2) { return refuse('There’s only one burner.'); }
+          s.copies = Math.max(s.copies, Math.min(ids.length, 10));  // a disc in each, to start with
+        } else if (ids.indexOf(choice) < 0) { return refuse('That burner isn’t connected any more.'); }
+        s.driveChoice = choice;
+        emit();
         return ok();
       },
       set_copies: function (count) {
@@ -796,7 +849,7 @@
       set_drive_speed: function (speed) {
         if (CHOICES.burn_speed.indexOf(speed) < 0) { return refuse('That isn’t a burn speed.'); }
         if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
-        chooseSpeed(drives()[0].maker, speed);
+        chooseSpeed(burners()[0].maker, speed);
         emit();
         return ok();
       },

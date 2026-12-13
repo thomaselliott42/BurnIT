@@ -31,6 +31,7 @@ DEFAULTS: dict[str, Any] = {
     "demo_fail_burn": False,
     "demo_fail_check": False,
     "demo_mini_disc": False,
+    "demo_two_drives": False,
 }
 
 CHOICES: dict[str, tuple] = {

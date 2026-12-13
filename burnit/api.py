@@ -118,6 +118,10 @@ class Api:
     def continue_burn(self) -> dict:
         return self._controller.continue_burn()
 
+    def choose_drive(self, choice: Any) -> dict:
+        """The burner to burn on: a drive's id from the list, or "all" for every burner at once."""
+        return self._controller.choose_drive(_text(choice, 200))
+
     def set_copies(self, count: Any) -> dict:
         """How many copies the next burn makes, 1 to 10."""
         return self._controller.set_copies(_int(count))

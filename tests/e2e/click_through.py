@@ -512,6 +512,31 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     expect(mode == "Audio CD · 21 min", f"the audio CD button says what the disc holds ({mode})")
     shot("16-disc-too-small")
 
+    # Two burners: burn two copies at once, a disc in each
+    page.click("[data-nav=settings]")
+    wait_text("Demo engine")
+    page.locator("label.switch-row:has-text('Blank discs are 8 cm minis') input").uncheck()
+    page.locator("label.switch-row:has-text('Pretend there are two burners') input").check()
+    time.sleep(0.4)
+    page.click("[data-nav=burn]")
+    wait_text("Music URLs")
+    page.wait_for_function("() => document.querySelectorAll('#drive option').length === 3", timeout=10000)
+    page.select_option("#drive", "all")
+    page.wait_for_function("() => document.getElementById('copies').value === '2'", timeout=10000)
+    expect("2 at a time" in page.inner_text("[data-region=driveSpeed]"), "it says copies burn side by side")
+    page.click("[data-action=burn]")
+    wait_text("Pop in blank CD-Rs")
+    expect("each burner" in page.inner_text("[data-bind=lede]"), "it asks for a disc in each burner")
+    page.click("[data-action=continueBurn]")
+    page.wait_for_function("() => { var b = document.querySelector('[data-bind=burners]');"
+                           " return b && !b.hidden && b.textContent.indexOf('D:') >= 0 && b.textContent.indexOf('E:') >= 0; }",
+                           timeout=60000)
+    expect("Copies 1–2 of 2" in page.inner_text("[data-bind=copyOf]"), "the burning screen says which copies")
+    shot("17-two-burners")
+    wait_text("is ready", 90)
+    stats = page.inner_text(".hero-text .lede")
+    expect(stats.startswith("2 copies of"), f"both copies are done ({stats})")
+
     accent = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
     expect(accent.lower() == "#d6246e", f"the accent colour applies (got {accent})")
     safe = page.evaluate("() => { const d = document.createElement('div'); d.innerHTML = BurnIT.esc('<img src=x onerror=alert(1)>'); return d.children.length === 0; }")

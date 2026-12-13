@@ -8,8 +8,9 @@ Links containing these words act up on purpose, so every problem screen can be t
   region   -> "not available in your country"
   flaky    -> the first download attempt fails
   /playlist?list=  -> a playlist of three tracks
-The drive starts with a music CD in it (so Edit a disc has something to read). Settings
-has two more switches: pretend there's no disc, and make burns fail.
+The drive starts with a music CD in it (so Edit a disc has something to read). Settings has
+more switches: pretend there's no disc, make burns or checks fail, blank discs that are 8 cm
+minis, and a second burner (empty to start with) to burn copies on both at once.
 """
 
 from __future__ import annotations
@@ -126,8 +127,10 @@ class DemoBurner:
     def __init__(self, settings, pace: float):
         self._settings = settings
         self._pace = pace
-        self._media = "used"  # a music CD is in the drive to start with
-        self._inserted = False  # set when the user says a new disc went in
+        # A music CD is in the first drive to start with, and the second (with "Pretend there are
+        # two burners" on) is empty. inserted: the user said a new disc went in.
+        self._media = {"D:": "used", "E:": "none"}
+        self._inserted = {"D:": False, "E:": False}
         self._lock = threading.Lock()
         self.last_burn: list[BurnItem] = []
         self.last_cd_text = False  # whether the last burn wrote CD-Text
@@ -139,25 +142,29 @@ class DemoBurner:
         return True, ""  # it pretends to be wodim, which can
 
     def drives(self) -> list[Drive]:
-        with self._lock:
-            media, inserted = self._media, self._inserted
-        if self._settings.get("demo_no_disc") and not inserted:
-            media = "none"
-        # Blank discs say who made them, as wodim -atip does on Linux, so speeds are kept per maker.
-        # A blank disc says how much it holds, as a real one does: an 80-minute CD-R holds a
-        # couple of seconds less than 80 minutes. The demo can pretend it's an 8 cm mini (21 minutes).
-        blank = media == "blank"
-        holds = (21 * 60 if self._settings.get("demo_mini_disc") else 359847 / 75) if blank else None
-        return [Drive(id="D:", name="DVD-RW drive (pretend)", media=media, rewritable=False,
-                      maker="Pretend Media" if blank else "", capacity=holds)]
+        ids = ["D:", "E:"] if self._settings.get("demo_two_drives") else ["D:"]
+        found = []
+        for drive_id in ids:
+            with self._lock:
+                media, inserted = self._media[drive_id], self._inserted[drive_id]
+            if self._settings.get("demo_no_disc") and not inserted:
+                media = "none"
+            # Blank discs say who made them, as wodim -atip does on Linux, so speeds are kept per maker.
+            # A blank disc says how much it holds, as a real one does: an 80-minute CD-R holds a
+            # couple of seconds less than 80 minutes. The demo can pretend it's an 8 cm mini (21 minutes).
+            blank = media == "blank"
+            holds = (21 * 60 if self._settings.get("demo_mini_disc") else 359847 / 75) if blank else None
+            found.append(Drive(id=drive_id, name="DVD-RW drive (pretend)" if drive_id == "D:" else "CD-RW drive (pretend)",
+                               media=media, rewritable=False, maker="Pretend Media" if blank else "", capacity=holds))
+        return found
 
-    def media(self) -> str:
-        return self.drives()[0].media
+    def media(self, drive_id: str = "D:") -> str:
+        return next((d.media for d in self.drives() if d.id == drive_id), "none")
 
     def close_tray(self, drive_id: str) -> None:
         """In the demo, closing the tray means a fresh blank disc went in."""
         with self._lock:
-            self._media, self._inserted = "blank", True
+            self._media[drive_id], self._inserted[drive_id] = "blank", True
 
     def eject(self, drive_id: str) -> None:
         pass
@@ -167,14 +174,14 @@ class DemoBurner:
         log(f"$ demo-burner -v dev={drive_id} blank=fast   (pretend: the demo burns nothing)")
         log("Blanking PMA, TOC, pregap")
         with self._lock:
-            self._media = "blank"
+            self._media[drive_id] = "blank"
         log("Blanking time:   12.345s")
         log("(it ended with exit code 0)")
         progress(1.0)
 
-    def _used_up(self) -> None:
+    def _used_up(self, drive_id: str) -> None:
         with self._lock:
-            self._media, self._inserted = "used", False  # the next burn needs a new disc
+            self._media[drive_id], self._inserted[drive_id] = "used", False  # the next burn needs a new disc
 
     def burn(self, drive_id, items: list[BurnItem], mode, speed, verify, eject, label, progress,
              cancel: threading.Event, log=None, cd_text: bool = False) -> None:
@@ -199,12 +206,12 @@ class DemoBurner:
         fail = self._settings.get("demo_fail_burn")
         for step in range(1, steps + 1):
             if cancel.wait(0.1 * self._pace):
-                self._used_up()
+                self._used_up(drive_id)
                 log("(it ended with exit code 255: stopped)")
                 raise Cancelled()
             fraction = step / steps
             if fail and fraction >= self.FAIL_AT:
-                self._used_up()
+                self._used_up(drive_id)
                 log("Errno: 5 (Input/output error), write_g1 scsi sendcmd: no error")
                 log("Sense Key: 0x3 Medium Error, Segment 0 · Sense Code: 0x0C Qual 0x00 (write error)")
                 log("(it ended with exit code 255)")
@@ -220,7 +227,7 @@ class DemoBurner:
         log("Fixating time:   14.210s")
         log("(it ended with exit code 0)")
         self.last_burn = list(items)
-        self._used_up()
+        self._used_up(drive_id)
 
 
 class DemoReader:
@@ -254,7 +261,7 @@ class DemoReader:
 
     def read(self, drive_id: str) -> list[DiscTrack]:
         time.sleep(0.6 * self._pace)
-        media = self._burner.media()
+        media = self._burner.media(drive_id)
         if media == "none":
             raise EngineError("disc", "There’s no disc in the drive.")
         if media == "blank":

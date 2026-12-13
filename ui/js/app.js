@@ -610,6 +610,7 @@
     if (input === 'rename') { send('rename_disc', [el.value]); }
     if (input === 'retrySpeed') { ui.retrySpeed = el.value; B.sound.play('tick'); }
     if (input === 'copies') { B.sound.play('tick'); send('set_copies', [Number(el.value)]); }
+    if (input === 'drive') { B.sound.play('tick'); send('choose_drive', [el.value]).then(render); }
     if (input === 'driveSpeed') {
       ui.changingSpeed = false;
       B.sound.play('tick');

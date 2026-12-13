@@ -553,7 +553,7 @@ def test_several_copies_convert_once_and_ask_for_each_blank_disc(tmp_path):
     assert Api(c).set_copies("3")["ok"] and c.snapshot()["copies"] == 3
     burn_two(c)
     snap = wait_for(c, waiting_for_copy(2))
-    assert snap["run"] == {"copies": 3, "copy": 2, "burned": 1, "waiting": True, "choosing": False}
+    assert snap["run"] == {"copies": 3, "copy": 2, "round": 1, "burned": 1, "waiting": True, "choosing": False}
     assert Api(c).set_copies(5)["message"] == "Wait for these copies to finish first."
     c.continue_burn()  # the next blank disc
     wait_for(c, waiting_for_copy(3))
@@ -650,6 +650,117 @@ def test_the_done_screen_can_burn_more(tmp_path):
     c.continue_burn()
     snap = wait_for(c, done)
     assert snap["done"]["copies"] == 2 and len(lib.summaries()) == 2
+
+
+def timed_burns(c, fail_on=()):
+    """Record when each burn() starts and ends, on which drive; burns on drives in fail_on fail once."""
+    calls, original, failed = [], c._engines.burner.burn, set()
+
+    def burn(drive_id, items, mode, speed, verify, eject, label, progress, cancel, log=None, cd_text=False):
+        call = {"drive": drive_id, "start": time.monotonic(), "end": None}
+        calls.append(call)
+        try:
+            if drive_id in fail_on and drive_id not in failed:
+                failed.add(drive_id)
+                progress(0.4)
+                raise EngineError("burn", "The drive reported a write error and stopped.")
+            return original(drive_id, items, mode, speed, verify, eject, label, progress, cancel, log=log,
+                            cd_text=cd_text)
+        finally:
+            call["end"] = time.monotonic()
+
+    c._engines.burner.burn = burn
+    return calls
+
+
+def test_a_burner_can_be_picked_or_every_burner_at_once(tmp_path):
+    c, settings, _ = make(tmp_path)
+    assert not c.choose_drive("all")["ok"]  # there's only one
+    assert not c.choose_drive("Z:")["ok"]
+    settings.set("demo_two_drives", True)
+    c.refresh_drives()
+    snap = c.snapshot()
+    assert [d["id"] for d in snap["drives"]] == ["D:", "E:"] and snap["drive_choice"] == "D:"
+    assert Api(c).choose_drive("E:")["ok"] and c.snapshot()["drive_choice"] == "E:"
+    c._engines.burner.close_tray("E:")
+    calls = timed_burns(c)
+    burn_two(c)
+    wait_for(c, done)
+    assert [x["drive"] for x in calls] == ["E:"]  # the one picked, not the first
+    assert c.choose_drive("all")["ok"]
+    snap = c.snapshot()
+    assert snap["drive_choice"] == "all" and snap["copies"] == 2  # a disc in each, to start with
+    assert "Burning on every burner at once" not in c.burn_log()["text"]
+
+
+def test_every_burner_at_once_burns_copies_side_by_side(tmp_path):
+    c, _, lib = make(tmp_path, demo_two_drives=True, auto_start=False, verify=True)
+    c.refresh_drives()
+    c._engines.burner.close_tray("E:")
+    assert c.choose_drive("all")["ok"] and c.set_copies(3)["ok"]
+    calls = timed_burns(c)
+    burn_two(c)
+    snap = wait_for(c, lambda s: s["phase"] == "burning" and len((s["burn"] or {}).get("burners") or []) == 2)
+    assert snap["run"]["copy"] == 1 and snap["run"]["round"] == 2  # copies 1 and 2, at once
+    snap = wait_for(c, waiting_for_copy(3))
+    first, second = calls
+    assert {first["drive"], second["drive"]} == {"D:", "E:"}
+    assert second["start"] < first["end"] and first["start"] < second["end"]  # at the same time
+    assert snap["run"]["burned"] == 2
+    c.continue_burn()  # closes both trays: one copy is left, so it burns on one
+    snap = wait_for(c, done)
+    assert len(calls) == 3 and snap["done"]["copies"] == 3 and snap["done"]["checked"]
+    text = c.burn_log()["text"]
+    assert "Burning on every burner at once" in text and "Copies 1–2 of 3, on D:, E:" in text
+    assert "[D:] " in text and "[E:] " in text  # each burner's lines say which burner said them
+    assert len(lib.summaries()) == 1
+
+
+def test_every_burner_at_once_waits_for_a_disc_in_each(tmp_path):
+    c, _, _ = make(tmp_path, demo_two_drives=True, auto_start=True, verify=False)
+    c.refresh_drives()
+    c.choose_drive("all")
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    assert c.start_burn()["step"] == "no_disc"  # D: has a blank disc, E: is empty: wait for both
+    time.sleep(0.2)
+    assert c.snapshot()["phase"] == "no_disc"
+    c._engines.burner.close_tray("E:")  # the watcher sees it, and they start together
+    snap = wait_for(c, lambda s: s["phase"] == "burning" and len((s["burn"] or {}).get("burners") or []) == 2,
+                    timeout=20)
+    assert snap["run"]["round"] == 2
+    wait_for(c, done)
+
+    # "Disc's in" goes with what there is
+    c.new_disc()
+    c.choose_drive("all")
+    c.add_link(YT + "two")
+    wait_for(c, all_ready)
+    c._engines.burner.close_tray("D:")
+    assert c.start_burn()["step"] == "no_disc"  # E: still holds the disc just burned
+    c._engines.burner.close_tray = lambda drive_id: None  # the person closes D:'s tray only
+    assert c.continue_burn()["step"] == "burning"
+    snap = wait_for(c, waiting_for_copy(2))
+    assert snap["run"]["burned"] == 1
+
+
+def test_when_one_burner_fails_its_copy_can_be_tried_again(tmp_path):
+    c, _, _ = make(tmp_path, demo_two_drives=True, auto_start=False, verify=False)
+    c.refresh_drives()
+    c._engines.burner.close_tray("E:")
+    c.choose_drive("all")
+    calls = timed_burns(c, fail_on={"E:"})
+    burn_two(c)
+    snap = wait_for(c, lambda s: s["phase"] == "burn_failed")
+    assert snap["run"]["choosing"] and snap["run"]["burned"] == 1
+    assert snap["run"]["copy"] == 2 and snap["run"]["round"] == 1  # the one that failed: copy 2
+    assert snap["failure"]["drive"] == "E:"
+    assert snap["drives"][1]["speed"]["why"] == "failed"  # E: starts slower next time; D: is fine
+    assert snap["drives"][0]["speed"]["why"] == "worked"
+    assert c.retry_burn()["step"] == "no_disc"
+    c.continue_burn()
+    snap = wait_for(c, done)
+    assert snap["done"]["copies"] == 2 and len(calls) == 3
 
 
 def test_the_capacity_comes_from_the_blank_disc_in_the_drive(tmp_path):

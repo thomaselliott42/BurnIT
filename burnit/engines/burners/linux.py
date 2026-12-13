@@ -267,7 +267,7 @@ class LinuxBurner:
             args.append("-eject")
 
         if mode == "mp3":
-            iso = self._make_iso(items, label, cancel, log)
+            iso = self._make_iso(items, label, cancel, log, drive_id)
             args += ["-data", str(iso)]
             durations = [1.0]
         else:
@@ -291,12 +291,13 @@ class LinuxBurner:
         if code != 0:
             raise EngineError("burn", f"The drive stopped: {last_error(output)}")
 
-    def _make_iso(self, items: list[BurnItem], label: str, cancel, log=None) -> Path:
+    def _make_iso(self, items: list[BurnItem], label: str, cancel, log=None, drive_id: str = "") -> Path:
         tool = iso_tool()
         if not tool:
             raise EngineError("burn", "MP3 CDs need genisoimage on Linux (sudo apt install genisoimage).")
         folder = Path(items[0].path).parent
-        iso = folder.parent / "disc.iso"
+        # One image for each burner: burning on two at once, each makes its own.
+        iso = folder.parent / f"disc-{re.sub(r'[^A-Za-z0-9]+', '', drive_id) or 'cd'}.iso"
         volume = re.sub(r"[^A-Za-z0-9_ ]", "", label)[:32].strip() or "BURNIT"
         code, output = stream([*tool, "-J", "-r", "-input-charset", "utf-8", "-V", volume, "-o", str(iso), str(folder)],
                               lambda line: None, cancel, log=log)
