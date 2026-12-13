@@ -9,6 +9,7 @@ state is published; the window just redraws from it.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import hashlib
 import itertools
 import logging
@@ -29,7 +30,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 from urllib.parse import urlparse
 
-from . import APP_NAME, __version__, capacity, image, insert
+from . import APP_NAME, __version__, capacity, cdtext, image, insert
 from .audio import Ffmpeg, gain_for
 from .awake import NoKeepAwake
 from .burnlog import BurnLog, describe_drive
@@ -1012,15 +1013,21 @@ class Controller:
         self._background(self._run_export, ready, mode, name, target)
         return ok()
 
-    def _run_export(self, tracks: list[Track], mode: str, name: str, target: Path) -> None:
+    @contextlib.contextmanager
+    def _keeping_audio(self, tracks: list[Track]):
+        """While these tracks are being saved somewhere: removing one meanwhile keeps its audio."""
         keys = {t.key for t in tracks}
         with self._lock:
-            self._exporting.append(keys)  # removing one of these tracks meanwhile keeps its audio
+            self._exporting.append(keys)
         try:
-            self._save_folder(tracks, mode, name, target)
+            yield
         finally:
             with self._lock:
                 self._exporting.remove(keys)
+
+    def _run_export(self, tracks: list[Track], mode: str, name: str, target: Path) -> None:
+        with self._keeping_audio(tracks):
+            self._save_folder(tracks, mode, name, target)
 
     def _save_folder(self, tracks: list[Track], mode: str, name: str, target: Path) -> None:
         try:
@@ -1035,7 +1042,7 @@ class Controller:
                     self._ffmpeg.to_mp3(src, target / f"{base}.mp3", t.title, t.artist, n, name, gain, t.duration)
                 else:
                     self._ffmpeg.to_cd_audio(src, target / f"{base}.wav", "wav", gain, t.duration)
-                lines.append(f"{n}. {t.title}" + (f" – {t.artist}" if t.artist else "") + f" ({fmt_time(t.duration)})")
+                lines.append(f"{n}. {t.title}" + (f" – {t.artist}" if t.artist else "") + f" ({fmt_length(t.duration)})")
             (target / "Tracklist.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
         except (EngineError, OSError) as e:
             self._notify(f"Couldn’t save the folder: {getattr(e, 'message', e)}", "error")
@@ -1093,14 +1100,11 @@ class Controller:
         return ""
 
     def _run_image(self, tracks: list[Track], name: str, cue: Path) -> None:
-        keys = {t.key for t in tracks}
-        with self._lock:
-            self._exporting.append(keys)  # removing one of these tracks meanwhile keeps its audio
         try:
-            self._save_image(tracks, name, cue)
+            with self._keeping_audio(tracks):
+                self._save_image(tracks, name, cue)
         finally:
             with self._lock:
-                self._exporting.remove(keys)
                 self._saving_image = False
 
     def _save_image(self, tracks: list[Track], name: str, cue: Path) -> None:
@@ -1123,7 +1127,7 @@ class Controller:
                     layout.append(image.ImageTrack(t.title, t.artist, start=sector, gap=gap))
                     sector += image.append_audio(out, raw)
             part.replace(bin_path)
-            sheet = image.cue_sheet(bin_path.name, name, image.disc_performer([t.artist for t in tracks]), layout)
+            sheet = image.cue_sheet(bin_path.name, name, cdtext.disc_performer([t.artist for t in tracks]), layout)
             cue.write_bytes(image.cue_bytes(sheet))
         except (EngineError, OSError) as e:
             part.unlink(missing_ok=True)
@@ -1131,8 +1135,6 @@ class Controller:
             return
         count = f"{len(tracks)} track{'' if len(tracks) == 1 else 's'}"
         self._notify(f"Saved a disc image of {count}: {cue.name} and {bin_path.name} in {cue.parent}")
-
-    # ------------------------------------------------------------------ setup, engine, settings
 
     # ------------------------------------------------------------------ the cover and a case insert
 
@@ -1198,6 +1200,8 @@ class Controller:
         self._notify("The case insert is open in your web browser. Print it at actual size (100%), "
                      "then cut along the dotted lines.")
         return ok()
+
+    # ------------------------------------------------------------------ setup, engine, settings
 
     def finish_setup(self) -> dict:
         with self._lock:
@@ -1276,13 +1280,6 @@ class Controller:
                 pass
         return refuse("There’s no burn to show details of yet.")
 
-    # ------------------------------------------------------------------ media for the window
-
-    def audio_path(self, key: str) -> Path | None:
-        with self._lock:
-            known = key in self._audio_keys
-        return self._cache.path(key) if known and self._cache.has(key) else None
-
     # ------------------------------------------------------------------ background jobs
 
     def _resolve(self, track_id: str, download: bool = True) -> None:
@@ -1322,7 +1319,7 @@ class Controller:
                 self._disc.tracks.remove(track)
                 text = ("That song is already on this disc." if len(infos) == 1
                         else "Every song in that playlist is already on this disc.")
-                self._notice = {"id": next(self._notice_ids), "tone": "info", "text": text}
+                self._set_notice(text)
             else:
                 self._apply(track, fresh[0])
                 extra = []
@@ -1624,8 +1621,7 @@ class Controller:
         chosen = self._burners()
         if not chosen:
             ok_burner, why = self._engines.burner.available()
-            self._notice = {"id": next(self._notice_ids), "tone": "error",
-                            "text": why if not ok_burner else "No CD burner found. Plug one in and try again."}
+            self._set_notice(why if not ok_burner else "No CD burner found. Plug one in and try again.", "error")
             if not (self._run and self._run.get("waiting")):  # copies waiting for a disc keep asking for it
                 self._phase = IDLE
             return "no_drive"
@@ -1684,9 +1680,7 @@ class Controller:
             "converted": 0,
             "eta": None,
             "started": None,
-            # the disc gets read back after burning (where the burning tool doesn't check it itself)
-            "check": bool(self._settings.get("verify")) and not self._engines.burner.verifies_itself
-            and self._image is None,  # BurnIT reads back music CDs only
+            "check": self._reads_back("iso" if self._image is not None else self._disc.mode),
             "burners": [],  # each burner's own progress, once burning (see _merge_burners)
         }
 
@@ -1848,7 +1842,7 @@ class Controller:
                     self._burn, self._burning_spans = None, []
                     self._phase = problem[0]
                     if problem[1]:
-                        self._notice = {"id": next(self._notice_ids), "tone": "error", "text": problem[1]}
+                        self._set_notice(problem[1], "error")
             if problem is not None:
                 burn_log.write(f"Stopped before burning: {problem[1] or problem[0]}")
                 self._changed()
@@ -1897,8 +1891,7 @@ class Controller:
                     log.exception("couldn't show what went wrong")
                     with self._lock:
                         self._phase, self._burn, self._burning_spans = IDLE, None, []
-                        self._notice = {"id": next(self._notice_ids), "tone": "error",
-                                        "text": "The burn stopped unexpectedly. The burn log says more."}
+                        self._set_notice("The burn stopped unexpectedly. The burn log says more.", "error")
         finally:
             self._awake.stop()
             if work is not None:
@@ -2024,11 +2017,16 @@ class Controller:
         drives.sort(key=lambda d: d.id != drive_id)
         return drives[:left]
 
+    def _reads_back(self, mode: str) -> bool:
+        """Whether BurnIT reads the disc back after burning it: where the burning tool doesn't
+        check it itself, and only music CDs (MP3 CDs by their files), not disc images."""
+        return bool(self._settings.get("verify")) and not self._engines.burner.verifies_itself and mode != "iso"
+
     def _burn_round(self, drives: list, items: list[BurnItem], mode: str, label: str, burn_log: BurnLog,
                     cancel: threading.Event, last: bool) -> list[tuple]:
         """Burn a copy in each of these burners at once (one burner: just that one, here)."""
         with self._lock:
-            check = bool(self._settings.get("verify")) and not self._engines.burner.verifies_itself
+            check = self._reads_back(mode)
             slots = [{"drive": d.id, "name": d.name, "maker": d.maker, "speed": self._speed_for(d)["speed"],
                       "step": "burn", "written": 0.0, "percent": 0, "started": None, "eta": None, "check": check}
                      for d in drives]
@@ -2074,7 +2072,7 @@ class Controller:
             drive = next((d for d in self._drives if d.id == drive_id), None)
             if drive is not None and drive.media == "blank":
                 return ("wiped",)
-            self._notice = {"id": next(self._notice_ids), "tone": "info", "text": "The disc is wiped. Put it back in to burn."}
+            self._set_notice("The disc is wiped. Put it back in to burn.")
             self._ask_for_next_disc()
         return ("reinsert",)
 
@@ -2105,7 +2103,7 @@ class Controller:
         run = self._run
         too_small = "" if erase else self._too_small(drive)
         if too_small:
-            self._notice = {"id": next(self._notice_ids), "tone": "error", "text": too_small}
+            self._set_notice(too_small, "error")
             if run is None or not run.get("waiting"):
                 self._phase, self._burn = IDLE, None  # back to the tracks, which show it's too long
             return "too_small"
@@ -2133,8 +2131,7 @@ class Controller:
         burner = self._engines.burner
         verify = bool(self._settings.get("verify"))
         eject = bool(self._settings.get("eject")) or not last  # between copies it always comes out
-        # then the disc stays in until it's checked: BurnIT reads back music CDs only
-        check_after = verify and not burner.verifies_itself and mode != "iso"
+        check_after = self._reads_back(mode)  # then the disc stays in until it's checked
         where = f"{drive_id}: " if tag else ""
         tool = (lambda line: burn_log.tool(f"[{drive_id}] {line}")) if tag else burn_log.tool
         burn_log.step(f"{where}Burning at speed {speed}")
@@ -2244,7 +2241,7 @@ class Controller:
                 if self._phase in (BURNING, NO_DISC, BURN_FAILED):
                     self._phase = IDLE
                 self._burn, self._failure, self._burning_spans, self._image = None, None, [], None
-                self._notice = {"id": next(self._notice_ids), "tone": "info", "text": "Stopped. No copies were burned."}
+                self._set_notice("Stopped. No copies were burned.")
                 self._end_run()
             self._refresh_drives()
             self._changed()
@@ -2373,9 +2370,8 @@ class Controller:
                         t.status = SAVED
         with self._lock:
             if not saved:
-                self._notice = {"id": next(self._notice_ids), "tone": "error",
-                                "text": "The disc is fine, but BurnIT couldn’t save it to your library. "
-                                        "Is the computer’s disk full?"}
+                self._set_notice("The disc is fine, but BurnIT couldn’t save it to your library. "
+                                 "Is the computer’s disk full?", "error")
             self._done = {
                 "id": entry_id, "name": name, "mode": mode, "count": len(tracks),
                 "total": total, "took": took, "speed": speed, "tracks": tracks,
@@ -2388,9 +2384,8 @@ class Controller:
             self._end_run()
             if quiet:
                 self._done = None
-                self._notice = {"id": next(self._notice_ids), "tone": "info",
-                                "text": f"Stopped after {copies} of {wanted} copies." +
-                                        ("" if job is not None else " It’s saved in your library.")}
+                self._set_notice(f"Stopped after {copies} of {wanted} copies."
+                                 + ("" if job is not None else " It’s saved in your library."))
             else:
                 self._phase = DONE
             self._burn, self._burning_spans = None, []
@@ -2615,10 +2610,10 @@ class Controller:
 
     def _notify(self, text: str, tone: str = "info") -> None:
         with self._lock:
-            self._notice = {"id": next(self._notice_ids), "text": text, "tone": tone}
+            self._set_notice(text, tone)
         self._changed()
 
+    def _set_notice(self, text: str, tone: str = "info") -> None:
+        """Call with the lock held. The message the window shows next (see _notify)."""
+        self._notice = {"id": next(self._notice_ids), "tone": tone, "text": text}
 
-def fmt_time(seconds: float) -> str:
-    seconds = int(round(seconds or 0))
-    return f"{seconds // 60}:{seconds % 60:02d}"

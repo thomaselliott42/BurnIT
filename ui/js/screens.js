@@ -97,11 +97,10 @@
   }
   function everyBurner(st) { return st.drive_choice === 'all' && st.drives.length > 1; }
 
-  /* "copy 3", or "copies 3–4" when a round burns several side by side. */
-  function copyWord(r, from, many) {
-    from = from || r.copy;
-    many = Math.max(1, Math.min(many || r.round || 1, r.copies - from + 1));
-    return many > 1 ? 'copies ' + from + '–' + (from + many - 1) : 'copy ' + from;
+  /* "copy 3", or "copies 3–4" when a round burns several (many, or the run's round) side by side. */
+  function copyWord(r, many) {
+    many = Math.max(1, Math.min(many || r.round || 1, r.copies - r.copy + 1));
+    return many > 1 ? 'copies ' + r.copy + '–' + (r.copy + many - 1) : 'copy ' + r.copy;
   }
   function capital(text) { return text.charAt(0).toUpperCase() + text.slice(1); }
 
@@ -114,7 +113,7 @@
     }
     return st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
   }
-  function megabytes(bytes) { return Math.max(1, Math.round(bytes / 1048576)) + ' MB'; }  // as CD-Rs are labelled
+  var megabytes = B.megabytes;
   /* The seconds the disc being burned is drawn against: a disc image goes onto a CD as it is, even
      with the disc being made set to MP3 CD. */
   function burnRoom(st) {
@@ -159,7 +158,7 @@
   function shelfCard(st, ui, e) {
     var id = esc(e.id), name = esc(e.name);
     var fill = Math.min(100, Math.round(100 * e.total / capacityFor(e.mode, st)));
-    var spinner = '<span class="spinner" data-spin="shelf" data-grab data-id="' + id + '">' + B.disc.collage(e.colors, null, e.id) + '</span>';
+    var spinner = '<span class="spinner" data-spin="shelf" data-grab data-id="' + id + '">' + B.disc.collage(e.colors, e.id) + '</span>';
     var meta = '<span class="muted small">' + esc(B.plural(e.count, 'track') + ' · ' + fmt(e.total) + ' · ' + B.date(e.burned_at)) + '</span>';
     var bar = '<span class="fill-bar" aria-hidden="true"><span style="width:' + fill + '%"></span></span>';
     if (ui.renamingLib === e.id) {
@@ -563,7 +562,7 @@
       return '<div class="page">' +
         '<section class="card hero" style="gap:48px">' +
           '<div class="hero-art">' + stars() +
-            '<div class="pop" style="width:300px;height:300px"><div class="spinner" style="width:100%;height:100%" data-spin="done"' + (iso ? '' : ' data-grab') + '>' + B.disc.collage(d.colors, null, d.id) + '</div></div></div>' +
+            '<div class="pop" style="width:300px;height:300px"><div class="spinner" style="width:100%;height:100%" data-spin="done"' + (iso ? '' : ' data-grab') + '>' + B.disc.collage(d.colors, d.id) + '</div></div></div>' +
           '<div class="hero-text" style="gap:16px">' +
             '<p class="chip caps ok">' + I.check + badges + '</p>' +
             '<h1 class="h1-xl" style="font-size:48px">' + esc(d.name) + ' is ready</h1>' +
@@ -803,7 +802,7 @@
       status: function (st) {
         var d = drive(st), r = nextCopy(st), every = everyBurner(st);
         if (r && (every || (d && d.media !== 'blank'))) {
-          return { text: capital(copyWord(r, r.copy, every ? st.drives.length : 1)) + ' of ' + r.copies + ' next' };
+          return { text: capital(copyWord(r, every ? st.drives.length : 1)) + ' of ' + r.copies + ' next' };
         }
         if (every) { return { text: 'Waiting for discs' }; }
         var text = !d ? 'No burner found' : d.media === 'used' ? 'That disc isn’t blank' : d.media === 'wrong' ? 'That’s not a CD' : 'Waiting for a disc';
@@ -819,7 +818,7 @@
           var soon = st.settings.auto_start ? ' Burning starts as soon as there’s one in.' : '';
           if (r) {
             return { text: (r.burned ? B.plural(r.burned, 'copy', 'copies') + ' done. Take ' + (r.burned === 1 ? 'it' : 'them') + ' out and put' : 'Put') +
-              ' a blank disc in each burner for ' + copyWord(r, r.copy, st.drives.length) + ' of ' + r.copies + '.' + soon };
+              ' a blank disc in each burner for ' + copyWord(r, st.drives.length) + ' of ' + r.copies + '.' + soon };
           }
           return { text: linedUp(st, n) + ' lined up for ' + st.copies + ' copies, burned ' + st.drives.length +
             ' at a time. Put a blank CD-R in each burner.' + soon };

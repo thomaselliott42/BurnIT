@@ -173,21 +173,8 @@ class Api:
         check = self._controller.image_name()
         if not check["ok"]:
             return check
-        window = self._window
-        if window is None:
-            return {"ok": False, "message": "The save dialog isn’t available here."}
-        try:
-            import webview  # imported here so the tests don't need a GUI
-
-            picked = window.create_file_dialog(webview.FileDialog.SAVE, save_filename=check["file_name"],
-                                               file_types=IMAGE_TYPES)
-        except Exception:
-            return {"ok": False, "message": "Couldn’t open the save dialog."}
-        if isinstance(picked, (list, tuple)):
-            picked = picked[0] if picked else None
-        if not picked:
-            return {"ok": False, "message": ""}  # the person closed the dialog
-        return self._controller.export_image(str(picked))
+        picked, answer = self._pick_one(save_as=check["file_name"], file_types=IMAGE_TYPES)
+        return self._controller.export_image(picked) if picked else answer
 
     def save_cover(self, png: Any) -> dict:
         """The Done screen's cover, drawn by the page as a PNG, saved where the person picks in
@@ -195,21 +182,8 @@ class Api:
         check = self._controller.cover_name()
         if not check["ok"]:
             return check
-        window = self._window
-        if window is None:
-            return {"ok": False, "message": "The save dialog isn’t available here."}
-        try:
-            import webview  # imported here so the tests don't need a GUI
-
-            picked = window.create_file_dialog(webview.FileDialog.SAVE, save_filename=check["file_name"],
-                                               file_types=COVER_TYPES)
-        except Exception:
-            return {"ok": False, "message": "Couldn’t open the save dialog."}
-        if isinstance(picked, (list, tuple)):
-            picked = picked[0] if picked else None
-        if not picked:
-            return {"ok": False, "message": ""}  # the person closed the dialog
-        return self._controller.save_cover(str(picked), png if isinstance(png, str) else "")
+        picked, answer = self._pick_one(save_as=check["file_name"], file_types=COVER_TYPES)
+        return self._controller.save_cover(picked, png if isinstance(png, str) else "") if picked else answer
 
     def print_insert(self, png: Any) -> dict:
         """A case insert for the Done screen's disc, with the cover the page drew, to print."""
@@ -217,20 +191,8 @@ class Api:
 
     def burn_image(self) -> dict:
         """Burn an .iso disc image as it is, picked in the system's own file dialog."""
-        window = self._window
-        if window is None:
-            return {"ok": False, "message": "The file picker isn’t available here."}
-        try:
-            import webview  # imported here so the tests don't need a GUI
-
-            picked = window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False, file_types=ISO_TYPES)
-        except Exception:
-            return {"ok": False, "message": "Couldn’t open the file picker."}
-        if isinstance(picked, (list, tuple)):
-            picked = picked[0] if picked else None
-        if not picked:
-            return {"ok": False, "message": ""}  # the person closed the dialog
-        return self._controller.burn_image(str(picked))
+        picked, answer = self._pick_one(file_types=ISO_TYPES)
+        return self._controller.burn_image(picked) if picked else answer
 
     # Setup, engine and settings
     def finish_setup(self) -> dict:
@@ -249,6 +211,29 @@ class Api:
 
     def clear_cache(self) -> dict:
         return self._controller.clear_cache()
+
+    def _pick_one(self, file_types: tuple, save_as: str = "") -> tuple[str, dict]:
+        """One file, picked in the system's own dialog: a save dialog suggesting save_as, or an
+        open one. Returns (its path, {}), or ("", what to answer): no dialog here, or closed."""
+        what = "save dialog" if save_as else "file picker"
+        if self._window is None:
+            return "", {"ok": False, "message": f"The {what} isn’t available here."}
+        try:
+            import webview  # imported here so the tests don't need a GUI
+
+            if save_as:
+                picked = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=save_as,
+                                                         file_types=file_types)
+            else:
+                picked = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                                         file_types=file_types)
+        except Exception:
+            return "", {"ok": False, "message": f"Couldn’t open the {what}."}
+        if isinstance(picked, (list, tuple)):
+            picked = picked[0] if picked else None
+        if not picked:
+            return "", {"ok": False, "message": ""}  # the person closed the dialog
+        return str(picked), {}
 
     def _choose_folder(self) -> str:
         if self._window is None:

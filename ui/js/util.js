@@ -28,6 +28,8 @@ window.BurnIT = window.BurnIT || {};
   };
 
   B.mb = function (n) { return Math.round(Number(n) || 0) + ' MB'; };
+  /* Bytes as CD-Rs are labelled: 80 minutes is "700 MB". */
+  B.megabytes = function (bytes) { return Math.max(1, Math.round(bytes / 1048576)) + ' MB'; };
 
   B.date = function (iso) {
     var d = new Date(iso);

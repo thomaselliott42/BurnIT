@@ -142,13 +142,18 @@
     if (name === 'burn') {
       tracks = state.disc.tracks.filter(function (t) { return t.fits && t.start !== null; });
     } else if (name === 'done' && state.done) {
-      tracks = state.done.tracks.map(function (x) {
-        var live = state.disc.tracks.filter(function (d) { return d.key === x.key; })[0];
-        return { key: x.key, duration: x.duration, has_audio: live ? live.has_audio : false };
-      });
+      tracks = doneTracks();
     }
     return tracks.filter(function (t) { return t.key && t.has_audio; })
       .map(function (t) { return { key: t.key, length: Number(t.duration) || 0 }; });
+  }
+
+  /* The Done screen's songs, and whether their audio is still here (it's the disc being made's). */
+  function doneTracks() {
+    return state.done.tracks.map(function (x) {
+      var live = state.disc.tracks.filter(function (d) { return d.key === x.key; })[0];
+      return { key: x.key, duration: x.duration, title: x.title, has_audio: live ? live.has_audio : false };
+    });
   }
 
   function bindFor(screen, name) {
@@ -332,14 +337,18 @@
     return state.disc.tracks.filter(function (x) { return x.fits && x.start !== null && x.key; });
   }
 
+  /* The song at t seconds into the Burn screen's disc, or in the 2-second gap after it. */
+  function songAt(onDisc, t) {
+    return onDisc.filter(function (x) { return x.start <= t && t < x.end; })[0] ||
+      onDisc.filter(function (x) { return x.end <= t && t < x.end + 2; })[0];
+  }
+
   /* A click on the Burn screen's disc plays the song where it was clicked, from its start. */
   B.spin.click = function (el, dist) {
     if (!state || el.getAttribute('data-spin') !== 'capacity' || screenName() !== 'burn') { return; }
     var r = dist * 100;
     if (r < B.disc.INNER) { return; }  // the clear middle: no song there
-    var t = B.disc.timeAt(r, state.capacity.capacity), onDisc = songsOnDisc();
-    var found = onDisc.filter(function (x) { return x.start <= t && t < x.end; })[0] ||
-      onDisc.filter(function (x) { return x.end <= t && t < x.end + 2; })[0];  // the gap after a song: that song
+    var found = songAt(songsOnDisc(), B.disc.timeAt(r, state.capacity.capacity));
     if (found && B.screens.helpers.audible(state, found)) { playFrom(found); }
   };
 
@@ -384,8 +393,7 @@
         return { key: x.key, id: x.id, title: x.title || '', start: x.start, end: x.end, length: Number(x.duration) || 0,
           seed: x.title || x.key, heard: heard(x) };
       }) };
-      var found = onDisc.filter(function (x) { return x.start <= t && t < x.end; })[0] ||
-        onDisc.filter(function (x) { return x.end <= t && t < x.end + 2; })[0] || last;  // the gap after a song: its end
+      var found = songAt(onDisc, t) || last;
       var offset = Math.max(0, Math.min(found.duration - 0.5, t - found.start));
       if (!heard(found)) { return { key: null, line: line }; }  // the spin sound here, music further along
       return { key: found.key, at: offset, seed: found.title || found.key, length: Number(found.duration) || 0, tune: false, line: line };
@@ -395,10 +403,7 @@
         hit = onTrackAt(entry.tracks, B.disc.timeAt(r, B.screens.helpers.capacityFor(entry.mode, state)), entry.mode === 'mp3' ? 0 : 2);
       }
     } else if (kind === 'done' && state.done) {
-      var tracks = state.done.tracks.map(function (x) {
-        var live = state.disc.tracks.filter(function (d) { return d.key === x.key; })[0];
-        return { key: x.key, duration: x.duration, title: x.title, has_audio: live ? live.has_audio : false };
-      });
+      var tracks = doneTracks();
       var gap = state.done.mode === 'mp3' ? 0 : 2;
       var total = tracks.reduce(function (n, x) { return n + (Number(x.duration) || 0) + gap; }, 0) || 1;
       hit = onTrackAt(tracks, B.disc.timeAt(r, total), gap);
@@ -612,15 +617,15 @@
       }
     },
     // The Done screen's cover, drawn here as a picture: Python saves it, or prints it on a case insert.
-    saveCover: function () {
-      var d = state.done;
-      return d ? send('save_cover', [B.disc.coverImage(d.colors, d.id, COVER_PIXELS)]) : null;
-    },
-    printInsert: function () {
-      var d = state.done;
-      return d ? send('print_insert', [B.disc.coverImage(d.colors, d.id, COVER_PIXELS)]) : null;
-    }
+    saveCover: function () { return sendCover('save_cover'); },
+    printInsert: function () { return sendCover('print_insert'); }
   };
+
+  /* The Done screen's cover, drawn as a PNG, for Python to save or print on a case insert. */
+  function sendCover(command) {
+    var d = state.done;
+    return d ? send(command, [B.disc.coverImage(d.colors, d.id, COVER_PIXELS)]) : null;
+  }
 
   var QUIET = { play: 1, rename: 1, remove: 1, continueBurn: 1, renameLibrary: 1, removeLibraryYes: 1 };  // these make their own sounds
 

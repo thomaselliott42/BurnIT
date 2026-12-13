@@ -213,7 +213,6 @@ p { margin: 0; }
 .track { display: flex; align-items: center; gap: 12px; padding: 6px 6px 6px 8px; border: 1px solid var(--line-soft); border-radius: 16px; background: var(--card); }
 .track.over { background: #FFF5F6; }
 .track.current { background: #F3F5FF; border-color: #C9D2FF; }
-.track.dragging { opacity: .5; }
 .badge { flex: none; width: 40px; height: 40px; display: grid; place-items: center; border-radius: 12px; font: 700 13px var(--font-display); color: var(--ink); }
 button.badge { position: relative; padding: 0; border: 0; }
 button.badge .glyph { display: none; }
@@ -328,9 +327,7 @@ details summary { min-height: 32px; font-size: 14px; font-weight: 700; color: va
 
 /* ---------- motion ---------- */
 .spin { animation: spin 3s linear infinite; }
-.spin-slow { animation: spin 18s linear infinite; }
 .pop { animation: pop .9s cubic-bezier(.2,.8,.2,1) both; }
-.twinkle { animation: twinkle 1.8s ease-in-out infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes stripes { to { transform: translateX(28.28px); } }
 @keyframes pulse { 50% { opacity: 0; } }
@@ -338,7 +335,6 @@ details summary { min-height: 32px; font-size: 14px; font-weight: 700; color: va
 @keyframes blink { 50% { opacity: .25; } }
 @keyframes bob { 50% { transform: translateY(-14px); } }
 @keyframes pop { 0% { transform: scale(.6) rotate(-30deg); opacity: 0; } 70% { transform: scale(1.06) rotate(4deg); opacity: 1; } 100% { transform: scale(1) rotate(0); } }
-@keyframes twinkle { 50% { transform: scale(.55); opacity: .5; } }
 .no-motion *, .no-motion *::before, .no-motion *::after { animation: none !important; transition: none !important; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 

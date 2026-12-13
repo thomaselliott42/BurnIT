@@ -1,8 +1,7 @@
 import io
 
 from burnit.audio import SECTOR
-from burnit.image import (GAP_SECTORS, ImageTrack, append_audio, cue_bytes, cue_sheet, cue_text, cue_time,
-                          disc_performer, write_gap)
+from burnit.image import GAP_SECTORS, ImageTrack, append_audio, cue_bytes, cue_sheet, cue_text, cue_time, write_gap
 
 
 def test_cue_times_count_75_sectors_a_second():
@@ -17,12 +16,6 @@ def test_cue_text_has_no_quotes_or_line_breaks_and_fits():
     assert cue_text("  spaced   out  ") == "spaced out"
     assert len(cue_text("x" * 200)) == 80
     assert cue_text("") == ""
-
-
-def test_the_disc_performer_is_the_one_artist_or_various():
-    assert disc_performer(["Ada", "Ada", ""]) == "Ada"
-    assert disc_performer(["Ada", "Bo"]) == "Various Artists"
-    assert disc_performer(["", " "]) == ""
 
 
 def test_the_cue_sheet_lists_every_track_with_its_gap():

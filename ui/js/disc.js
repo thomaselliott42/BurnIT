@@ -95,12 +95,12 @@
       (s[4] === 'round' ? ';border-radius:50%' : s[4] === 'arch' ? ';border-radius:999px 999px 0 0' : '');
   }
 
-  function collage(colors, hole, seed) {
+  function collage(colors, seed) {
     var html = quarters(colors, seed).map(function (q) {
       return '<div class="q" style="background:' + q.ground + '">' +
         '<div class="s" style="' + shapeCss(q.shape) + ';background:' + q.color + '"></div></div>';
     }).join('');
-    return '<div class="collage" aria-hidden="true" style="--hole:' + (hole || '#FFFFFF') + '">' + html +
+    return '<div class="collage" aria-hidden="true">' + html +
       '<div class="sheen"></div><div class="hub"></div></div>';
   }
 

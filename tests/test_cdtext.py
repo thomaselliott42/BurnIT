@@ -12,7 +12,7 @@ def test_names_become_latin1_as_closely_as_they_can():
 def test_the_disc_performer_is_the_one_artist_or_various():
     assert disc_performer(["Ada", " Ada ", ""]) == "Ada"
     assert disc_performer(["Ada", "Bo"]) == "Various Artists"
-    assert disc_performer([]) == ""
+    assert disc_performer([]) == "" and disc_performer(["", " "]) == ""
 
 
 def test_names_that_dont_all_fit_are_shortened_alike():

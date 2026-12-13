@@ -14,7 +14,7 @@ from burnit.cache import AudioCache
 from burnit.controller import Controller
 from burnit.engines import Cancelled, EngineError
 from burnit.engines.demo import DemoBurner, demo_engines, seed_library
-from burnit.image import disc_performer
+from burnit.cdtext import disc_performer
 from burnit.library import Library
 from burnit.publisher import StatePublisher
 from burnit.settings import Settings

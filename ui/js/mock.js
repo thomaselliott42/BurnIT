@@ -17,6 +17,7 @@
       ['Night Ferry', 'Harbour Lights', 295], ['Velvet Highway', 'Night Bus Choir', 344], ['Static Bloom', 'Kite Season', 342],
       ['Afterglow Arcade', 'Pixel Harbour', 381], ['Sunday Satellite', 'Willa Grey', 279], ['Tidal Postcard', 'Coastline Arcade', 250]
     ];
+    var MAX_COPIES = 10;  // as controller.py
     var GAP = 2, MAX_TRACKS = 99, MP3_BYTES = 700 * 1024 * 1024, BYTES_PER_SECOND = 320000 / 8;
     var SPEED = { max: 24, '24': 24, '16': 16, '8': 8 };
     var CHOICES = { default_mode: ['audio', 'mp3'], disc_minutes: [74, 80], burn_speed: ['max', '24', '16', '8'], accent: ['#2D4BFF', '#7A3CFF', '#D6246E'] };
@@ -77,7 +78,7 @@
     /* Music files, as Python's add_files: the preview only knows their names. */
     var MUSIC = /\.(mp3|m4a|m4b|aac|flac|wav|wave|aif|aiff|aifc|ogg|oga|opus|wma|ape|wv|mka|caf|alac|webm|mp4|m4v|mov|mkv)$/i;
     var knownFiles = {};  // the pretend files on this computer
-    function megabytes(bytes) { return Math.max(1, Math.round(bytes / 1048576)) + ' MB'; }
+    var megabytes = B.megabytes;
     function addFiles(names) {
       if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
       names = (names || []).map(String).filter(function (n) { return n && n.charAt(0) !== '.'; });
@@ -448,29 +449,30 @@
       var r = s.run, results = r.results;
       s.run = null; s.copies = 1; stopBurn = null; s.burn = null; s.spans = []; s.failure = null;
       if (!results.length) { s.phase = 'idle'; s.image = null; notify('Stopped. No copies were burned.'); return; }
-      var unchecked = results.map(function (x) { return x.unchecked; }).filter(Boolean)[0] || '';
+      var run = { took: (Date.now() - r.started) / 1000, speed: results[results.length - 1].speed,
+                  unchecked: results.map(function (x) { return x.unchecked; }).filter(Boolean)[0] || '',
+                  copies: results.length, wanted: r.copies, skipped: r.skipped };
       if (s.image) {  // a disc image isn't music: it doesn't go in the library
         var item = { title: s.image.name, artist: 'Disc image · ' + megabytes(s.image.bytes), duration: s.image.seconds, color: 0 };
-        s.done = { id: 'image' + Date.now(), name: s.image.name, mode: 'iso', count: 1, total: s.image.seconds, took: (Date.now() - r.started) / 1000,
-                   speed: results[results.length - 1].speed, tracks: [item], colors: [0], checked: false, unchecked: unchecked,
-                   copies: results.length, wanted: r.copies, skipped: r.skipped };
-        if (quiet) { s.done = null; notify('Stopped after ' + results.length + ' of ' + r.copies + ' copies.'); return; }
-        s.phase = 'done';
-        if (ruined) { notify('Stopped. The disc in the drive can’t be used now, so grab a fresh one next time.'); } else { emit(); }
+        s.done = Object.assign({ id: 'image' + Date.now(), name: s.image.name, mode: 'iso', count: 1, total: s.image.seconds,
+                                 tracks: [item], colors: [0], checked: false }, run);
+      } else {
+        var written = s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; });
+        var tracks = written.map(function (t) {
+          return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
+        });
+        var entry = { id: 'mock' + Date.now(), name: s.disc.name, mode: s.disc.mode, burned_at: new Date().toISOString(), total: r.total, tracks: tracks };
+        library.unshift(entry);
+        s.lastBurn = tracks;
+        s.done = Object.assign({ id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: r.total, tracks: tracks,
+                                 colors: tracks.slice(0, 4).map(function (t) { return t.color; }),
+                                 checked: results.every(function (x) { return x.checked; }) }, run);
+      }
+      if (quiet) {
+        s.done = null;
+        notify('Stopped after ' + results.length + ' of ' + r.copies + ' copies.' + (s.image ? '' : ' It’s saved in your library.'));
         return;
       }
-      var written = s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; });
-      var tracks = written.map(function (t) {
-        return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
-      });
-      var entry = { id: 'mock' + Date.now(), name: s.disc.name, mode: s.disc.mode, burned_at: new Date().toISOString(), total: r.total, tracks: tracks };
-      library.unshift(entry);
-      s.lastBurn = tracks;
-      s.done = { id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: r.total, took: (Date.now() - r.started) / 1000,
-                 speed: results[results.length - 1].speed, tracks: tracks, colors: tracks.slice(0, 4).map(function (t) { return t.color; }),
-                 checked: results.every(function (x) { return x.checked; }), unchecked: unchecked,
-                 copies: results.length, wanted: r.copies, skipped: r.skipped };
-      if (quiet) { s.done = null; notify('Stopped after ' + results.length + ' of ' + r.copies + ' copies. It’s saved in your library.'); return; }
       s.phase = 'done';
       if (ruined) { notify('Stopped. The disc in the drive can’t be used now, so grab a fresh one next time.'); } else { emit(); }
     }
@@ -872,7 +874,7 @@
         var ids = drives().map(function (d) { return d.id; });
         if (choice === 'all') {
           if (ids.length < 2) { return refuse('There’s only one burner.'); }
-          s.copies = Math.max(s.copies, Math.min(ids.length, 10));  // a disc in each, to start with
+          s.copies = Math.max(s.copies, Math.min(ids.length, MAX_COPIES));  // a disc in each, to start with
         } else if (ids.indexOf(choice) < 0) { return refuse('That burner isn’t connected any more.'); }
         s.driveChoice = choice;
         emit();
@@ -880,14 +882,14 @@
       },
       set_copies: function (count) {
         count = Number(count);
-        if (!(count >= 1 && count <= 10 && Math.floor(count) === count)) { return refuse('Make between 1 and 10 copies.'); }
+        if (!(count >= 1 && count <= MAX_COPIES && Math.floor(count) === count)) { return refuse('Make between 1 and ' + MAX_COPIES + ' copies.'); }
         if (s.run) { return refuse('Wait for these copies to finish first.'); }
         s.copies = count; emit();
         return ok();
       },
       burn_more: function (count) {
         count = Number(count);
-        if (!(count >= 1 && count <= 10 && Math.floor(count) === count)) { return refuse('Make between 1 and 10 copies.'); }
+        if (!(count >= 1 && count <= MAX_COPIES && Math.floor(count) === count)) { return refuse('Make between 1 and ' + MAX_COPIES + ' copies.'); }
         if (s.phase !== 'done' || s.run) { return refuse('There’s no finished disc to copy.'); }
         s.phase = 'idle'; s.done = null; s.copies = count;
         if (s.image) { var again = checkDiscAndBegin(); emit(); return ok({ step: again }); }  // the same disc image again

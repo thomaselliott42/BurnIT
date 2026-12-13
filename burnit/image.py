@@ -1,5 +1,6 @@
-"""Disc images as CUE/BIN: one .bin of raw CD audio and a .cue that lists its tracks. BurnIT
+"""Disc images. CUE/BIN: one .bin of raw CD audio and a .cue that lists its tracks. BurnIT
 saves a disc as one, and reads one in (read_cue), so its tracks can be burned like any others.
+An .iso is a data CD's image, burned as it is (see iso_problem, at the end).
 
 The .bin is 2352-byte sectors of 16-bit little-endian stereo at 44.1 kHz (75 sectors a second),
 the tracks one after another with 2 seconds of silence between them, as burning leaves them.
@@ -18,7 +19,6 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .audio import SECTOR
-from .cdtext import disc_performer  # noqa: F401 - the .cue's PERFORMER for the whole disc
 
 SECTORS_PER_SECOND = 75
 GAP_SECTORS = 2 * SECTORS_PER_SECOND

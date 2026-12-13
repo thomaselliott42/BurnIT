@@ -290,8 +290,7 @@
       l.master.gain.setValueAtTime(Math.max(0.0001, l.master.gain.value), t);
       l.master.gain.exponentialRampToValueAtTime(0.0001, t + 0.6);
       l.nodes.forEach(function (n) { try { n.stop(t + 0.7); } catch (e) { /* already stopped */ } });
-    },
-    active: function () { return !!laser; }
+    }
   };
 
   /* ------------------------------------------------------------------ made-up tunes (browser preview) */
@@ -567,7 +566,6 @@
       if (from && from.key && discIndexOf(from.key) >= 0) { discMusic.last = { key: from.key, at: from.at }; }
       setTimeout(function () { discUpdate(); discChanged(); }, 0);
     },
-    playing: function () { return discMusic.on ? discMusic.key : null; },
     /* Play the disc from this song (at seconds in), and on through the ones after it, like a
        CD player. False if it isn't one of the disc's songs. */
     jump: function (key, at) {
@@ -618,7 +616,6 @@
 
   B.listen = {
     onchange: function (fn) { listening.onchange = fn; },
-    playing: function () { return listening.id; },
     position: function () {
       if (listening.el) { return { at: listening.el.currentTime, of: listening.el.duration || listening.duration }; }
       if (listening.src && ctx) { return { at: ctx.currentTime - listening.started, of: listening.duration }; }

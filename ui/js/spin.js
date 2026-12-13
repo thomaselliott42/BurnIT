@@ -266,8 +266,7 @@
     click: null,   // set by app.js: function (el, distanceFromCentre 0..1), for a click on a disc
     calm: function (on) {
       if (calm !== !!on) { calm = !!on; wake(); }
-    },
-    grabbing: function () { return !!grabbed; }
+    }
   };
   /* app.js sets this while the laser is on: the disc on the burning screen speeds up. */
   Object.defineProperty(B.spin, 'burning', {
