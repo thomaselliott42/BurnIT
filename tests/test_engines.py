@@ -333,6 +333,62 @@ def test_linux_burner_runs_wodim_and_reports_progress(tmp_path, monkeypatch):
     assert any(0.2 < s < 0.3 for s in seen)  # track 1 done = 100 of 400 seconds
 
 
+def wav(path: Path, frames: int) -> Path:
+    import wave
+
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        w.writeframes(bytes(frames * 4))
+    return path
+
+
+@posix_only
+def test_linux_writes_song_names_as_cd_text(tmp_path, monkeypatch):
+    log = tmp_path / "args.txt"
+    exe = fake_tool(tmp_path, "wodim", f"""
+        import sys
+        open({str(log)!r}, "w").write(" ".join(sys.argv[1:]))
+        print("Fixating...")
+    """)
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(exe))
+    assert linux.LinuxBurner().cd_text() == (True, "")
+    items = [BurnItem("t1", 4, wav(tmp_path / "01.wav", 588 * 300 + 10), "Don’t Stop", "Ada"),
+             BurnItem("t2", 4, wav(tmp_path / "02.wav", 588 * 400), "Café", "Bo")]
+    linux.LinuxBurner().burn("/dev/sr0", items, "audio", "16", True, False, "Road trip", lambda f: None,
+                             threading.Event(), cd_text=True)
+    args = log.read_text()
+    assert "-dao -useinfo -text -pad -audio" in args  # CD-Text is written disc-at-once
+    first = (tmp_path / "01.inf").read_bytes().decode("latin-1").splitlines()
+    assert "Albumtitle=\t'Road trip'" in first and "Albumperformer=\t'Various Artists'" in first
+    assert "Tracktitle=\t'Don't Stop'" in first and "Performer=\t'Ada'" in first
+    assert "Tracklength=\t300, 10" in first  # 588 frames are a sector
+    second = (tmp_path / "02.inf").read_bytes().decode("latin-1").splitlines()
+    assert "Tracktitle=\t'Café'" in second and "Tracknumber=\t2" in second and "Tracklength=\t400, 0" in second
+
+    # Without it (or on an MP3 CD) the burn is track-at-once, as before, with no .inf files.
+    for f in tmp_path.glob("*.inf"):
+        f.unlink()
+    linux.LinuxBurner().burn("/dev/sr0", items, "audio", "16", True, False, "Road trip", lambda f: None,
+                             threading.Event())
+    assert "-dao" not in log.read_text() and not list(tmp_path.glob("*.inf"))
+
+
+def test_where_cd_text_cant_be_written_the_burner_says_why(tmp_path, monkeypatch):
+    real = tmp_path / "cdrskin"
+    real.write_text("")
+    link = tmp_path / "cdrecord"
+    link.symlink_to(real)
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(link))
+    able, why = linux.LinuxBurner().cd_text()
+    assert not able and "wodim" in why  # Fedora's cdrecord is cdrskin, which doesn't read .inf files
+    monkeypatch.setattr(linux, "burn_tool", lambda: None)
+    assert not linux.LinuxBurner().cd_text()[0]
+    assert macos.MacBurner().cd_text()[0] is False and "drutil" in macos.MacBurner().cd_text()[1]
+    assert win.WindowsBurner().cd_text()[0] is False and "IMAPI2" in win.WindowsBurner().cd_text()[1]
+
+
 @posix_only
 def test_cancelling_a_linux_burn_stops_the_tool(tmp_path, monkeypatch):
     exe = fake_tool(tmp_path, "wodim", """
@@ -358,10 +414,106 @@ def test_a_failing_burn_tool_becomes_a_burn_error(tmp_path, monkeypatch):
         sys.exit(255)
     """)
     monkeypatch.setattr(linux, "burn_tool", lambda: str(exe))
+    lines = []
     with pytest.raises(EngineError) as e:
         linux.LinuxBurner().burn("/dev/sr0", [BurnItem("t", 60, tmp_path / "a.wav")], "audio", "8", True, False,
-                                 "x", lambda f: None, threading.Event())
+                                 "x", lambda f: None, threading.Event(), log=lines.append)
     assert e.value.kind == "burn" and "write error" in e.value.message
+    # The burn log gets the command, everything the tool said, and how it ended.
+    assert lines[0].startswith("$ ") and "dev=/dev/sr0" in lines[0] and "speed=8" in lines[0]
+    assert lines[1:] == ["wodim: Input/output error. write_g1: scsi sendcmd: no error", "wodim: A write error occurred.",
+                         "(it ended with exit code 255)"]
+
+
+def test_windows_progress_goes_in_the_log_about_once_a_second():
+    from burnit.engines.burners import windows
+
+    class Event:  # what IMAPI2's track-at-once Update event carries
+        CurrentAction, CurrentTrackNumber, StartLba, SectorCount = 2, 1, 0, 30000
+        UsedSystemBuffer, TotalSystemBuffer = 7, 8
+
+        def __init__(self, last):
+            self.LastWrittenLba = last
+
+    lines = []
+    progress = windows.Progress([60.0], lambda f: None, threading.Event(), lines.append, windows.TAO_ACTIONS)
+    progress.note(Event(0), now=100.0)
+    progress.note(Event(600), now=100.5)    # too soon: not logged
+    progress.note(Event(1200), now=101.0)   # 1200 sectors in a second: 16x
+    assert lines == ["IMAPI2: writing, track 1, sector 0 of 30000, buffer 87% full",
+                     "IMAPI2: writing, track 1, sector 1200 of 30000, about 16.0x, buffer 87% full"]
+
+
+def test_burn_logs_keep_the_newest_twenty_and_leave_out_the_home_folder(tmp_path):
+    import os
+
+    from burnit.burnlog import BurnLog
+
+    folder = tmp_path / "logs"
+    folder.mkdir()
+    for i in range(25):
+        old = folder / f"burn-2026-01-{i + 1:02d}-120000.log"
+        old.write_text("old")
+        os.utime(old, (1_000_000 + i, 1_000_000 + i))
+    log = BurnLog(folder)
+    log.step("Burning")
+    log.tool(f"$ wodim -audio {Path.home() / 'Library' / '01.wav'}")
+    logs = sorted(folder.glob("burn-*.log"))
+    assert len(logs) == 20 and log.path in logs
+    assert not (folder / "burn-2026-01-05-120000.log").exists() and (folder / "burn-2026-01-25-120000.log").exists()
+    text = log.path.read_text()
+    assert "== Burning" in text and "$ wodim -audio ~" in text and str(Path.home()) not in text
+    assert log.text() == text
+
+
+ATIP_BLANK = """
+Device type    : Removable CD-ROM
+ATIP info from disk:
+  Indicated writing power: 5
+  Is not unrestricted
+  Is not erasable
+  Disk sub type: Medium Type A, low Beta category (A-) (2)
+  ATIP start of lead in:  -11849 (97:24/01)
+  ATIP start of lead out: 359847 (79:59/72)
+Disk type:    Long strategy type (Cyanine, AZO or similar)
+Manuf. index: 11
+Manufacturer: Taiyo Yuden Company Limited
+"""
+
+
+def test_reading_who_made_a_blank_disc():
+    assert linux.parse_atip(ATIP_BLANK) == {"erasable": False, "maker": "Taiyo Yuden Company Limited",
+                                            "seconds": 359847 / 75}  # 79:57.96, a little under 80 minutes
+    rw = ATIP_BLANK.replace("Is not erasable", "Is erasable").replace("Taiyo Yuden Company Limited", "Unknown")
+    rw = rw.replace("359847 (79:59/72)", "449849 (99:59/74)")  # a 100-minute disc
+    assert linux.parse_atip(rw) == {"erasable": True, "seconds": 449849 / 75}
+    assert linux.parse_atip("wodim: No disk / Wrong disk!") == {"erasable": False}
+
+
+@posix_only
+def test_linux_asks_wodim_about_each_disc_once(tmp_path, monkeypatch):
+    calls = tmp_path / "calls.txt"
+    exe = fake_tool(tmp_path, "wodim", f"""
+        open({str(calls)!r}, "a").write("atip\\n")
+        print({ATIP_BLANK!r})
+    """)
+    state = {"media": "blank"}
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(exe))
+    monkeypatch.setattr(linux, "device_paths", lambda: ["/dev/sr0"])
+    monkeypatch.setattr(linux, "can_write", lambda dev: True)
+    monkeypatch.setattr(linux, "drive_name", lambda dev: "HL-DT-ST DVDRAM")
+    monkeypatch.setattr(linux, "media_state", lambda dev: state["media"])
+    burner = linux.LinuxBurner()
+    for _ in range(3):
+        drive = burner.drives()[0]
+    assert drive.maker == "Taiyo Yuden Company Limited" and drive.name == "HL-DT-ST DVDRAM (sr0)"
+    assert drive.capacity == 359847 / 75
+    assert calls.read_text().count("atip") == 1  # it spins the disc up, so once per disc
+    state["media"] = "none"
+    assert burner.drives()[0].maker == ""
+    state["media"] = "blank"  # another disc went in
+    burner.drives()
+    assert calls.read_text().count("atip") == 2
 
 
 # ---------------------------------------------------------------------- macOS burning
@@ -384,7 +536,7 @@ STATUS_RW = STATUS_BLANK.replace("CD-R ", "CD-RW").replace("appendable, blank, o
 def test_drutil_listing_and_status():
     assert macos.parse_list(DRUTIL_LIST) == [("1", "HL-DT-ST DVDRW GX40N")]
     assert macos.parse_status(STATUS_BLANK) == {"media": "blank", "rewritable": False, "device": "/dev/disk4",
-                                                "type": "CD-R"}
+                                                "type": "CD-R", "seconds": 359847 / 75}
     used = macos.parse_status(STATUS_RW)
     assert used["media"] == "used" and used["rewritable"]
     assert macos.parse_status(" Vendor Product\n No Media Inserted\n")["media"] == "none"
@@ -419,7 +571,201 @@ def test_mac_burner_runs_drutil(tmp_path, monkeypatch):
     assert "-speed" not in args and seen[-1] == 1.0
 
 
+
+@posix_only
+def test_a_disc_image_is_burned_as_it_is(tmp_path, monkeypatch):
+    log = tmp_path / "args.txt"
+    for name in ("wodim", "drutil"):
+        fake_tool(tmp_path, name, f"""
+            import sys
+            open({str(log)!r}, "w").write(" ".join(sys.argv[1:]))
+            print("Fixating...")
+        """)
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(tmp_path / "wodim"))
+    monkeypatch.setattr(linux, "iso_tool", lambda: None)  # no genisoimage: an image doesn't need it
+    monkeypatch.setattr(macos, "drutil", lambda: str(tmp_path / "drutil"))
+    iso = tmp_path / "Installer.iso"
+    items = [BurnItem("image", 60, iso, title="Installer.iso")]
+    seen = []
+    linux.LinuxBurner().burn("/dev/sr0", items, "iso", "16", True, False, "Installer.iso", seen.append, threading.Event())
+    args = log.read_text()
+    assert args.endswith(f"-data {iso}") and "-audio" not in args and seen[-1] == 1.0
+    macos.MacBurner().burn("1", items, "iso", "8", True, True, "Installer.iso", seen.append, threading.Event())
+    args = log.read_text()
+    assert args == f"-drive 1 burn -speed 8 {iso}"  # drutil burns an image file as it is, and checks it
+
+
+# ---------------------------------------------------------------------- checking a disc after burning
+
+def test_comparing_what_reads_back_with_what_was_burned():
+    from burnit.engines import DiscTrack
+    from burnit.engines.burners import compare_files, compare_tracks, spots, where
+
+    found = [DiscTrack(1, 62.0), DiscTrack(2, 30.5)]  # each runs on into the 2-second gap after it
+    assert compare_tracks(found, [60.0, 30.4]) is None
+    assert compare_tracks(found, [60.0]) == "The disc has 2 tracks on it, but 1 were burned."
+    assert compare_tracks(found, [60.0, 40.0]) == "Track 2 reads back as 0:30 long, but 0:40 was burned."
+    assert compare_tracks(found, [55.0, 30.0]).startswith("Track 1 reads back as 1:02")
+
+    on_disc = {"01 ONE.MP3": 1000, "02 two.mp3": 2000}
+    assert compare_files(on_disc, [("01 One.mp3", 1000), ("02 two.mp3", 2000)]) is None  # names in any case
+    assert compare_files(on_disc, [("03 three.mp3", 10)]) == "“03 three.mp3” isn’t on the disc."
+    assert "wrong size (2,000 bytes, not 2,001)" in compare_files(on_disc, [("02 two.mp3", 2001)])
+
+    assert spots(60.0) == [0.0, 29.0, 57.5]
+    assert spots(1.0) == [0.0]  # a tiny track is read once
+    assert [where(at, 60.0) for at in spots(60.0)] == ["at its start", "in the middle", "near its end"]
+    assert linux.cd_time(0) == "0:00.00" and linux.cd_time(75.5) == "1:15.37"
+
+
+def test_isoinfo_listing_gives_the_files_at_the_top_of_the_disc():
+    text = """
+Directory listing of /
+d---------   0    0    0            2048 Dec 12 2026 [     23 02]  .
+d---------   0    0    0            2048 Dec 12 2026 [     23 02]  ..
+----------   0    0    0         4180032 Dec 12 2026 [     24 00]  01 First Song.mp3;1
+----------   0    0    0          512000 Dec 12 2026 [   2066 00]  02 Second.mp3
+
+Directory listing of /extra/
+----------   0    0    0             100 Dec 12 2026 [   3000 00]  hidden.mp3
+"""
+    assert linux.parse_isoinfo(text) == {"01 First Song.mp3": 4180032, "02 Second.mp3": 512000}
+
+
+CDPARANOIA = r"""
+    import os, pathlib, sys
+    args = sys.argv[1:]
+    with open(os.environ["CALLS"], "a") as f:
+        f.write(" ".join(args) + "\n")
+    if "-Q" in args:
+        sys.stderr.write(
+            "Table of contents (audio tracks only):\n"
+            "track        length               begin        copy pre ch\n"
+            "===========================================================\n"
+            "  1.     4650 [01:02.00]        0 [00:00.00]    no   no  2\n"
+            "  2.     2288 [00:30.38]     4650 [01:02.00]    no   no  2\n"
+            "TOTAL    6938 [01:32.38]    (audio only)\n")
+        sys.exit(0)
+    span, out = args[-2], args[-1]
+    if os.environ.get("BAD_SPAN") and span.startswith(os.environ["BAD_SPAN"]):
+        print("scsi_read error: sector=12345", file=sys.stderr)
+        sys.exit(1)
+    pathlib.Path(out).write_bytes(bytes(44 + 2352 * 150))
+"""
+
+
+@posix_only
+def test_linux_check_reads_the_track_list_then_a_little_of_every_track(tmp_path, monkeypatch):
+    fake_tool(tmp_path, "cdparanoia", CDPARANOIA)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("CALLS", str(tmp_path / "calls.txt"))
+    lines = []
+    linux.LinuxReader().check("/dev/sr0", [60.0, 30.4], [], "audio", threading.Event(), log=lines.append)
+    calls = (tmp_path / "calls.txt").read_text().splitlines()
+    assert calls[0] == "-Q -d /dev/sr0"
+    reads = [c.split()[-2] for c in calls[1:]]
+    assert reads[:3] == ["1[0:00.00]-1[0:02.00]", "1[0:30.00]-1[0:32.00]", "1[0:59.37]-1[1:01.37]"]
+    assert len(reads) == 6 and reads[3].startswith("2[0:00.00]")
+    assert "Read back: track 1 1:02, track 2 0:31" in lines
+
+    with pytest.raises(EngineError) as e:  # a track that was burned short
+        linux.LinuxReader().check("/dev/sr0", [60.0, 40.0], [], "audio", threading.Event())
+    assert e.value.kind == "verify" and "Track 2 reads back as 0:31 long" in e.value.message
+
+    monkeypatch.setenv("BAD_SPAN", "2[0:14")  # the middle of track 2 won't read
+    with pytest.raises(EngineError) as e:
+        linux.LinuxReader().check("/dev/sr0", [60.0, 30.4], [], "audio", threading.Event())
+    assert (e.value.kind, e.value.message) == ("verify", "Track 2 wouldn’t read back in the middle.")
+
+
+@posix_only
+def test_linux_check_says_plainly_when_it_cant_check(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))  # no cdparanoia, no isoinfo
+    with pytest.raises(EngineError) as e:
+        linux.LinuxReader().check("/dev/sr0", [60.0], [], "audio", threading.Event())
+    assert e.value.kind == "unchecked" and "cdparanoia" in e.value.message
+    monkeypatch.setattr(linux.Path, "read_text", lambda self, *a, **k: "")  # nothing mounted
+    with pytest.raises(EngineError) as e:
+        linux.LinuxReader().check("/dev/sr0", [], [("01 a.mp3", 10)], "mp3", threading.Event())
+    assert e.value.kind == "unchecked" and "isoinfo" in e.value.message
+
+
+@posix_only
+def test_linux_check_of_an_mp3_disc_lists_its_files(tmp_path, monkeypatch):
+    fake_tool(tmp_path, "isoinfo", """
+        print("Directory listing of /")
+        print("----------   0    0    0            1000 Dec 12 2026 [     24 00]  01 One.mp3;1")
+        print("----------   0    0    0            2000 Dec 12 2026 [     25 00]  02 Two.mp3;1")
+    """)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(linux.Path, "read_text", lambda self, *a, **k: "")  # nothing mounted
+    lines = []
+    linux.LinuxReader().check("/dev/sr0", [], [("01 One.mp3", 1000), ("02 Two.mp3", 2000)], "mp3",
+                              threading.Event(), log=lines.append)
+    assert lines == ["Read back with isoinfo: 2 files"]
+    with pytest.raises(EngineError) as e:
+        linux.LinuxReader().check("/dev/sr0", [], [("01 One.mp3", 1000), ("03 Three.mp3", 5)], "mp3",
+                                  threading.Event())
+    assert (e.value.kind, e.value.message) == ("verify", "“03 Three.mp3” isn’t on the disc.")
+
+
+def test_windows_check_reads_the_table_of_contents_then_raw_sectors(monkeypatch):
+    closed, reads = [], []
+    monkeypatch.setattr(ctypes, "windll", type("W", (), {"kernel32": type("K", (), {
+        "CloseHandle": staticmethod(lambda h: closed.append(h.value))})})(), raising=False)
+    reader = win.WindowsReader()
+    monkeypatch.setattr(reader, "_open", lambda drive_id: 7)
+    monkeypatch.setattr(reader, "_toc", lambda handle: None)
+    monkeypatch.setattr(win, "toc_tracks", lambda toc: [(1, 0, 4650), (2, 4650, 2288)])
+    bad = set()
+    monkeypatch.setattr(reader, "_raw", lambda handle, first, count, buf: reads.append((first, count)) or first not in bad)
+    reader.check("E:", [60.0, 30.4], [], "audio", threading.Event())
+    assert reads[:3] == [(0, 150), (30 * 75, 150), (int(59.5 * 75), 150)] and len(reads) == 6
+    assert closed == [7]
+
+    bad.add(4650 + int(14.25 * 75))  # the middle of track 2
+    with pytest.raises(EngineError) as e:
+        reader.check("E:", [60.0, 30.4], [], "audio", threading.Event())
+    assert (e.value.kind, e.value.message) == ("verify", "Track 2 wouldn’t read back in the middle.")
+
+
+@posix_only
+def test_a_mac_disc_that_burns_but_fails_drutils_check(tmp_path, monkeypatch):
+    exe = fake_tool(tmp_path, "drutil", """
+        import sys
+        print("Writing track 1: 100%"); print("Verifying..."); print("Burn failed: Verification failed."); sys.exit(1)
+    """)
+    monkeypatch.setattr(macos, "drutil", lambda: str(exe))
+    with pytest.raises(EngineError) as e:
+        macos.MacBurner().burn("1", [BurnItem("t", 60, tmp_path / "01.aiff")], "audio", "8", True, True, "Mix",
+                               lambda f: None, threading.Event())
+    assert e.value.kind == "verify" and e.value.message.startswith("drutil couldn’t read it back")
+
+
+def test_a_mac_checks_while_it_burns_so_the_reader_doesnt():
+    assert macos.MacBurner.verifies_itself and not linux.LinuxBurner.verifies_itself
+    assert not win.WindowsBurner.verifies_itself
+    with pytest.raises(EngineError) as e:
+        macos.MacReader().check("1", [60.0], [], "audio", threading.Event())
+    assert e.value.kind == "unchecked"
+
+
 # ---------------------------------------------------------------------- Windows reading (the parts that aren't COM)
+
+def test_windows_reads_how_much_a_blank_disc_holds(monkeypatch):
+    class Format:
+        CurrentPhysicalMediaType = win.CDR
+        MediaHeuristicallyBlank = True
+        FreeSectorsOnMedia = 404850  # a 90-minute CD-R
+
+        def IsRecorderSupported(self, rec):
+            return True
+
+    monkeypatch.setattr(win, "dispatch", lambda name: Format())
+    assert win.media_of(object()) == ("blank", False, 5398.0)
+    Format.MediaHeuristicallyBlank = False
+    assert win.media_of(object()) == ("used", False, None)
+
 
 def test_windows_table_of_contents():
     toc = win.CDROM_TOC()
@@ -525,3 +871,15 @@ def test_picking_music_out_of_a_drop(tmp_path):
     import os
     os.utime(tmp_path / "one.WAV", ns=(1, 1))
     assert file_key(tmp_path / "one.WAV") != key  # a changed file is copied in again
+
+
+def test_the_demo_reads_a_burned_disc_image_as_a_data_disc(tmp_path):
+    from burnit.engines.demo import demo_engines
+    from burnit.settings import Settings
+
+    engines = demo_engines(Settings(tmp_path / "s.json"), FFMPEG, pace=0.01)
+    engines.burner.close_tray("D:")
+    engines.burner.burn("D:", [BurnItem("image", 60, tmp_path / "x.iso")], "iso", "16", False, False, "x.iso",
+                        lambda f: None, threading.Event())
+    with pytest.raises(EngineError, match="no music"):
+        engines.reader.read("D:")

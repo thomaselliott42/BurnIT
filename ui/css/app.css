@@ -158,6 +158,7 @@ p { margin: 0; }
 .sw:checked { background: var(--accent); }
 .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(22,24,39,.35); transition: transform .2s; }
 .sw:checked::after { transform: translateX(22px); }
+.sw:disabled { opacity: .45; cursor: not-allowed; }
 
 /* ---------- discs ---------- */
 .disc { position: relative; border-radius: 50%; background: var(--iridescent-soft); box-shadow: 0 0 0 1px var(--chrome), 0 24px 48px rgba(45,75,255,.16); }
@@ -212,7 +213,6 @@ p { margin: 0; }
 .track { display: flex; align-items: center; gap: 12px; padding: 6px 6px 6px 8px; border: 1px solid var(--line-soft); border-radius: 16px; background: var(--card); }
 .track.over { background: #FFF5F6; }
 .track.current { background: #F3F5FF; border-color: #C9D2FF; }
-.track.dragging { opacity: .5; }
 .badge { flex: none; width: 40px; height: 40px; display: grid; place-items: center; border-radius: 12px; font: 700 13px var(--font-display); color: var(--ink); }
 button.badge { position: relative; padding: 0; border: 0; }
 button.badge .glyph { display: none; }
@@ -238,6 +238,11 @@ button.badge.on { box-shadow: 0 0 0 3px var(--spark); }
 .mini-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width .2s linear; }
 .burn-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; padding-top: 18px; border-top: 1px solid var(--line-soft); }
 .burn-bar .field { flex: 1 1 220px; }
+.burn-bar .field.copies { flex: 0 0 88px; }
+.copy-of { font-weight: 700; color: var(--accent); }
+.drive-speed { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 36px; }
+.drive-speed .link-btn { font-size: 13px; }
+.select-small { height: 36px; border-radius: 12px; font-size: 14px; padding: 0 10px; }
 .readout { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; }
 .alert { padding: 12px 14px; border-radius: 14px; background: var(--bad-bg); color: var(--bad); font-size: 14px; font-weight: 700; line-height: 1.4; }
 
@@ -322,9 +327,7 @@ details summary { min-height: 32px; font-size: 14px; font-weight: 700; color: va
 
 /* ---------- motion ---------- */
 .spin { animation: spin 3s linear infinite; }
-.spin-slow { animation: spin 18s linear infinite; }
 .pop { animation: pop .9s cubic-bezier(.2,.8,.2,1) both; }
-.twinkle { animation: twinkle 1.8s ease-in-out infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes stripes { to { transform: translateX(28.28px); } }
 @keyframes pulse { 50% { opacity: 0; } }
@@ -332,7 +335,6 @@ details summary { min-height: 32px; font-size: 14px; font-weight: 700; color: va
 @keyframes blink { 50% { opacity: .25; } }
 @keyframes bob { 50% { transform: translateY(-14px); } }
 @keyframes pop { 0% { transform: scale(.6) rotate(-30deg); opacity: 0; } 70% { transform: scale(1.06) rotate(4deg); opacity: 1; } 100% { transform: scale(1) rotate(0); } }
-@keyframes twinkle { 50% { transform: scale(.55); opacity: .5; } }
 .no-motion *, .no-motion *::before, .no-motion *::after { animation: none !important; transition: none !important; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 

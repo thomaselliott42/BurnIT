@@ -290,8 +290,7 @@
       l.master.gain.setValueAtTime(Math.max(0.0001, l.master.gain.value), t);
       l.master.gain.exponentialRampToValueAtTime(0.0001, t + 0.6);
       l.nodes.forEach(function (n) { try { n.stop(t + 0.7); } catch (e) { /* already stopped */ } });
-    },
-    active: function () { return !!laser; }
+    }
   };
 
   /* ------------------------------------------------------------------ made-up tunes (browser preview) */
@@ -396,9 +395,21 @@
   // blocked: not allowed to play until a click; failed: songs that wouldn't play (until the list
   // changes); idle: stopped after a long while with nobody at the computer, so it can sleep;
   // paused: paused from outside BurnIT (media keys), so it stays paused on this disc.
+  // chosen: a song was picked to play (from the track list, or by clicking the disc), so the disc
+  // plays even with its music switched off in Settings; stopped: paused from the track list, until
+  // a song is picked again or the screen changes; quiet: a single song is playing over it (B.listen).
+  // shown: the song onchange last said is playing.
   var discMusic = { el: null, list: [], key: null, index: 0, on: false, held: false, last: null, allowed: false,
     blocked: false, failed: {}, plain: {}, fade: null, startAt: 0, startedAt: 0, lastInput: Date.now(), idle: false,
-    paused: false, listKey: '' };
+    paused: false, listKey: '', chosen: false, stopped: false, quiet: false, shown: null, onchange: null };
+
+  /* Tell the page which song is playing now, when that changes (not while a hand is on the disc). */
+  function discChanged() {
+    var now = discMusic.on ? discMusic.key : null;
+    if (discMusic.held || now === discMusic.shown) { return; }
+    discMusic.shown = now;
+    if (discMusic.onchange) { discMusic.onchange(now); }
+  }
   var IDLE_AFTER = 10 * 60 * 1000;  // ms with no input before the disc stops playing by itself
 
   function discEl() {
@@ -425,6 +436,7 @@
       discMusic.on = false;
       discMusic.paused = true;
       discMusic.last = { key: discMusic.key, at: el.currentTime || 0 };
+      discChanged();
     });
     discMusic.el = el;
     return el;
@@ -466,11 +478,13 @@
           discMusic.blocked = true;
           discMusic.on = false;
           discMusic.last = { key: song.key, at: at || 0 };
+          discChanged();
         }
       });
     } else {
       discFade(DISC_LEVEL, 400);
     }
+    discChanged();
   }
 
   /* The next song that will play, from index on (round again after the last), or -1. */
@@ -501,13 +515,14 @@
     // Before the song has loaded its position reads 0: keep where it was asked to start.
     discMusic.last = { key: discMusic.key, at: el.readyState >= 1 ? (el.currentTime || 0) : discMusic.startAt };
     discFade(0, now ? 0 : 250, function () { if (!discMusic.on) { el.pause(); } });
+    discChanged();
   }
 
   function discUpdate() {
     var d = discMusic;
     var hidden = B.pageHidden();
-    var want = d.allowed && d.list.length > 0 && !d.held && !d.blocked && !d.idle && !d.paused && unlocked &&
-      !hidden && B.audio.hasServer();
+    var want = (d.allowed || d.chosen) && d.list.length > 0 && !d.held && !d.blocked && !d.idle && !d.paused &&
+      !d.stopped && !d.quiet && unlocked && !hidden && B.audio.hasServer();
     if (!want) { discPause(hidden); return; }
     if (d.on) {
       var i = discIndexOf(d.key);
@@ -523,10 +538,13 @@
 
   B.discMusic = {
     /* list: the songs on the disc on screen that can be heard, in order ([{key, length}]), or
-       none away from its screens. allowed: the setting is on and nothing else is playing. */
-    update: function (list, allowed) {
+       none away from its screens. allowed: the disc may play by itself (the setting is on).
+       quiet: a single song is playing (B.listen), so the disc doesn't. */
+    update: function (list, allowed, quiet) {
       discMusic.list = list || [];
       discMusic.allowed = !!allowed;
+      discMusic.quiet = !!quiet;
+      if (!discMusic.list.length || quiet) { discMusic.chosen = discMusic.stopped = false; }  // left its screen
       var listKey = discMusic.list.map(function (s) { return s.key; }).join(' ');
       if (listKey !== discMusic.listKey) {  // another disc, or its songs changed: try them all again
         discMusic.listKey = listKey;
@@ -546,9 +564,36 @@
       discMusic.held = false;
       // Only a song on this disc: a disc elsewhere (the shelf, say) never sets what plays here.
       if (from && from.key && discIndexOf(from.key) >= 0) { discMusic.last = { key: from.key, at: from.at }; }
-      setTimeout(discUpdate, 0);
+      setTimeout(function () { discUpdate(); discChanged(); }, 0);
     },
-    playing: function () { return discMusic.on ? discMusic.key : null; }
+    /* Play the disc from this song (at seconds in), and on through the ones after it, like a
+       CD player. False if it isn't one of the disc's songs. */
+    jump: function (key, at) {
+      var d = discMusic, i = discIndexOf(key);
+      if (i < 0) { return false; }
+      d.chosen = true;
+      d.paused = d.stopped = d.idle = false;
+      delete d.failed[key];
+      d.lastInput = Date.now();
+      d.last = { key: key, at: at || 0 };
+      if (d.on) { discStart(i, at || 0); } else { discUpdate(); }
+      discChanged();
+      return true;
+    },
+    /* Pause it from the track list: it stays paused until a song is picked again. */
+    pause: function () {
+      discMusic.chosen = false;
+      discMusic.stopped = true;
+      discPause(false);
+      discChanged();
+    },
+    /* Where its music is: {key, at}, playing or where it last stopped, or null. */
+    position: function () {
+      var d = discMusic;
+      if (d.on && d.el) { return { key: d.key, at: d.el.readyState >= 1 ? (d.el.currentTime || 0) : d.startAt }; }
+      return d.last ? { key: d.last.key, at: d.last.at } : null;
+    },
+    onchange: function (fn) { discMusic.onchange = fn; }
   };
 
   /* ------------------------------------------------------------------ listening to a track */
@@ -571,7 +616,6 @@
 
   B.listen = {
     onchange: function (fn) { listening.onchange = fn; },
-    playing: function () { return listening.id; },
     position: function () {
       if (listening.el) { return { at: listening.el.currentTime, of: listening.el.duration || listening.duration }; }
       if (listening.src && ctx) { return { at: ctx.currentTime - listening.started, of: listening.duration }; }

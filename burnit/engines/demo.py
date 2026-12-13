@@ -8,8 +8,9 @@ Links containing these words act up on purpose, so every problem screen can be t
   region   -> "not available in your country"
   flaky    -> the first download attempt fails
   /playlist?list=  -> a playlist of three tracks
-The drive starts with a music CD in it (so Edit a disc has something to read). Settings
-has two more switches: pretend there's no disc, and make burns fail.
+The drive starts with a music CD in it (so Edit a disc has something to read). Settings has
+more switches: pretend there's no disc, make burns or checks fail, blank discs that are 8 cm
+minis, and a second burner (empty to start with) to burn copies on both at once.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import time
 import zlib
 from pathlib import Path
 
+from .. import cdtext
 from ..audio import Ffmpeg
 from . import BurnItem, Cancelled, DiscTrack, Drive, EngineError, Engines, TrackInfo
 from .ytdlp import is_playlist_link, safe_key, video_id
@@ -120,80 +122,154 @@ class DemoDownloader:
 class DemoBurner:
     FAIL_AT = 0.43
     audio_format = "wav"
+    verifies_itself = False  # the demo reader checks it, as on Windows and Linux
 
     def __init__(self, settings, pace: float):
         self._settings = settings
         self._pace = pace
-        self._media = "used"  # a music CD is in the drive to start with
-        self._inserted = False  # set when the user says a new disc went in
+        # A music CD is in the first drive to start with, and the second (with "Pretend there are
+        # two burners" on) is empty. inserted: the user said a new disc went in.
+        self._media = {"D:": "used", "E:": "none"}
+        self._inserted = {"D:": False, "E:": False}
         self._lock = threading.Lock()
         self.last_burn: list[BurnItem] = []
+        self.last_mode = ""
+        self.last_cd_text = False  # whether the last burn wrote CD-Text
 
     def available(self) -> tuple[bool, str]:
         return True, ""
 
-    def drives(self) -> list[Drive]:
-        with self._lock:
-            media, inserted = self._media, self._inserted
-        if self._settings.get("demo_no_disc") and not inserted:
-            media = "none"
-        return [Drive(id="D:", name="DVD-RW drive (pretend)", media=media, rewritable=False)]
+    def cd_text(self) -> tuple[bool, str]:
+        return True, ""  # it pretends to be wodim, which can
 
-    def media(self) -> str:
-        return self.drives()[0].media
+    def drives(self) -> list[Drive]:
+        ids = ["D:", "E:"] if self._settings.get("demo_two_drives") else ["D:"]
+        found = []
+        for drive_id in ids:
+            with self._lock:
+                media, inserted = self._media[drive_id], self._inserted[drive_id]
+            if self._settings.get("demo_no_disc") and not inserted:
+                media = "none"
+            # Blank discs say who made them, as wodim -atip does on Linux, so speeds are kept per maker.
+            # A blank disc says how much it holds, as a real one does: an 80-minute CD-R holds a
+            # couple of seconds less than 80 minutes. The demo can pretend it's an 8 cm mini (21 minutes).
+            blank = media == "blank"
+            holds = (21 * 60 if self._settings.get("demo_mini_disc") else 359847 / 75) if blank else None
+            found.append(Drive(id=drive_id, name="DVD-RW drive (pretend)" if drive_id == "D:" else "CD-RW drive (pretend)",
+                               media=media, rewritable=False, maker="Pretend Media" if blank else "", capacity=holds))
+        return found
+
+    def media(self, drive_id: str = "D:") -> str:
+        return next((d.media for d in self.drives() if d.id == drive_id), "none")
 
     def close_tray(self, drive_id: str) -> None:
         """In the demo, closing the tray means a fresh blank disc went in."""
         with self._lock:
-            self._media, self._inserted = "blank", True
+            self._media[drive_id], self._inserted[drive_id] = "blank", True
 
     def eject(self, drive_id: str) -> None:
         pass
 
-    def erase(self, drive_id: str, progress, cancel) -> None:
+    def erase(self, drive_id: str, progress, cancel, log=None) -> None:
+        log = log or (lambda line: None)
+        log(f"$ demo-burner -v dev={drive_id} blank=fast   (pretend: the demo burns nothing)")
+        log("Blanking PMA, TOC, pregap")
         with self._lock:
-            self._media = "blank"
+            self._media[drive_id] = "blank"
+        log("Blanking time:   12.345s")
+        log("(it ended with exit code 0)")
         progress(1.0)
 
-    def _used_up(self) -> None:
+    def _used_up(self, drive_id: str) -> None:
         with self._lock:
-            self._media, self._inserted = "used", False  # the next burn needs a new disc
+            self._media[drive_id], self._inserted[drive_id] = "used", False  # the next burn needs a new disc
 
     def burn(self, drive_id, items: list[BurnItem], mode, speed, verify, eject, label, progress,
-             cancel: threading.Event) -> None:
+             cancel: threading.Event, log=None, cd_text: bool = False) -> None:
+        log = log or (lambda line: None)
+        x = {"max": 48, "24": 24, "16": 16, "8": 8}.get(speed, 16)
+        text = cd_text and mode == "audio"
+        self.last_cd_text = text
+        how = (f"-data {Path(items[0].path).name}" if mode == "iso" else "-data disc.iso" if mode == "mp3"
+               else "-dao -useinfo -text -pad -audio" if text else "-pad -audio")
+        log(f"$ demo-burner -v dev={drive_id} speed={x} {how} {len(items)} files   (pretend: the demo burns nothing)")
+        if text:
+            title, artist, names = cdtext.fit(label, cdtext.disc_performer([i.artist for i in items]),
+                                              [(i.title, i.artist) for i in items])
+            log(f"CD-Text: “{title}”{' by ' + artist if artist else ''}, with names for {len(names)} tracks")
+        log(f"Starting to write CD/DVD at speed {x:.1f} in real {'SAO' if text else 'TAO'} mode for single session.")
+        # Where each track ends, as a share of the whole disc, for the pretend progress lines.
+        sizes = [max(1.0, i.duration) for i in items] if mode == "audio" else [1.0]
+        ends, at = [], 0.0
+        for size in sizes:
+            at += size / sum(sizes)
+            ends.append(at)
         steps = 140
         fail = self._settings.get("demo_fail_burn")
         for step in range(1, steps + 1):
             if cancel.wait(0.1 * self._pace):
-                self._used_up()
+                self._used_up(drive_id)
+                log("(it ended with exit code 255: stopped)")
                 raise Cancelled()
             fraction = step / steps
             if fail and fraction >= self.FAIL_AT:
-                self._used_up()
+                self._used_up(drive_id)
+                log("Errno: 5 (Input/output error), write_g1 scsi sendcmd: no error")
+                log("Sense Key: 0x3 Medium Error, Segment 0 · Sense Code: 0x0C Qual 0x00 (write error)")
+                log("(it ended with exit code 255)")
                 raise EngineError("burn", "The drive reported a write error and stopped.")
+            if step % 10 == 0:
+                track = next(i for i, end in enumerate(ends) if fraction <= end + 1e-9)
+                start = ends[track - 1] if track else 0.0
+                mb = round(sizes[track] / 60 * 10.1)  # about 10 MB a minute of CD audio
+                done = round(mb * (fraction - start) / (ends[track] - start)) if ends[track] > start else mb
+                log(f"Track {track + 1:02d}: {done:4d} of {mb:4d} MB written (fifo 100%) [buf  99%]  {x:.1f}x.")
             progress(fraction)
-        self.last_burn = list(items)
-        self._used_up()
+        log("Fixating...")
+        log("Fixating time:   14.210s")
+        log("(it ended with exit code 0)")
+        self.last_burn, self.last_mode = list(items), mode
+        self._used_up(drive_id)
 
 
 class DemoReader:
     """Reads the pretend CD: the last disc burned in this session, or a little sample disc."""
 
-    def __init__(self, burner: DemoBurner, ffmpeg: Ffmpeg, pace: float):
+    def __init__(self, burner: DemoBurner, ffmpeg: Ffmpeg, pace: float, settings=None):
         self._burner = burner
         self._ffmpeg = ffmpeg
         self._pace = pace
+        self._settings = settings
+
+    def check(self, drive_id: str, expected: list[float], files: list[tuple[str, int]], mode: str,
+              cancel: threading.Event, log=None) -> None:
+        log = log or (lambda line: None)
+        if mode == "mp3":
+            log(f"Read back {len(files)} files (pretend)")
+            names = [f"“{name}”" for name, _size in files]
+        else:
+            log("Read back: " + ", ".join(f"track {n} {int(s) // 60}:{int(s) % 60:02d}" for n, s in enumerate(expected, 1)))
+            names = [f"Track {n}" for n in range(1, len(expected) + 1)]
+        for n, name in enumerate(names, 1):
+            if cancel.wait(0.5 * self._pace):  # long enough to see the Check step
+                raise Cancelled()
+            if self._settings is not None and self._settings.get("demo_fail_check") and n == min(2, len(names)):
+                log(f"{name}: read error in the middle (pretend)")
+                raise EngineError("verify", f"{name} wouldn’t read back in the middle.")
+            log(f"{name}: start, middle and end read fine (pretend)")
 
     def available(self) -> tuple[bool, str]:
         return True, ""
 
     def read(self, drive_id: str) -> list[DiscTrack]:
         time.sleep(0.6 * self._pace)
-        media = self._burner.media()
+        media = self._burner.media(drive_id)
         if media == "none":
             raise EngineError("disc", "There’s no disc in the drive.")
         if media == "blank":
             raise EngineError("disc", "That disc is blank, so there’s nothing on it to edit.")
+        if self._burner.last_mode == "iso":  # a disc image went on last: a data disc
+            raise EngineError("disc", "There’s no music on this disc that BurnIT can read.")
         if self._burner.last_burn:
             return [DiscTrack(n, item.duration, f"Track {n}") for n, item in enumerate(self._burner.last_burn, 1)]
         return [DiscTrack(n, float(SAMPLES[i][2]), f"Track {n}") for n, i in enumerate((4, 7, 1, 12, 9), 1)]
@@ -266,7 +342,7 @@ def demo_engines(settings, ffmpeg: Ffmpeg | None = None, pace: float = 1.0) -> E
         resolver=DemoResolver(pace),
         downloader=DemoDownloader(ffmpeg, pace),
         burner=burner,
-        reader=DemoReader(burner, ffmpeg, pace),
+        reader=DemoReader(burner, ffmpeg, pace, settings),
         tools=tools,
         demo=True,
     )

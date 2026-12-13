@@ -11,6 +11,7 @@
   var engineDot = document.getElementById('engine-dot');
   var engineText = document.getElementById('engine-text');
 
+  var COVER_PIXELS = 1200;  // the saved cover, across: about 250 dpi on a 12 cm case insert
   var PHASE_SCREEN = {
     setup: 'setup', burning: 'burning', done: 'done', no_disc: 'nodisc',
     download_problems: 'problems', burn_failed: 'burnfailed'
@@ -30,7 +31,12 @@
   /* ---------- drawing ---------- */
   function enter(name) {
     if (name === 'burning') { ui.confirmCancel = false; }
-    if (name === 'burnfailed') { ui.retrySpeed = '8'; }
+    if (name === 'burnfailed') {
+      ui.retrySpeed = state.failure && state.failure.speed ? B.screens.helpers.slower(state.failure.speed) : '8';
+      // Fetched now, so Copy details can copy straight away: a copy has to happen in the click itself.
+      ui.burnLog = '';
+      send('burn_log', [], true).then(function (r) { ui.burnLog = r.ok ? r.text : ''; });
+    }
     if (name === 'problems') { ui.problemIds = []; }
     if (name !== 'burn') { ui.renaming = null; ui.addError = ''; }
     if (name !== 'library') { ui.renamingLib = ui.removingLib = null; }
@@ -88,7 +94,7 @@
     // which sits in a container query, is redrawn: removing a track jumped the page up.
     // Put it back before anything is drawn.
     if (keepY !== null && window.scrollY !== keepY) { window.scrollTo(0, keepY); }
-    B.discMusic.update(discSongs(name), state.settings.disc_music && !ui.playing && !reduceMotion());
+    B.discMusic.update(discSongs(name), state.settings.disc_music && !reduceMotion(), !!ui.playing);
     if (fresh) {
       // Only after the switches and fields are filled in, so nothing animates into place.
       window.scrollTo(0, 0);
@@ -136,13 +142,18 @@
     if (name === 'burn') {
       tracks = state.disc.tracks.filter(function (t) { return t.fits && t.start !== null; });
     } else if (name === 'done' && state.done) {
-      tracks = state.done.tracks.map(function (x) {
-        var live = state.disc.tracks.filter(function (d) { return d.key === x.key; })[0];
-        return { key: x.key, duration: x.duration, has_audio: live ? live.has_audio : false };
-      });
+      tracks = doneTracks();
     }
     return tracks.filter(function (t) { return t.key && t.has_audio; })
       .map(function (t) { return { key: t.key, length: Number(t.duration) || 0 }; });
+  }
+
+  /* The Done screen's songs, and whether their audio is still here (it's the disc being made's). */
+  function doneTracks() {
+    return state.done.tracks.map(function (x) {
+      var live = state.disc.tracks.filter(function (d) { return d.key === x.key; })[0];
+      return { key: x.key, duration: x.duration, title: x.title, has_audio: live ? live.has_audio : false };
+    });
   }
 
   function bindFor(screen, name) {
@@ -204,6 +215,28 @@
     if (n && n.id !== ui.lastNotice) { ui.lastNotice = n.id; toast(n.text, n.tone); }
   }
 
+  /* Put text on the clipboard. The clipboard API where there is one; otherwise the old way, from a
+     hidden text box. Both need a click to be happening. */
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(function () { if (!copyOld(text)) { toast('Couldn’t copy the details.', 'error'); } });
+      return true;
+    }
+    return copyOld(text);
+  }
+  function copyOld(text) {
+    var box = document.createElement('textarea');
+    box.value = text;
+    box.setAttribute('readonly', '');
+    box.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(box);
+    box.select();
+    var done = false;
+    try { done = document.execCommand('copy'); } catch (e) { done = false; }
+    box.remove();
+    return done;
+  }
+
   function toast(text, tone) {
     if (!text) { return; }
     toastEl.textContent = text;
@@ -255,17 +288,69 @@
   /* While a track plays, its little progress bar keeps up. Nothing runs when nothing plays. */
   var ticking = false;
   function tick() {
-    if (!ui.playing) { ticking = false; return; }
-    var bar = root.querySelector('[data-play-bar]'), pos = B.listen.position();
+    if (!ui.playing && !ui.discKey) { ticking = false; return; }
+    var bar = root.querySelector('[data-play-bar]'), pos = ui.playing ? B.listen.position() : null;
+    if (!ui.playing && state) {  // the disc's own music: how far into its song
+      var now = B.discMusic.position(), t = now && state.disc.tracks.filter(function (x) { return x.key === now.key; })[0];
+      pos = t ? { at: now.at, of: Number(t.duration) || 0 } : null;
+    }
     if (bar && pos && pos.of) { bar.style.width = Math.min(100, 100 * pos.at / pos.of).toFixed(1) + '%'; }
     requestAnimationFrame(tick);
   }
+  function ticker() { if ((ui.playing || ui.discKey) && !ticking) { ticking = true; requestAnimationFrame(tick); } }
 
   B.listen.onchange(function (id) {
     ui.playing = id;
     render();
-    if (id && !ticking) { ticking = true; requestAnimationFrame(tick); }
+    ticker();
   });
+  // The track list shows which of the disc's songs its music is playing, and can pause it.
+  B.discMusic.onchange(function (key) {
+    ui.discKey = key;
+    render();
+    ticker();
+  });
+
+  /* What's playing now, {key, at}: a single song (B.listen), or the disc's own music. */
+  function nowPlaying() {
+    if (ui.playing) {
+      var t = trackById(ui.playing), p = B.listen.position();
+      return t && p ? { key: t.key, at: p.at } : null;
+    }
+    return B.discMusic.position();
+  }
+
+  /* Play one of the Burn screen's songs. One that's on the disc plays from the disc, like a CD
+     player: from the start of that song, on through the ones after it. The browser preview has
+     no songs to stream, and one that won't fit isn't on the disc: those play on their own. */
+  function playFrom(t) {
+    B.listen.stop();
+    if (B.audio.hasServer() && discSongs('burn').some(function (x) { return x.key === t.key; })) {
+      B.discMusic.jump(t.key, 0);
+      return;
+    }
+    B.listen.toggle(t.id, t.key, t.title, t.duration);
+  }
+
+  /* The Burn screen's disc: the songs on it, in order, with where each starts and ends. */
+  function songsOnDisc() {
+    return state.disc.tracks.filter(function (x) { return x.fits && x.start !== null && x.key; });
+  }
+
+  /* The song at t seconds into the Burn screen's disc, or in the 2-second gap after it. */
+  function songAt(onDisc, t) {
+    return onDisc.filter(function (x) { return x.start <= t && t < x.end; })[0] ||
+      onDisc.filter(function (x) { return x.end <= t && t < x.end + 2; })[0];
+  }
+
+  /* A click on the Burn screen's disc plays the song where it was clicked, from its start. */
+  B.spin.click = function (el, dist) {
+    if (!state || el.getAttribute('data-spin') !== 'capacity' || screenName() !== 'burn') { return; }
+    var r = dist * 100;
+    if (r < B.disc.INNER) { return; }  // the clear middle: no song there
+    var found = songAt(songsOnDisc(), B.disc.timeAt(r, state.capacity.capacity));
+    if (found && B.screens.helpers.audible(state, found)) { playFrom(found); }
+  };
 
   /* ---------- where the music is on each disc, for scratching ---------- */
   function onTrackAt(tracks, t, gap) {
@@ -289,23 +374,26 @@
 
   B.spin.source = function (el, dist) {
     if (!state) { return null; }
+    // Pressed in the clear middle, the music is where it would be at the very start (the
+    // grooves start there). A disc with no music makes the spin sound wherever it's held.
     var kind = el.getAttribute('data-spin'), r = dist * 100, hit = null;
-    if (r < B.disc.INNER) { return null; }  // the clear middle: no music there, just the spin sound
     if (kind === 'capacity') {
       // Only songs that will be on the CD: one that runs past the edge is drawn there, but won't be burned.
-      var t = B.disc.timeAt(r, state.capacity.capacity);
-      var onDisc = state.disc.tracks.filter(function (x) { return x.fits && x.start !== null && x.key; });
+      var onDisc = songsOnDisc();
       if (!onDisc.length) { return null; }
-      // The needle runs on through every song on the disc (see audio.js), so turning it goes
-      // from one to the next: pressed past the last one, it starts at that one's end.
-      var last = onDisc[onDisc.length - 1];
+      // Held, the disc scratches from wherever its music is now, not from where the hand landed
+      // (a click plays the song there instead: see B.spin.click). Before anything has played,
+      // from the start. The needle runs on through every song on the disc (see audio.js), so
+      // turning it goes from one to the next.
+      var last = onDisc[onDisc.length - 1], now = nowPlaying();
+      var playing = now && onDisc.filter(function (x) { return x.key === now.key; })[0];
+      var t = playing ? playing.start + Math.max(0, Math.min(now.at, Number(playing.duration) || 0)) : onDisc[0].start;
       t = Math.max(onDisc[0].start, Math.min(t, last.start + (Number(last.duration) || 0)));
       var line = { t: t, tracks: onDisc.map(function (x) {
         return { key: x.key, id: x.id, title: x.title || '', start: x.start, end: x.end, length: Number(x.duration) || 0,
           seed: x.title || x.key, heard: heard(x) };
       }) };
-      var found = onDisc.filter(function (x) { return x.start <= t && t < x.end; })[0] ||
-        onDisc.filter(function (x) { return x.end <= t && t < x.end + 2; })[0] || last;  // the gap after a song: its end
+      var found = songAt(onDisc, t) || last;
       var offset = Math.max(0, Math.min(found.duration - 0.5, t - found.start));
       if (!heard(found)) { return { key: null, line: line }; }  // the spin sound here, music further along
       return { key: found.key, at: offset, seed: found.title || found.key, length: Number(found.duration) || 0, tune: false, line: line };
@@ -315,10 +403,7 @@
         hit = onTrackAt(entry.tracks, B.disc.timeAt(r, B.screens.helpers.capacityFor(entry.mode, state)), entry.mode === 'mp3' ? 0 : 2);
       }
     } else if (kind === 'done' && state.done) {
-      var tracks = state.done.tracks.map(function (x) {
-        var live = state.disc.tracks.filter(function (d) { return d.key === x.key; })[0];
-        return { key: x.key, duration: x.duration, title: x.title, has_audio: live ? live.has_audio : false };
-      });
+      var tracks = doneTracks();
       var gap = state.done.mode === 'mp3' ? 0 : 2;
       var total = tracks.reduce(function (n, x) { return n + (Number(x.duration) || 0) + gap; }, 0) || 1;
       hit = onTrackAt(tracks, B.disc.timeAt(r, total), gap);
@@ -402,6 +487,7 @@
   }
 
   function trackById(id) { return state.disc.tracks.filter(function (t) { return t.id === id; })[0]; }
+  B.snapshot = function () { return state; };  // for the tests: what the page is showing
 
   /* Renaming in place: a track on the Burn screen, or a disc in the library. */
   var RENAMES = {
@@ -453,7 +539,10 @@
     },
     play: function (el) {
       var t = trackById(el.getAttribute('data-id'));
-      if (t) { B.listen.toggle(t.id, t.key, t.title, t.duration); }
+      if (!t) { return; }
+      if (ui.playing === t.id) { B.listen.stop(); return; }  // playing it: pause
+      if (ui.discKey && ui.discKey === t.key) { B.discMusic.pause(); return; }
+      playFrom(t);
     },
     chooseFiles: function () {
       return send('choose_files').then(function (r) { if (r.ok && r.added) { B.sound.play('pop'); } });
@@ -478,13 +567,39 @@
     continueBurn: function () { B.sound.play('thunk'); return send('continue_burn'); },
     eraseBurn: function () { return send('erase_and_burn'); },
     exportFolder: function () { return send('export_folder'); },
+    exportImage: function () { return send('export_image'); },
+    burnImage: function () { return send('burn_image'); },
+    copyLog: function () {
+      function copy(text) {
+        var done = copyText(text);
+        toast(done ? 'Copied. Paste it into a message to whoever’s helping.' : 'Couldn’t copy the details. Try once more.',
+          done ? '' : 'error');
+      }
+      if (ui.burnLog) { copy(ui.burnLog); return; }
+      return send('burn_log', [], true).then(function (r) {  // not fetched yet: try anyway
+        if (!r.ok) { toast(r.message, 'error'); return; }
+        ui.burnLog = r.text;
+        copy(r.text);
+      });
+    },
     cancelAsk: function () { ui.confirmCancel = true; render(); },
     cancelNo: function () { ui.confirmCancel = false; render(); },
     cancelYes: function () { ui.confirmCancel = false; return send('cancel_burn'); },
     retryBurn: function () { return send('retry_burn', [ui.retrySpeed]); },
+    retrySlow: function () { return send('retry_burn', ['8']); },
+    changeSpeed: function () {
+      ui.changingSpeed = true; render();
+      var pick = document.getElementById('drive-speed');
+      if (pick) { pick.focus(); }
+    },
+    keepSpeed: function () { ui.changingSpeed = false; render(); },
     backToTracks: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
-    anotherCopy: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
+    burnMore: function (el) { ui.screen = 'burn'; return send('burn_more', [Number(el.getAttribute('data-count'))]); },
+    skipCopy: function () { return send('skip_copy'); },
+    stopCopies: function () { return send('stop_copies'); },
     finish: function () { ui.screen = 'library'; return send('new_disc').then(render); },
+    // After burning a disc image: the disc being made on the Burn screen stays as it was.
+    leaveImage: function () { ui.screen = 'library'; return send('dismiss').then(render); },
     newDisc: function () { B.listen.stop(); ui.screen = 'burn'; return send('new_disc').then(render); },
     finishSetup: function () { ui.screen = 'library'; return send('finish_setup').then(render); },
     setting: function (el) {
@@ -501,8 +616,16 @@
         toast('Couldn’t reach the clipboard.', 'error');
       }
     },
-    notYet: function () { toast('That one comes in a later step.'); }
+    // The Done screen's cover, drawn here as a picture: Python saves it, or prints it on a case insert.
+    saveCover: function () { return sendCover('save_cover'); },
+    printInsert: function () { return sendCover('print_insert'); }
   };
+
+  /* The Done screen's cover, drawn as a PNG, for Python to save or print on a case insert. */
+  function sendCover(command) {
+    var d = state.done;
+    return d ? send(command, [B.disc.coverImage(d.colors, d.id, COVER_PIXELS)]) : null;
+  }
 
   var QUIET = { play: 1, rename: 1, remove: 1, continueBurn: 1, renameLibrary: 1, removeLibraryYes: 1 };  // these make their own sounds
 
@@ -559,6 +682,13 @@
     var input = el.getAttribute('data-input');
     if (input === 'rename') { send('rename_disc', [el.value]); }
     if (input === 'retrySpeed') { ui.retrySpeed = el.value; B.sound.play('tick'); }
+    if (input === 'copies') { B.sound.play('tick'); send('set_copies', [Number(el.value)]); }
+    if (input === 'drive') { B.sound.play('tick'); send('choose_drive', [el.value]).then(render); }
+    if (input === 'driveSpeed') {
+      ui.changingSpeed = false;
+      B.sound.play('tick');
+      send('set_drive_speed', [el.value]).then(render);
+    }
   });
 
   document.addEventListener('keydown', function (e) {

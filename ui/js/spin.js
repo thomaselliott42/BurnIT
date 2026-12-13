@@ -3,7 +3,8 @@
    Every disc with data-spin turns with a bit of weight to it: hovering the "Burn a new CD"
    card spins its disc up, and moving away lets it slow down again rather than jumping
    back. Discs with data-grab can be held and turned by hand to scratch through their
-   music (see audio.js); let go and they coast back to their resting speed.
+   music (see audio.js); let go and they coast back to their resting speed. A quick click
+   that doesn't turn it is a click (see BurnIT.spin.click).
 
    A disc turning at a steady speed is handed to the browser's own animation, which runs
    without waking the page for every frame. Script only steps a disc while its speed is
@@ -17,6 +18,7 @@
   var HOVER = 560;      // the hero disc, while the pointer is over its card
   var BURN = 330;       // a disc being burnt
   var SECONDS_PER_TURN = 1.8;
+  var CLICK_MS = 400;   // let go sooner than this, without turning it, and it's a click
   var discs = [];
   var grabbed = null;
   var calm = false;      // reduced motion: nothing turns by itself
@@ -112,7 +114,8 @@
     var at = angleAt(d, e);
     if (at.dist > 1.02) { return; }  // outside the disc's circle
     land(d);
-    grabbed = { disc: d, angle: at.angle, time: performance.now(), x: e.clientX, y: e.clientY, moved: false, vel: 0 };
+    grabbed = { disc: d, angle: at.angle, time: performance.now(), x: e.clientX, y: e.clientY, moved: false, vel: 0,
+      down: performance.now(), dist: at.dist };
     d.vel = 0;
     // One sound at a time: a disc still coasting from a throw goes quiet (and stops steering it).
     discs.forEach(function (o) { o.coasting = false; });
@@ -191,6 +194,8 @@
     } else {
       B.scratch.release();
       d.coasting = false;
+      // Pressed and let go without turning it: a click, on the place it was pressed.
+      if (performance.now() - g.down < CLICK_MS && B.spin.click) { B.spin.click(d.el, g.dist); }
     }
   }
   document.addEventListener('pointerup', letGo);
@@ -258,10 +263,10 @@
   B.spin = {
     attach: attach,
     source: null,  // set by app.js: function (el, distanceFromCentre 0..1) -> {key, at, seed} | null
+    click: null,   // set by app.js: function (el, distanceFromCentre 0..1), for a click on a disc
     calm: function (on) {
       if (calm !== !!on) { calm = !!on; wake(); }
-    },
-    grabbing: function () { return !!grabbed; }
+    }
   };
   /* app.js sets this while the laser is on: the disc on the burning screen speeds up. */
   Object.defineProperty(B.spin, 'burning', {

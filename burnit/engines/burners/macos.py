@@ -43,9 +43,10 @@ def parse_list(text: str) -> list[tuple[str, str]]:
 
 
 def parse_status(text: str) -> dict:
-    """`drutil status` -> {"media": blank|used|none|wrong, "rewritable": bool, "device": "/dev/disk4", "type": "CD-R"}"""
+    """`drutil status` -> {"media": blank|used|none|wrong, "rewritable": bool, "device": "/dev/disk4", "type": "CD-R",
+    "seconds": how much audio the free space holds (blocks, 75 to a second), or None}"""
     low = text.lower()
-    info = {"media": "none", "rewritable": False, "device": "", "type": ""}
+    info = {"media": "none", "rewritable": False, "device": "", "type": "", "seconds": None}
     if "no media" in low or "media is busy" in low:
         return info
     m = re.search(r"Type:\s*(\S+)", text)
@@ -59,6 +60,8 @@ def parse_status(text: str) -> dict:
     if not info["type"].upper().startswith("CD"):
         info["media"] = "wrong"  # a DVD or Blu-ray: can't be an audio CD
         return info
+    m = re.search(r"Space Free:.*?blocks:\s*(\d+)", text)
+    info["seconds"] = int(m.group(1)) / 75 if m and int(m.group(1)) > 0 else None
     info["rewritable"] = "erasable" in writability or info["type"].upper() == "CD-RW"
     info["media"] = "blank" if "blank" in writability else "used"
     return info
@@ -113,6 +116,7 @@ def track_files(folder: Path) -> list[tuple[int, Path, str]]:
 
 class MacBurner:
     audio_format = "aiff"
+    verifies_itself = True  # drutil reads the disc back as part of burning, unless told -noverify
 
     def available(self) -> tuple[bool, str]:
         return (True, "") if Path(drutil()).exists() else (False, "drutil is missing from this Mac.")
@@ -128,7 +132,8 @@ class MacBurner:
                 status = parse_status(run([drutil(), "-drive", index, "status"]).stdout)
             except Exception:
                 status = {"media": "none", "rewritable": False}
-            found.append(Drive(id=index, name=name, media=status["media"], rewritable=status["rewritable"]))
+            found.append(Drive(id=index, name=name, media=status["media"], rewritable=status["rewritable"],
+                               capacity=status.get("seconds") if status["media"] == "blank" else None))
         return found
 
     def status(self, drive_id: str) -> dict:
@@ -141,19 +146,23 @@ class MacBurner:
     def eject(self, drive_id: str) -> None:
         run([drutil(), "-drive", drive_id, "tray", "eject"])
 
-    def erase(self, drive_id: str, progress, cancel: threading.Event) -> None:
-        code, output = stream([drutil(), "-drive", drive_id, "erase", "quick"], lambda line: None, cancel)
+    def erase(self, drive_id: str, progress, cancel: threading.Event, log=None) -> None:
+        code, output = stream([drutil(), "-drive", drive_id, "erase", "quick"], lambda line: None, cancel, log=log)
         if code != 0:
             raise EngineError("burn", f"Wiping the disc failed: {last_error(output)}")
         progress(1.0)
 
+    def cd_text(self) -> tuple[bool, str]:
+        return False, "The Mac’s burning tool (drutil) can’t write song names onto a disc."
+
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress, cancel: threading.Event) -> None:
-        folder = Path(items[0].path).parent  # the converted files, named so they sort in order
+             eject: bool, label: str, progress, cancel: threading.Event, log=None, cd_text: bool = False) -> None:
+        # The converted files, named so they sort in order; or a disc image, which drutil burns as it is.
+        source = Path(items[0].path) if mode == "iso" else Path(items[0].path).parent
         args = [drutil(), "-drive", drive_id, "burn"]
         if mode == "mp3":
             args += ["-nohfsplus", "-noudf"]  # plain ISO 9660 + Joliet, what car stereos read
-        else:
+        elif mode == "audio":
             args.append("-audio")
         if SPEEDS.get(speed):
             args += ["-speed", str(SPEEDS[speed])]
@@ -161,7 +170,7 @@ class MacBurner:
             args.append("-noverify")
         if not eject:
             args.append("-mount")  # keep the disc in (and open it) rather than pushing it out
-        args.append(str(folder))
+        args.append(str(source))
 
         stage = {"name": ""}
 
@@ -176,8 +185,10 @@ class MacBurner:
             elif stage["name"] in ("closing", "verifying", "finishing"):
                 progress(1.0)
 
-        code, output = stream(args, on_line, cancel)
+        code, output = stream(args, on_line, cancel, log=log)
         if code != 0 or "burn failed" in output.lower():
+            if stage["name"] == "verifying":  # it burned all the way, then didn't read back
+                raise EngineError("verify", f"drutil couldn’t read it back: {last_error(output)}")
             raise EngineError("burn", f"The drive stopped: {last_error(output)}")
 
 
@@ -218,3 +229,7 @@ class MacReader:
         if not path.is_file():
             raise EngineError("disc", "The CD came out before it was copied. Put it back and retry.")
         return path  # ffmpeg reads straight from the disc
+
+    def check(self, drive_id: str, expected, files, mode: str, cancel, log=None) -> None:
+        # Never needed: MacBurner.verifies_itself, as drutil checks the disc while burning.
+        raise EngineError("unchecked", "On a Mac, drutil checks the disc while it burns.")

@@ -12,10 +12,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from .controller import MUSIC_FILES, Controller
+from .controller import CUE_SHEETS, MUSIC_FILES, Controller
 
-# What the file picker offers: music files first, anything as a way out.
-FILE_TYPES = ("Music files (" + ";".join(f"*{ext}" for ext in sorted(MUSIC_FILES)) + ")", "All files (*.*)")
+# What the file picker offers: music files and disc images first, anything as a way out.
+FILE_TYPES = ("Music files and disc images (" + ";".join(f"*{ext}" for ext in sorted(MUSIC_FILES | CUE_SHEETS)) + ")",
+              "All files (*.*)")
+IMAGE_TYPES = ("Disc image (*.cue)",)
+ISO_TYPES = ("Disc image (*.iso)",)
+COVER_TYPES = ("PNG image (*.png)",)
 
 
 def _text(value: Any, limit: int = 2000) -> str:
@@ -117,6 +121,24 @@ class Api:
     def continue_burn(self) -> dict:
         return self._controller.continue_burn()
 
+    def choose_drive(self, choice: Any) -> dict:
+        """The burner to burn on: a drive's id from the list, or "all" for every burner at once."""
+        return self._controller.choose_drive(_text(choice, 200))
+
+    def set_copies(self, count: Any) -> dict:
+        """How many copies the next burn makes, 1 to 10."""
+        return self._controller.set_copies(_int(count))
+
+    def burn_more(self, count: Any) -> dict:
+        """From the Done screen: burn the same disc again, 1 to 10 more times."""
+        return self._controller.burn_more(_int(count))
+
+    def skip_copy(self) -> dict:
+        return self._controller.skip_copy()
+
+    def stop_copies(self) -> dict:
+        return self._controller.stop_copies()
+
     def erase_and_burn(self) -> dict:
         return self._controller.erase_and_burn()
 
@@ -126,8 +148,15 @@ class Api:
     def retry_burn(self, speed: Any = "8") -> dict:
         return self._controller.retry_burn(_text(speed, 4))
 
+    def set_drive_speed(self, speed: Any) -> dict:
+        """The burn speed for the burner (and the kind of disc in it): max, 24, 16 or 8."""
+        return self._controller.set_drive_speed(_text(speed, 4))
+
     def cancel_burn(self) -> dict:
         return self._controller.cancel_burn()
+
+    def burn_log(self) -> dict:
+        return self._controller.burn_log()
 
     def dismiss(self) -> dict:
         return self._controller.dismiss()
@@ -137,6 +166,33 @@ class Api:
         if not folder:
             return {"ok": False, "message": ""}  # the user closed the picker
         return self._controller.export_folder(folder)
+
+    def export_image(self) -> dict:
+        """The disc as a CUE/BIN image, saved where the person picks in the system's own save
+        dialog. The page never names a path itself."""
+        check = self._controller.image_name()
+        if not check["ok"]:
+            return check
+        picked, answer = self._pick_one(save_as=check["file_name"], file_types=IMAGE_TYPES)
+        return self._controller.export_image(picked) if picked else answer
+
+    def save_cover(self, png: Any) -> dict:
+        """The Done screen's cover, drawn by the page as a PNG, saved where the person picks in
+        the system's own save dialog."""
+        check = self._controller.cover_name()
+        if not check["ok"]:
+            return check
+        picked, answer = self._pick_one(save_as=check["file_name"], file_types=COVER_TYPES)
+        return self._controller.save_cover(picked, png if isinstance(png, str) else "") if picked else answer
+
+    def print_insert(self, png: Any) -> dict:
+        """A case insert for the Done screen's disc, with the cover the page drew, to print."""
+        return self._controller.print_insert(png if isinstance(png, str) else "")
+
+    def burn_image(self) -> dict:
+        """Burn an .iso disc image as it is, picked in the system's own file dialog."""
+        picked, answer = self._pick_one(file_types=ISO_TYPES)
+        return self._controller.burn_image(picked) if picked else answer
 
     # Setup, engine and settings
     def finish_setup(self) -> dict:
@@ -155,6 +211,29 @@ class Api:
 
     def clear_cache(self) -> dict:
         return self._controller.clear_cache()
+
+    def _pick_one(self, file_types: tuple, save_as: str = "") -> tuple[str, dict]:
+        """One file, picked in the system's own dialog: a save dialog suggesting save_as, or an
+        open one. Returns (its path, {}), or ("", what to answer): no dialog here, or closed."""
+        what = "save dialog" if save_as else "file picker"
+        if self._window is None:
+            return "", {"ok": False, "message": f"The {what} isn’t available here."}
+        try:
+            import webview  # imported here so the tests don't need a GUI
+
+            if save_as:
+                picked = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=save_as,
+                                                         file_types=file_types)
+            else:
+                picked = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                                         file_types=file_types)
+        except Exception:
+            return "", {"ok": False, "message": f"Couldn’t open the {what}."}
+        if isinstance(picked, (list, tuple)):
+            picked = picked[0] if picked else None
+        if not picked:
+            return "", {"ok": False, "message": ""}  # the person closed the dialog
+        return str(picked), {}
 
     def _choose_folder(self) -> str:
         if self._window is None:

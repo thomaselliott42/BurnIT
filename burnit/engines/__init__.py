@@ -22,6 +22,8 @@ class EngineError(Exception):
       engine                       -> update the download engine, then retry
       disc                         -> put the CD back / clean it, then retry
       burn                         -> try again with a new disc
+      verify                       -> the disc burned but doesn't read back properly: burn another, slower
+      unchecked                    -> the disc couldn't be checked after burning (the message says why)
       setup                        -> something needs installing (the message says what)
     """
 
@@ -51,6 +53,8 @@ class Drive:
     name: str
     media: str               # blank | none | used
     rewritable: bool = False  # a CD-RW that could be wiped
+    maker: str = ""          # who made the blank disc in it, where the system says (wodim -atip does)
+    capacity: float | None = None  # seconds of audio the blank disc in it holds, read from the disc
 
 
 @dataclass
@@ -72,6 +76,7 @@ class DiscTrack:
 
 
 ProgressFn = Callable[[float], None]
+LogFn = Callable[[str], None]  # one line for the burn log (see burnlog.py)
 
 
 class Resolver(Protocol):
@@ -90,6 +95,9 @@ class Downloader(Protocol):
 
 class Burner(Protocol):
     audio_format: str  # what each audio track should be converted to: wav | aiff | raw
+    # True where the burning tool reads the disc back itself when burn() is asked to verify
+    # (macOS's drutil). Elsewhere the reader's check() does it, after burn() and before ejecting.
+    verifies_itself: bool
 
     def available(self) -> tuple[bool, str]:
         """Whether this computer can burn, and if not, what to install."""
@@ -100,12 +108,23 @@ class Burner(Protocol):
 
     def eject(self, drive_id: str) -> None: ...
 
-    def erase(self, drive_id: str, progress: ProgressFn, cancel: threading.Event) -> None:
+    def erase(self, drive_id: str, progress: ProgressFn, cancel: threading.Event, log: LogFn | None = None) -> None:
         """Quick-erase a CD-RW."""
 
+    def cd_text(self) -> tuple[bool, str]:
+        """Whether burn(cd_text=True) writes each track's name and artist onto an audio CD
+        (CD-Text), and if not, why not, in plain words."""
+
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress: ProgressFn, cancel: threading.Event) -> None:
-        """Write the tracks (audio) or files (mp3) to the disc. progress(0..1) for the whole job."""
+             eject: bool, label: str, progress: ProgressFn, cancel: threading.Event, log: LogFn | None = None,
+             cd_text: bool = False) -> None:
+        """Write the tracks (audio) or files (mp3) to the disc. progress(0..1) for the whole job.
+        mode "iso": items is one disc image (an .iso), written to the disc as it is.
+
+        label is the disc's name. With cd_text, an audio CD also gets the disc's and each item's
+        title and artist as CD-Text, where cd_text() says this burner can.
+        log gets the command run and every line the burning tool prints (or, where there are no
+        lines, as with IMAPI2, its progress about once a second), for the burn log."""
 
 
 class DiscReader(Protocol):
@@ -117,6 +136,16 @@ class DiscReader(Protocol):
     def extract(self, drive_id: str, track: DiscTrack, workdir: Path, progress: ProgressFn,
                 cancel: threading.Event) -> Path:
         """Copy one track off the CD. Returns a file ffmpeg can read."""
+
+    def check(self, drive_id: str, expected: list[float], files: list[tuple[str, int]], mode: str,
+              cancel: threading.Event, log: LogFn | None = None) -> None:
+        """Read a disc that was just burned back, in about a minute at most.
+
+        Audio: the tracks' number and lengths (expected, in seconds) must match, allowing for
+        the 2-second gaps, and a few seconds at the start, middle and end of each must read.
+        MP3: every file (name, size in bytes) must be there at its size.
+        Raises EngineError("verify") if the disc doesn't read back properly, and
+        EngineError("unchecked") if this computer can't check it (saying why)."""
 
 
 class Tools(Protocol):

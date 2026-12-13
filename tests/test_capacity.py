@@ -42,3 +42,16 @@ def test_audio_cds_stop_at_99_tracks():
     s = capacity.summarize([track(i, 10) for i in range(100)], "audio")
     assert s["too_many"] and s["over"]
     assert s["slots"][98]["fits"] and not s["slots"][99]["fits"]
+
+
+def test_the_blank_disc_in_the_drive_says_how_much_it_holds():
+    tracks = [track(1, 4000), track(2, 900)]  # 81:44 with the gaps
+    assert capacity.summarize(tracks, "audio", 80)["over"]
+    ninety = capacity.summarize(tracks, "audio", 80, disc_seconds=404850 / 75)  # a 90-minute disc
+    assert ninety["capacity"] == 5398 and not ninety["over"] and ninety["from_disc"]
+    mini = capacity.summarize([track(1, 1500)], "audio", 80, disc_seconds=21 * 60)
+    assert mini["over"] and mini["capacity"] == 1260
+    assert not capacity.summarize(tracks, "audio", 80)["from_disc"]
+    mp3 = capacity.summarize(tracks, "mp3", 80, disc_seconds=21 * 60)  # MP3 CDs go by megabytes:
+    assert round(mp3["capacity_mb"]) == 185 and mp3["from_disc"]  # 21 minutes of 2048-byte sectors
+    assert mp3["capacity"] == 21 * 60 * 75 * 2048 / capacity.BYTES_PER_SECOND

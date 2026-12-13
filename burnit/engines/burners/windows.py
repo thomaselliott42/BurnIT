@@ -12,10 +12,11 @@ import contextlib
 import ctypes
 import struct
 import threading
+import time
 from pathlib import Path
 
 from .. import BurnItem, Cancelled, DiscTrack, Drive, EngineError
-from . import SPEEDS, overall
+from . import CHECK_SECONDS, SPEEDS, SPOT, clock, compare_files, compare_tracks, overall, spots, where
 
 # IMAPI_MEDIA_PHYSICAL_TYPE
 CDROM, CDR, CDRW = 1, 2, 3
@@ -71,34 +72,52 @@ def find_recorder(drive_id: str):
     raise EngineError("burn", f"The burner {drive_id} isn’t connected any more.")
 
 
-def media_of(rec) -> tuple[str, bool]:
+def media_of(rec) -> tuple[str, bool, float | None]:
+    """(blank | used | none | wrong, whether it's a CD-RW, how many seconds of audio a blank one holds)."""
     fmt = dispatch("IMAPI2.MsftDiscFormat2Data")
     try:
         if not fmt.IsRecorderSupported(rec):
-            return "none", False
+            return "none", False, None
         fmt.Recorder = rec
         kind = fmt.CurrentPhysicalMediaType
     except Exception:  # no disc, a disc still spinning up, or one IMAPI2 can't use
-        return "none", False
+        return "none", False, None
     if kind == CDROM:
-        return "used", False  # a pressed CD from a shop: one to read with Edit a disc, never to burn
+        return "used", False, None  # a pressed CD from a shop: one to read with Edit a disc, never to burn
     if kind not in (CDR, CDRW):
-        return ("wrong", False) if kind else ("none", False)
+        return ("wrong", False, None) if kind else ("none", False, None)
     try:
         blank = bool(fmt.MediaHeuristicallyBlank)
     except Exception:
         blank = False
-    return ("blank" if blank else "used"), kind == CDRW
+    seconds = None
+    if blank:
+        try:
+            free = int(fmt.FreeSectorsOnMedia)  # 75 sectors are a second of audio
+            seconds = free / 75 if free > 0 else None
+        except Exception:
+            seconds = None
+    return ("blank" if blank else "used"), kind == CDRW, seconds
+
+
+# What IMAPI2 says it's doing (IMAPI_FORMAT2_TAO_WRITE_ACTION, IMAPI_FORMAT2_DATA_WRITE_ACTION).
+TAO_ACTIONS = {0: "unknown", 1: "preparing", 2: "writing", 3: "finishing"}
+DATA_ACTIONS = {0: "checking the disc", 1: "formatting", 2: "getting the drive ready", 3: "calibrating the laser",
+                4: "writing", 5: "finishing", 6: "done", 7: "verifying"}
 
 
 class Progress:
-    """Turns IMAPI2's Update events into one 0..1 figure for the whole disc."""
+    """Turns IMAPI2's Update events into one 0..1 figure for the whole disc, and notes them in
+    the burn log about once a second (IMAPI2 prints nothing, so this is all there is to see)."""
 
-    def __init__(self, durations: list[float], report, cancel: threading.Event):
+    def __init__(self, durations: list[float], report, cancel: threading.Event, log=None, actions=TAO_ACTIONS):
         self.durations = durations
         self.report = report
         self.cancel = cancel
         self.index = 0  # which track is being written (0-based)
+        self.log = log
+        self.actions = actions
+        self.logged: tuple[float, int] | None = None  # (when, last sector written) at the last log line
 
     def update(self, source, args) -> None:
         try:
@@ -106,7 +125,9 @@ class Progress:
             start, count, last = ev.StartLba, ev.SectorCount, ev.LastWrittenLba
             fraction = (last - start) / count if count else 0.0
         except Exception:
-            fraction = 0.0
+            ev, fraction = None, 0.0
+        if ev is not None and self.log is not None:
+            self.note(ev)
         self.report(overall(self.durations, self.index, fraction))
         if self.cancel.is_set():  # IMAPI2 lets you cancel from inside its own progress event
             try:
@@ -114,6 +135,36 @@ class Progress:
             except Exception:
                 with contextlib.suppress(Exception):
                     source.CancelWrite()
+
+
+    def note(self, ev, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        if self.logged is not None and now - self.logged[0] < 1.0:
+            return
+        parts = []
+
+        def get(name):
+            try:
+                return getattr(ev, name)
+            except Exception:  # not every kind of event has every figure
+                return None
+
+        action = get("CurrentAction")
+        if action is not None:
+            parts.append(self.actions.get(int(action), f"action {action}"))
+        track = get("CurrentTrackNumber")
+        if track:
+            parts.append(f"track {track}")
+        last, start, count = get("LastWrittenLba"), get("StartLba"), get("SectorCount")
+        if last is not None and count:
+            parts.append(f"sector {last - (start or 0)} of {count}")
+        if last is not None and self.logged is not None and now > self.logged[0] and last >= self.logged[1]:
+            parts.append(f"about {(last - self.logged[1]) / (now - self.logged[0]) / 75:.1f}x")  # 75 sectors a second is 1x
+        used, total = get("UsedSystemBuffer"), get("TotalSystemBuffer")
+        if used is not None and total:
+            parts.append(f"buffer {100 * used // total}% full")
+        self.logged = (now, last if last is not None else (self.logged[1] if self.logged else 0))
+        self.log("IMAPI2: " + (", ".join(parts) or "busy"))
 
 
 def dispatch_of(obj):
@@ -145,8 +196,21 @@ def stream_of(path: Path):
     return stream
 
 
+def file_stream(path: Path):
+    """An IStream reading a file where it is (a disc image can be 700 MB), or failing that, a copy
+    in memory (stream_of)."""
+    try:
+        from win32com.shell import shell
+        from win32com.storagecon import STGM_READ, STGM_SHARE_DENY_WRITE
+
+        return shell.SHCreateStreamOnFileEx(str(path), STGM_READ | STGM_SHARE_DENY_WRITE, 0, False, None)
+    except Exception:
+        return stream_of(path)
+
+
 class WindowsBurner:
     audio_format = "raw"  # 44.1 kHz 16-bit stereo, whole 2352-byte sectors, no header
+    verifies_itself = False
 
     def available(self) -> tuple[bool, str]:
         try:
@@ -163,9 +227,9 @@ class WindowsBurner:
             with com():
                 found = []
                 for letter, rec in recorders():
-                    media, rewritable = media_of(rec)
+                    media, rewritable, seconds = media_of(rec)
                     name = f"{letter} {str(rec.VendorId).strip()} {str(rec.ProductId).strip()}".strip()
-                    found.append(Drive(id=letter, name=name, media=media, rewritable=rewritable))
+                    found.append(Drive(id=letter, name=name, media=media, rewritable=rewritable, capacity=seconds))
                 return found
         except Exception:
             return []
@@ -181,7 +245,9 @@ class WindowsBurner:
         with com(), contextlib.suppress(Exception):
             find_recorder(drive_id).EjectMedia()
 
-    def erase(self, drive_id: str, progress, cancel: threading.Event) -> None:
+    def erase(self, drive_id: str, progress, cancel: threading.Event, log=None) -> None:
+        log = log or (lambda line: None)
+        log(f"IMAPI2: quick erase of the disc in {drive_id}")
         with com():
             rec = find_recorder(drive_id)
             eraser = dispatch("IMAPI2.MsftDiscFormat2Erase")
@@ -191,26 +257,44 @@ class WindowsBurner:
             try:
                 eraser.EraseMedia()
             except Exception as e:
+                log(f"IMAPI2: erasing failed with error 0x{hresult(e):08X}")
                 raise EngineError("burn", f"Wiping the disc failed (0x{hresult(e):08X}).") from e
+        log("IMAPI2: erased")
         progress(1.0)
 
+    def cd_text(self) -> tuple[bool, str]:
+        return False, "Windows’ burning service (IMAPI2) can’t write song names onto a disc."
+
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress, cancel: threading.Event) -> None:
+             eject: bool, label: str, progress, cancel: threading.Event, log=None, cd_text: bool = False) -> None:
         import win32com.client
 
+        log = log or (lambda line: None)
         with com():
             rec = find_recorder(drive_id)
             rec.AcquireExclusiveAccess(True, "BurnIT")
             try:
-                if mode == "mp3":
-                    self._burn_data(rec, items, speed, label, progress, cancel, win32com.client)
+                which = f" ({str(rec.VendorId).strip()} {str(rec.ProductId).strip()}, firmware {str(rec.ProductRevision).strip()})"
+            except Exception:
+                which = ""
+            what = {"mp3": f"{len(items)} files", "iso": f"the disc image {Path(items[0].path).name}"}.get(
+                mode, f"{len(items)} tracks")
+            log(f"IMAPI2: burning {what} on {drive_id}{which}")
+            try:
+                if mode == "iso":
+                    self._burn_image(rec, Path(items[0].path), speed, progress, cancel, win32com.client, log)
+                elif mode == "mp3":
+                    self._burn_data(rec, items, speed, label, progress, cancel, win32com.client, log)
                 else:
-                    self._burn_audio(rec, items, speed, progress, cancel, win32com.client)
+                    self._burn_audio(rec, items, speed, progress, cancel, win32com.client, log)
             except Cancelled:
+                log("IMAPI2: cancelled")
                 raise
-            except EngineError:
+            except EngineError as e:
+                log(f"IMAPI2: {e.message}")
                 raise
             except Exception as e:
+                log(f"IMAPI2: stopped with error 0x{hresult(e):08X} ({e})")
                 if cancel.is_set():
                     raise Cancelled() from e
                 raise EngineError("burn", f"The drive stopped (IMAPI2 error 0x{hresult(e):08X}).") from e
@@ -221,8 +305,8 @@ class WindowsBurner:
                 with contextlib.suppress(Exception):
                     rec.EjectMedia()
 
-    def _burn_audio(self, rec, items, speed, progress, cancel, client) -> None:
-        tracker = Progress([i.duration for i in items], progress, cancel)
+    def _burn_audio(self, rec, items, speed, progress, cancel, client, log) -> None:
+        tracker = Progress([i.duration for i in items], progress, cancel, log, TAO_ACTIONS)
         tao = client.DispatchWithEvents("IMAPI2.MsftDiscFormat2TrackAtOnce", events_for(tracker))
         tao.Recorder = rec
         tao.ClientName = "BurnIT"
@@ -237,19 +321,22 @@ class WindowsBurner:
                 if cancel.is_set():
                     raise Cancelled()
                 tracker.index = index
+                log(f"IMAPI2: adding track {index + 1}")
                 tao.AddAudioTrack(stream_of(Path(item.path)))
         finally:
+            log("IMAPI2: closing the disc")
             tao.ReleaseMedia()  # closes the disc so it plays in any CD player
+        log("IMAPI2: finished")
         progress(1.0)
 
-    def _burn_data(self, rec, items, speed, label, progress, cancel, client) -> None:
+    def _burn_data(self, rec, items, speed, label, progress, cancel, client, log) -> None:
         image = dispatch("IMAPI2FS.MsftFileSystemImage")
         image.ChooseImageDefaults(rec)
         image.FileSystemsToCreate = FS_ISO9660 | FS_JOLIET
         image.VolumeName = "".join(c for c in label if c.isalnum() or c in " _")[:16].strip() or "BurnIT"
         image.Root.AddTree(str(Path(items[0].path).parent), False)
         result = image.CreateResultImage()
-        tracker = Progress([1.0], progress, cancel)
+        tracker = Progress([1.0], progress, cancel, log, DATA_ACTIONS)
         writer = client.DispatchWithEvents("IMAPI2.MsftDiscFormat2Data", events_for(tracker))
         writer.Recorder = rec
         writer.ClientName = "BurnIT"
@@ -258,6 +345,21 @@ class WindowsBurner:
             with contextlib.suppress(Exception):
                 writer.SetWriteSpeed(75 * SPEEDS[speed], False)
         writer.Write(result.ImageStream)
+        log("IMAPI2: finished")
+        progress(1.0)
+
+    def _burn_image(self, rec, path: Path, speed, progress, cancel, client, log) -> None:
+        """An .iso as it is: its 2048-byte sectors are what IMAPI2 writes to a data disc."""
+        tracker = Progress([1.0], progress, cancel, log, DATA_ACTIONS)
+        writer = client.DispatchWithEvents("IMAPI2.MsftDiscFormat2Data", events_for(tracker))
+        writer.Recorder = rec
+        writer.ClientName = "BurnIT"
+        writer.ForceMediaToBeClosed = True
+        if SPEEDS.get(speed):
+            with contextlib.suppress(Exception):
+                writer.SetWriteSpeed(75 * SPEEDS[speed], False)
+        writer.Write(file_stream(path))
+        log("IMAPI2: finished")
         progress(1.0)
 
 
@@ -377,3 +479,80 @@ class WindowsReader:
         finally:
             kernel32.CloseHandle(ctypes.c_void_p(handle))
         return dest
+
+    def check(self, drive_id: str, expected: list[float], files: list[tuple[str, int]], mode: str,
+              cancel: threading.Event, log=None) -> None:
+        log = log or (lambda line: None)
+        if mode == "mp3":
+            problem = compare_files(self._files_on(drive_id, cancel, log), files)
+            if problem:
+                raise EngineError("verify", problem)
+            return
+        handle = None
+        for _ in range(8):  # the drive can take a few seconds to settle after burning
+            try:
+                handle = self._open(drive_id)
+                found = toc_tracks(self._toc(handle))
+                if found:
+                    break
+            except EngineError:
+                pass
+            if handle is not None:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+                handle = None
+            if cancel.wait(2.5):
+                raise Cancelled()
+        if handle is None:
+            raise EngineError("verify", "The disc doesn’t read back at all: Windows can’t see any tracks on it.")
+        try:
+            tracks = [DiscTrack(number=n, duration=count / 75.0) for n, _start, count in found]
+            log("Read back: " + ", ".join(f"track {t.number} {clock(t.duration)}" for t in tracks))
+            problem = compare_tracks(tracks, expected)
+            if problem:
+                raise EngineError("verify", problem)
+            # A quick read test: a couple of seconds at the start, middle and end of each track.
+            deadline = time.monotonic() + CHECK_SECONDS
+            buf = ctypes.create_string_buffer(READ_SECTORS * SECTOR)
+            for n, start, count in found:
+                for at in spots(count / 75.0):
+                    if cancel.is_set():
+                        raise Cancelled()
+                    if time.monotonic() > deadline:
+                        log(f"Out of time for the read test: stopped at track {n}.")
+                        return
+                    first = start + int(at * 75)
+                    want = min(int(SPOT * 75), start + count - first)
+                    if not self._raw(handle, first, want, buf):
+                        raise EngineError("verify", f"Track {n} wouldn’t read back {where(at, count / 75.0)}.")
+                    log(f"Read track {n} at {clock(at)}: fine")
+        finally:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+    def _raw(self, handle, first: int, count: int, buf) -> bool:
+        """Read count audio sectors from sector first. False if the drive couldn't."""
+        kernel32 = ctypes.windll.kernel32
+        returned = ctypes.c_ulong(0)
+        done = 0
+        while done < count:
+            n = min(READ_SECTORS, count - done)
+            info = RAW_READ_INFO((first + done) * 2048, n, CDDA)  # the offset is counted in 2048-byte units
+            if not kernel32.DeviceIoControl(ctypes.c_void_p(handle), IOCTL_CDROM_RAW_READ, ctypes.byref(info),
+                                            ctypes.sizeof(info), buf, n * SECTOR, ctypes.byref(returned), None):
+                return False
+            done += n
+        return True
+
+    def _files_on(self, drive_id: str, cancel: threading.Event, log) -> dict[str, int]:
+        """The files on an MP3 disc, through its drive letter (Windows mounts it after burning)."""
+        root = Path(drive_id.rstrip("\\:") + ":\\")
+        for _ in range(8):
+            try:
+                found = {p.name: p.stat().st_size for p in root.iterdir() if p.is_file()}
+                if found:
+                    log(f"Read back from {root}: {len(found)} files")
+                    return found
+            except OSError:
+                pass
+            if cancel.wait(2.5):
+                raise Cancelled()
+        raise EngineError("verify", "The disc doesn’t read back: Windows can’t see any files on it.")
