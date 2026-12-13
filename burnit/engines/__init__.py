@@ -111,10 +111,17 @@ class Burner(Protocol):
     def erase(self, drive_id: str, progress: ProgressFn, cancel: threading.Event, log: LogFn | None = None) -> None:
         """Quick-erase a CD-RW."""
 
+    def cd_text(self) -> tuple[bool, str]:
+        """Whether burn(cd_text=True) writes each track's name and artist onto an audio CD
+        (CD-Text), and if not, why not, in plain words."""
+
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress: ProgressFn, cancel: threading.Event, log: LogFn | None = None) -> None:
+             eject: bool, label: str, progress: ProgressFn, cancel: threading.Event, log: LogFn | None = None,
+             cd_text: bool = False) -> None:
         """Write the tracks (audio) or files (mp3) to the disc. progress(0..1) for the whole job.
 
+        label is the disc's name. With cd_text, an audio CD also gets the disc's and each item's
+        title and artist as CD-Text, where cd_text() says this burner can.
         log gets the command run and every line the burning tool prints (or, where there are no
         lines, as with IMAPI2, its progress about once a second), for the burn log."""
 

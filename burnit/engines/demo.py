@@ -19,6 +19,7 @@ import time
 import zlib
 from pathlib import Path
 
+from .. import cdtext
 from ..audio import Ffmpeg
 from . import BurnItem, Cancelled, DiscTrack, Drive, EngineError, Engines, TrackInfo
 from .ytdlp import is_playlist_link, safe_key, video_id
@@ -129,9 +130,13 @@ class DemoBurner:
         self._inserted = False  # set when the user says a new disc went in
         self._lock = threading.Lock()
         self.last_burn: list[BurnItem] = []
+        self.last_cd_text = False  # whether the last burn wrote CD-Text
 
     def available(self) -> tuple[bool, str]:
         return True, ""
+
+    def cd_text(self) -> tuple[bool, str]:
+        return True, ""  # it pretends to be wodim, which can
 
     def drives(self) -> list[Drive]:
         with self._lock:
@@ -172,12 +177,18 @@ class DemoBurner:
             self._media, self._inserted = "used", False  # the next burn needs a new disc
 
     def burn(self, drive_id, items: list[BurnItem], mode, speed, verify, eject, label, progress,
-             cancel: threading.Event, log=None) -> None:
+             cancel: threading.Event, log=None, cd_text: bool = False) -> None:
         log = log or (lambda line: None)
         x = {"max": 48, "24": 24, "16": 16, "8": 8}.get(speed, 16)
-        log(f"$ demo-burner -v dev={drive_id} speed={x} {'-data disc.iso' if mode == 'mp3' else '-pad -audio'} "
-            f"{len(items)} files   (pretend: the demo burns nothing)")
-        log(f"Starting to write CD/DVD at speed {x:.1f} in real TAO mode for single session.")
+        text = cd_text and mode == "audio"
+        self.last_cd_text = text
+        how = "-data disc.iso" if mode == "mp3" else ("-dao -useinfo -text -pad -audio" if text else "-pad -audio")
+        log(f"$ demo-burner -v dev={drive_id} speed={x} {how} {len(items)} files   (pretend: the demo burns nothing)")
+        if text:
+            title, artist, names = cdtext.fit(label, cdtext.disc_performer([i.artist for i in items]),
+                                              [(i.title, i.artist) for i in items])
+            log(f"CD-Text: “{title}”{' by ' + artist if artist else ''}, with names for {len(names)} tracks")
+        log(f"Starting to write CD/DVD at speed {x:.1f} in real {'SAO' if text else 'TAO'} mode for single session.")
         # Where each track ends, as a share of the whole disc, for the pretend progress lines.
         sizes = [max(1.0, i.duration) for i in items] if mode == "audio" else [1.0]
         ends, at = [], 0.0

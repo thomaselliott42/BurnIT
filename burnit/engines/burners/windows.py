@@ -250,8 +250,11 @@ class WindowsBurner:
         log("IMAPI2: erased")
         progress(1.0)
 
+    def cd_text(self) -> tuple[bool, str]:
+        return False, "Windows’ burning service (IMAPI2) can’t write song names onto a disc."
+
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress, cancel: threading.Event, log=None) -> None:
+             eject: bool, label: str, progress, cancel: threading.Event, log=None, cd_text: bool = False) -> None:
         import win32com.client
 
         log = log or (lambda line: None)

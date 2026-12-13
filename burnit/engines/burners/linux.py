@@ -14,8 +14,10 @@ import subprocess
 import tempfile
 import threading
 import time
+import wave
 from pathlib import Path
 
+from ... import cdtext
 from .. import BurnItem, Cancelled, DiscTrack, Drive, EngineError
 from . import (CHECK_SECONDS, SPEEDS, SPOT, clock, compare_files, compare_tracks, last_error, overall, run, spots, stream,
                where)
@@ -197,6 +199,14 @@ class LinuxBurner:
     def __init__(self):
         self._atip: dict[str, tuple[str, dict]] = {}  # device -> (its media then, what -atip said)
 
+    def cd_text(self) -> tuple[bool, str]:
+        tool = burn_tool()
+        if not tool:
+            return False, self.available()[1]
+        if "cdrskin" in Path(os.path.realpath(tool)).name:  # Fedora's cdrecord can be cdrskin underneath
+            return False, "cdrskin, the burning tool here, can’t write song names from BurnIT. Install wodim to have them."
+        return True, ""
+
     def drives(self) -> list[Drive]:
         found = []
         for dev in device_paths():
@@ -246,7 +256,7 @@ class LinuxBurner:
         progress(1.0)
 
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress, cancel: threading.Event, log=None) -> None:
+             eject: bool, label: str, progress, cancel: threading.Event, log=None, cd_text: bool = False) -> None:
         tool = burn_tool()
         if not tool:
             raise EngineError("burn", self.available()[1])
@@ -261,6 +271,11 @@ class LinuxBurner:
             args += ["-data", str(iso)]
             durations = [1.0]
         else:
+            if cd_text and self.cd_text()[0]:
+                # CD-Text goes in the lead-in, which wodim only writes disc-at-once. Each track
+                # keeps its 2-second gap: no .inf says otherwise (no Index0 line).
+                write_infs(items, label)
+                args += ["-dao", "-useinfo", "-text"]
             args += ["-pad", "-audio", *(str(i.path) for i in items)]
             durations = [i.duration for i in items]
 
@@ -288,6 +303,23 @@ class LinuxBurner:
         if code != 0:
             raise EngineError("burn", f"Making the disc image failed: {last_error(output)}")
         return iso
+
+
+def write_infs(items: list[BurnItem], label: str) -> None:
+    """An .inf beside each track's WAV, with the names for wodim -useinfo -text to write as CD-Text."""
+    performer = cdtext.disc_performer([i.artist for i in items])
+    title, artist, names = cdtext.fit(label, performer, [(i.title, i.artist) for i in items])
+    for number, (item, (name, by)) in enumerate(zip(items, names), 1):
+        path = Path(item.path)
+        try:
+            with wave.open(str(path), "rb") as w:
+                data = w.getnframes() * w.getnchannels() * w.getsampwidth()
+        except (OSError, EOFError, wave.Error) as e:
+            raise EngineError("burn", f"Couldn’t read track {number}’s audio to write its name: {e}") from e
+        inf = path.with_suffix(".inf")
+        part = inf.with_name(f"{inf.name}.{os.getpid()}-{threading.get_ident()}")  # two burners at once each write it
+        part.write_bytes(cdtext.inf_file(title, artist, name, by, number, data))
+        os.replace(part, inf)
 
 
 class LinuxReader:

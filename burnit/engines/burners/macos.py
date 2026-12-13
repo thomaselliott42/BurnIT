@@ -152,8 +152,11 @@ class MacBurner:
             raise EngineError("burn", f"Wiping the disc failed: {last_error(output)}")
         progress(1.0)
 
+    def cd_text(self) -> tuple[bool, str]:
+        return False, "The Mac’s burning tool (drutil) can’t write song names onto a disc."
+
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
-             eject: bool, label: str, progress, cancel: threading.Event, log=None) -> None:
+             eject: bool, label: str, progress, cancel: threading.Event, log=None, cd_text: bool = False) -> None:
         folder = Path(items[0].path).parent  # the converted files, named so they sort in order
         args = [drutil(), "-drive", drive_id, "burn"]
         if mode == "mp3":

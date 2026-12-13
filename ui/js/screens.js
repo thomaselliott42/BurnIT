@@ -607,6 +607,8 @@
             '<div class="switch-list">' +
               switchRow('level_volume', 'Even out volume', 'Brings quiet and loud uploads closer together') +
               switchRow('verify', 'Check the disc after burning', 'Reads it back to catch a bad burn') +
+              '<label class="switch-row"><span class="t"><span class="row-title">Write song names onto the disc</span><span class="row-sub" data-bind="cdTextSub"></span></span>' +
+                '<input class="sw" type="checkbox" role="switch" data-setting="cd_text" data-bind="set_cd_text"></label>' +
               switchRow('eject', 'Eject when done', 'Pops the tray so you know it’s finished') +
               switchRow('auto_start', 'Start as soon as a disc goes in', 'When BurnIT is waiting for a blank disc') +
             '</div></section>' +
@@ -640,6 +642,17 @@
           '</section>' +
           demo +
         '</div></div>';
+    },
+    binds: {
+      // CD-Text: where this computer's burner can't write it, the switch says why and can't be turned on.
+      set_cd_text: function (st) {
+        var able = !st.cd_text || st.cd_text.able;
+        return { checked: able && !!st.settings.cd_text, disabled: !able };
+      },
+      cdTextSub: function (st) {
+        var able = !st.cd_text || st.cd_text.able;
+        return { text: able ? 'CD-Text, for car stereos and players that show what’s playing' : 'Not on this computer. ' + st.cd_text.why };
+      }
     },
     regions: {
       toolRows: function (st) {

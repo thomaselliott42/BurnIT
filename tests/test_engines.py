@@ -333,6 +333,62 @@ def test_linux_burner_runs_wodim_and_reports_progress(tmp_path, monkeypatch):
     assert any(0.2 < s < 0.3 for s in seen)  # track 1 done = 100 of 400 seconds
 
 
+def wav(path: Path, frames: int) -> Path:
+    import wave
+
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        w.writeframes(bytes(frames * 4))
+    return path
+
+
+@posix_only
+def test_linux_writes_song_names_as_cd_text(tmp_path, monkeypatch):
+    log = tmp_path / "args.txt"
+    exe = fake_tool(tmp_path, "wodim", f"""
+        import sys
+        open({str(log)!r}, "w").write(" ".join(sys.argv[1:]))
+        print("Fixating...")
+    """)
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(exe))
+    assert linux.LinuxBurner().cd_text() == (True, "")
+    items = [BurnItem("t1", 4, wav(tmp_path / "01.wav", 588 * 300 + 10), "Don’t Stop", "Ada"),
+             BurnItem("t2", 4, wav(tmp_path / "02.wav", 588 * 400), "Café", "Bo")]
+    linux.LinuxBurner().burn("/dev/sr0", items, "audio", "16", True, False, "Road trip", lambda f: None,
+                             threading.Event(), cd_text=True)
+    args = log.read_text()
+    assert "-dao -useinfo -text -pad -audio" in args  # CD-Text is written disc-at-once
+    first = (tmp_path / "01.inf").read_bytes().decode("latin-1").splitlines()
+    assert "Albumtitle=\t'Road trip'" in first and "Albumperformer=\t'Various Artists'" in first
+    assert "Tracktitle=\t'Don't Stop'" in first and "Performer=\t'Ada'" in first
+    assert "Tracklength=\t300, 10" in first  # 588 frames are a sector
+    second = (tmp_path / "02.inf").read_bytes().decode("latin-1").splitlines()
+    assert "Tracktitle=\t'Café'" in second and "Tracknumber=\t2" in second and "Tracklength=\t400, 0" in second
+
+    # Without it (or on an MP3 CD) the burn is track-at-once, as before, with no .inf files.
+    for f in tmp_path.glob("*.inf"):
+        f.unlink()
+    linux.LinuxBurner().burn("/dev/sr0", items, "audio", "16", True, False, "Road trip", lambda f: None,
+                             threading.Event())
+    assert "-dao" not in log.read_text() and not list(tmp_path.glob("*.inf"))
+
+
+def test_where_cd_text_cant_be_written_the_burner_says_why(tmp_path, monkeypatch):
+    real = tmp_path / "cdrskin"
+    real.write_text("")
+    link = tmp_path / "cdrecord"
+    link.symlink_to(real)
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(link))
+    able, why = linux.LinuxBurner().cd_text()
+    assert not able and "wodim" in why  # Fedora's cdrecord is cdrskin, which doesn't read .inf files
+    monkeypatch.setattr(linux, "burn_tool", lambda: None)
+    assert not linux.LinuxBurner().cd_text()[0]
+    assert macos.MacBurner().cd_text()[0] is False and "drutil" in macos.MacBurner().cd_text()[1]
+    assert win.WindowsBurner().cd_text()[0] is False and "IMAPI2" in win.WindowsBurner().cd_text()[1]
+
+
 @posix_only
 def test_cancelling_a_linux_burn_stops_the_tool(tmp_path, monkeypatch):
     exe = fake_tool(tmp_path, "wodim", """

@@ -23,7 +23,7 @@
     var BUSY = ['resolving', 'queued', 'downloading', 'ripping'];
 
     var settings = {
-      default_mode: 'audio', disc_minutes: 80, burn_speed: '16', level_volume: true, verify: true, eject: true,
+      default_mode: 'audio', disc_minutes: 80, burn_speed: '16', level_volume: true, verify: true, cd_text: true, eject: true,
       auto_start: true, auto_update: true, keep_audio: true, sounds: true, burn_preview: true, spin_sound: true, disc_music: true, animations: true,
       accent: '#2D4BFF', setup_done: false, demo_no_disc: false, demo_fail_burn: false, demo_fail_check: false, demo_mini_disc: false
     };
@@ -249,7 +249,7 @@
                    colors: e.tracks.slice(0, 4).map(function (t) { return t.color; }),
                    tracks: e.tracks.map(function (t) { return { key: t.key, duration: t.duration, color: t.color, has_audio: !!audioKeys[t.key] }; }) };
         }),
-        settings: settings, tools: s.tools, setup_complete: s.setupComplete, notice: s.notice, media: '', reading_disc: s.reading,
+        settings: settings, cd_text: { able: true, why: '' }, tools: s.tools, setup_complete: s.setupComplete, notice: s.notice, media: '', reading_disc: s.reading,
         data_folder: 'C:\\Users\\you\\AppData\\Roaming\\BurnIT\\demo'
       }));
     }
@@ -502,13 +502,17 @@
         'Disc: “' + s.disc.name + '”, ' + (s.disc.mode === 'audio' ? 'an audio CD' : 'an MP3 CD'),
         'Drive: DVD-RW drive (pretend) (id ' + (b.drive || 'D:') + '), holding a blank disc' + (s.burnMaker ? ', made by ' + s.burnMaker : ''),
         'Speed for this drive: ' + (b.speed || settings.burn_speed),
-        'Settings: speed ' + settings.burn_speed + ', check after burning ' + (settings.verify ? 'on' : 'off') + ', eject ' + (settings.eject ? 'on' : 'off'),
+        'Settings: speed ' + settings.burn_speed + ', check after burning ' + (settings.verify ? 'on' : 'off') + ', eject ' + (settings.eject ? 'on' : 'off') +
+          ', song names (CD-Text) ' + (s.disc.mode !== 'audio' ? 'not on an MP3 CD' : settings.cd_text ? 'on' : 'off'),
         s.burning.length + ' tracks:'
       ];
       s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; }).forEach(function (t, i) {
         lines.push('  ' + (i + 1) + '. ' + t.title + (t.artist ? ' – ' + t.artist : '') + '  ' + B.fmt(t.duration));
       });
-      lines.push('== Burning at speed ' + (b.speed || settings.burn_speed), '   | $ demo-burner -v dev=D: -pad -audio (pretend)');
+      var text = s.disc.mode === 'audio' && settings.cd_text;
+      lines.push('== Burning at speed ' + (b.speed || settings.burn_speed),
+        '   | $ demo-burner -v dev=D: ' + (text ? '-dao -useinfo -text ' : '') + '-pad -audio (pretend)');
+      if (text) { lines.push('   | CD-Text: “' + s.disc.name + '”, with names for ' + s.burning.length + ' tracks'); }
       lines.push.apply(lines, outcome);
       s.burnLog = lines.join('\n') + '\n';
     }

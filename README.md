@@ -35,3 +35,9 @@
   that takes cue sheets. The `.bin` holds the tracks as raw CD audio with the 2-second gaps
   between them, and the `.cue` beside it lists each track with its title and artist.
   MP3 CDs don't have this button: their folder is already everything on the disc.
+- **Song names on the disc (CD-Text).** With *Write song names onto the disc* on, an audio CD
+  gets the disc's name and each song's title and artist, for car stereos and players that show
+  what's playing. On Linux, `wodim` writes them (the burn is then disc-at-once, with the same
+  2-second gaps). Accents outside Latin-1 are dropped, as CD-Text can't hold them, and names
+  are shortened alike if they wouldn't all fit. The Mac's `drutil` and Windows' IMAPI2 can't
+  write CD-Text, so there the switch says so and stays off.

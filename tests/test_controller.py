@@ -11,7 +11,7 @@ from burnit.audio import SECTOR, Ffmpeg
 from burnit.cache import AudioCache
 from burnit.controller import Controller
 from burnit.engines import Cancelled, EngineError
-from burnit.engines.demo import demo_engines, seed_library
+from burnit.engines.demo import DemoBurner, demo_engines, seed_library
 from burnit.image import disc_performer
 from burnit.library import Library
 from burnit.publisher import StatePublisher
@@ -418,6 +418,42 @@ def test_an_mp3_disc_is_checked_by_its_files(tmp_path):
     assert snap["done"]["checked"] is True
 
 
+def test_song_names_go_on_audio_cds_where_the_burner_can(tmp_path):
+    c, settings, _ = make(tmp_path)
+    burner = c._engines.burner
+    assert c.snapshot()["cd_text"] == {"able": True, "why": ""}
+    burn_two(c)
+    wait_for(c, done)
+    assert burner.last_cd_text is True
+    assert "song names (CD-Text) on" in c.burn_log()["text"]
+
+    settings.set("cd_text", False)
+    c.new_disc()
+    burner.close_tray("D:")  # a fresh blank disc
+    burn_two(c)
+    wait_for(c, done)
+    assert burner.last_cd_text is False
+
+    settings.set("cd_text", True)
+    c.new_disc()
+    c.set_mode("mp3")
+    burner.close_tray("D:")
+    burn_two(c)
+    wait_for(c, done)
+    assert burner.last_cd_text is False  # an MP3 CD's names are in its files' tags
+    assert "not on an MP3 CD" in c.burn_log()["text"]
+
+
+def test_a_burner_that_cant_write_song_names_says_so(tmp_path, monkeypatch):
+    monkeypatch.setattr(DemoBurner, "cd_text", lambda self: (False, "Not with this tool."))
+    c, _, _ = make(tmp_path)
+    assert c.snapshot()["cd_text"] == {"able": False, "why": "Not with this tool."}
+    burn_two(c)
+    wait_for(c, done)
+    assert c._engines.burner.last_cd_text is False
+    assert "on, but not here: Not with this tool." in c.burn_log()["text"]
+
+
 def drive_speed(c):
     return c.snapshot()["drives"][0]["speed"]
 
@@ -491,16 +527,16 @@ def scripted_burns(c, script):
     """Each burn() call does the next thing in script: "ok", "fail", or "hold" (wait to be cancelled)."""
     calls, original = [], c._engines.burner.burn
 
-    def burn(drive_id, items, mode, speed, verify, eject, label, progress, cancel, log=None):
+    def burn(drive_id, items, mode, speed, verify, eject, label, progress, cancel, log=None, cd_text=False):
         what = script[len(calls)] if len(calls) < len(script) else "ok"
-        calls.append({"eject": eject, "speed": speed, "items": items})
+        calls.append({"eject": eject, "speed": speed, "items": items, "drive": drive_id})
         if what == "fail":
             raise EngineError("burn", "The drive reported a write error and stopped.")
         if what == "hold":
             progress(0.3)
             cancel.wait(20)
             raise Cancelled()
-        return original(drive_id, items, mode, speed, verify, eject, label, progress, cancel, log=log)
+        return original(drive_id, items, mode, speed, verify, eject, label, progress, cancel, log=log, cd_text=cd_text)
 
     c._engines.burner.burn = burn
     return calls

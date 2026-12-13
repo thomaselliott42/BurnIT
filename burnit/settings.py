@@ -14,6 +14,7 @@ DEFAULTS: dict[str, Any] = {
     "burn_speed": "16",        # max | 24 | 16 | 8
     "level_volume": True,
     "verify": True,
+    "cd_text": True,           # write each song's name and artist onto audio CDs, where the burner can
     "eject": True,
     "auto_start": True,        # start burning as soon as a blank disc goes in
     "auto_update": True,

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .audio import SECTOR
+from .cdtext import disc_performer  # noqa: F401 - the .cue's PERFORMER for the whole disc
 
 SECTORS_PER_SECOND = 75
 GAP_SECTORS = 2 * SECTORS_PER_SECOND
@@ -42,14 +43,6 @@ def cue_text(text: str) -> str:
     breaks, at most 80 characters."""
     text = re.sub(r"[\x00-\x1f\x7f]+", " ", (text or "").replace('"', "'"))
     return " ".join(text.split())[:TEXT_LIMIT].strip()
-
-
-def disc_performer(performers: list[str]) -> str:
-    """Who the whole disc is by: the one artist on every track, otherwise Various Artists."""
-    named = {p.strip() for p in performers if p and p.strip()}
-    if not named:
-        return ""
-    return named.pop() if len(named) == 1 else "Various Artists"
 
 
 def cue_sheet(bin_name: str, title: str, performer: str, tracks: list[ImageTrack]) -> str:

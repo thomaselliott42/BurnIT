@@ -158,6 +158,7 @@ p { margin: 0; }
 .sw:checked { background: var(--accent); }
 .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(22,24,39,.35); transition: transform .2s; }
 .sw:checked::after { transform: translateX(22px); }
+.sw:disabled { opacity: .45; cursor: not-allowed; }
 
 /* ---------- discs ---------- */
 .disc { position: relative; border-radius: 50%; background: var(--iridescent-soft); box-shadow: 0 0 0 1px var(--chrome), 0 24px 48px rgba(45,75,255,.16); }

@@ -237,6 +237,7 @@ class Controller:
         self._setup_complete = bool(settings.get("setup_done")) and self._tools_ready()
         self._phase = IDLE if self._setup_complete else SETUP
         self._drives = engines.burner.drives()
+        self._cd_text = engines.burner.cd_text()  # whether this burner can write song names, and if not why
         self._slots = threading.Semaphore(self.MAX_PARALLEL_DOWNLOADS)
         self._burn_cancel = threading.Event()
         self._closing = threading.Event()
@@ -347,6 +348,7 @@ class Controller:
                 if self._run else None,
                 "library": library,
                 "settings": self._settings.to_dict(),
+                "cd_text": {"able": self._cd_text[0], "why": self._cd_text[1]},
                 "tools": [dict(t) for t in self._tools],
                 "setup_complete": self._setup_complete,
                 "data_folder": str(self._data_dir) if self._data_dir else "",
@@ -1471,8 +1473,19 @@ class Controller:
             burn_log.write(f"Speed for this drive{' and these discs' if advice['maker'] else ''}: "
                            f"{advice['speed']} ({why})")
         burn_log.write(f"Settings: speed {s.get('burn_speed')}, check after burning {'on' if s.get('verify') else 'off'}, "
-                       f"eject {'on' if s.get('eject') else 'off'}, even out volume {'on' if s.get('level_volume') else 'off'}")
+                       f"eject {'on' if s.get('eject') else 'off'}, even out volume {'on' if s.get('level_volume') else 'off'}, "
+                       f"song names (CD-Text) {self._cd_text_note(mode)}")
         return burn_log
+
+    def _cd_text_note(self, mode: str) -> str:
+        if mode != "audio":
+            return "not on an MP3 CD"
+        if not self._settings.get("cd_text"):
+            return "off"
+        return "on" if self._cd_text[0] else f"on, but not here: {self._cd_text[1]}"
+
+    def _writes_cd_text(self, mode: str) -> bool:
+        return mode == "audio" and bool(self._settings.get("cd_text")) and self._cd_text[0]
 
     def _run_burn(self, drive_id: str, skip_failed: bool, erase: bool, previous: threading.Thread | None) -> None:
         if previous is not None:
@@ -1761,7 +1774,7 @@ class Controller:
 
         try:
             burner.burn(drive_id, items, mode, speed, verify, eject and not check_after, label, progress, cancel,
-                        log=burn_log.tool)
+                        log=burn_log.tool, cd_text=self._writes_cd_text(mode))
         except Cancelled:
             return ("cancelled", True)
         except EngineError as e:
