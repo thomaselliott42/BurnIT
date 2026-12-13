@@ -79,14 +79,30 @@
     function addFiles(names) {
       if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
       names = (names || []).map(String).filter(function (n) { return n && n.charAt(0) !== '.'; });
-      var music = [], skipped = [];
+      var music = [], skipped = [], images = [];
       names.forEach(function (n) {
-        if (MUSIC.test(n)) { music.push(n); }
+        if (/\.cue$/i.test(n)) { images.push(n); }  // a disc image: its tracks come in
+        else if (MUSIC.test(n)) { music.push(n); }
         else if (n.indexOf('.') < 0) { music.push(n + '/01 - ' + n + ' One.mp3', n + '/02 - ' + n + ' Two.mp3'); }  // a folder
         else { skipped.push(n); }
       });
       music = music.slice(0, 300);
-      var added = [], already = 0;
+      var added = [], already = 0, fresh = !s.disc.tracks.length;
+      images.forEach(function (name) {  // as if each one held these three songs
+        ['Opening', 'In Between', 'Closing Time'].forEach(function (title, n) {
+          var key = 'f-' + (hash(name) % 1000000) + 't0' + (n + 1);
+          if (s.disc.tracks.some(function (t) { return t.key === key; })) { already += 1; return; }
+          var t = makeTrack('');
+          t.source = 'file'; t.key = key; t.path = '/Users/you/Music/' + name; t.disc_track = n + 1;
+          t.title = title; t.artist = 'The Pretend Band';
+          knownFiles[t.path] = true;
+          s.disc.tracks.push(t);
+          added.push(t.id);
+        });
+      });
+      if (fresh && images.length === 1 && added.length && s.disc.name === 'Untitled mix') {
+        s.disc.name = images[0].split('/').pop().replace(/\.cue$/i, '').slice(0, 80);  // its TITLE, in Python
+      }
       music.forEach(function (name) {
         var key = 'f-' + (hash(name) % 1000000);
         if (s.disc.tracks.some(function (t) { return t.key === key; })) { already += 1; return; }
@@ -115,7 +131,7 @@
           var t = find(id);
           if (!t || t.status !== 'resolving') { return; }
           if (!knownFiles[t.path]) { fail(id, 'missing', '“' + t.path.split('/').pop() + '” isn’t where it was on this computer any more. Put it back and retry, or remove this track.'); return; }
-          t.duration = pick(t.path)[2]; t.status = 'queued';
+          t.duration = pick(t.path + (t.disc_track || ''))[2]; t.status = 'queued';
           queueDownload(id);
         });
         emit();

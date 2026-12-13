@@ -39,7 +39,7 @@ class Track:
     color: int = 0          # palette slot, kept when tracks move around
     key: str = ""           # name of its audio in the cache: the video id, cd-<disc>-<nn> or f-<hash>
     source: str = "youtube" # youtube | disc | file
-    disc_track: int = 0     # its number on the CD it's copied from (source == "disc")
+    disc_track: int = 0     # its number on the CD it's copied from (source == "disc"), or in a disc image's .cue (source == "file")
     path: str = ""          # the music file on this computer it's copied from (source == "file")
 
     def to_dict(self) -> dict:

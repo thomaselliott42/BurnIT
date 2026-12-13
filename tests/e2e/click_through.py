@@ -37,10 +37,11 @@ from burnit.publisher import StatePublisher  # noqa: E402
 
 class PickerWindow:
     """Where the Api opens the system's dialogs, pywebview's window would: this one's file picker
-    picks the given files, and its save dialog saves into the given folder under the name it suggests."""
+    picks the given files (each pick the next list of them, the last one again after that), and its
+    save dialog saves into the given folder under the name it suggests."""
 
-    def __init__(self, files, save_to: Path | None = None):
-        self.files = tuple(str(f) for f in files)
+    def __init__(self, picks, save_to: Path | None = None):
+        self.picks = [tuple(str(f) for f in files) for files in picks] or [()]
         self.save_to = save_to
 
     def create_file_dialog(self, dialog_type=10, directory="", allow_multiple=False, save_filename="", file_types=()):
@@ -48,15 +49,15 @@ class PickerWindow:
 
         if dialog_type == webview.FileDialog.SAVE:
             return str(self.save_to / save_filename) if self.save_to else None
-        return self.files
+        return self.picks.pop(0) if len(self.picks) > 1 else self.picks[0]
 
 
 class Shim:
     """The real controller and Api, with the state kept for the page to collect."""
 
-    def __init__(self, app, picked=(), save_to: Path | None = None):
+    def __init__(self, app, picks=(), save_to: Path | None = None):
         self.api = Api(app.controller)
-        self.api._attach(PickerWindow(picked, save_to))
+        self.api._attach(PickerWindow(picks, save_to))
         self.version, self.app = 0, None
         self.library, self.library_version = None, 0
         self.changed = threading.Condition()
@@ -282,6 +283,27 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
         if row.count():
             row.locator("[data-action=remove]").click()
             time.sleep(0.3)
+    page.wait_for_function("() => document.querySelectorAll('.track').length === 9", timeout=10000)
+
+    # A disc image: a CUE sheet's tracks come in with their names, cut out of its .bin
+    if python:
+        page.click("[data-action=chooseFiles]")  # the picker's second pick is Live at Home.cue
+    else:
+        page.evaluate("""() => {
+            const dt = new DataTransfer();
+            dt.items.add(new File(['x'], 'Live at Home.cue', {type: 'application/x-cue'}));
+            document.body.dispatchEvent(new DragEvent('drop', {dataTransfer: dt, bubbles: true, cancelable: true}));
+        }""")
+    page.wait_for_function("() => document.querySelectorAll('.track').length === 12", timeout=20000)
+    page.wait_for_function("() => !document.body.innerText.match(/Copying \\d|Waiting to copy|Reading file/)", timeout=60000)
+    titles = page.locator(".track .title").all_inner_texts()
+    expect(titles[-3:] == ["Opening", "In Between", "Closing Time"], f"a disc image's tracks keep their names ({titles[-3:]})")
+    expect(page.locator(".track:has-text('Closing Time') .chip:has-text('Ready')").count() == 1,
+           "a disc image's track is cut out and ready")
+    shot("04c-disc-image")
+    for title in ["Opening", "In Between", "Closing Time"]:
+        page.locator(".track", has=page.locator(".title", has_text=title)).locator("[data-action=remove]").click()
+        time.sleep(0.3)
     page.wait_for_function("() => document.querySelectorAll('.track').length === 9", timeout=10000)
 
     # Over capacity: audio CD vs MP3 CD
@@ -545,6 +567,18 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     expect(state == ("pywebview" if python else "mock"), f"the page used the {state} backend")
 
 
+def disc_image(folder: Path, name: str, titles: list[str]) -> Path:
+    """A CUE/BIN disc image of a few 2-second tracks, each a different steady hum."""
+    folder.mkdir(parents=True)
+    second = 75 * 2352
+    (folder / f"{name}.bin").write_bytes(b"".join((300 * (i + 1)).to_bytes(2, "little") * second for i in range(len(titles))))
+    lines = [f'TITLE "{name}"', f'FILE "{name}.bin" BINARY']
+    for i, title in enumerate(titles):
+        lines += [f"  TRACK {i + 1:02d} AUDIO", f'    TITLE "{title}"', f"    INDEX 01 00:{2 * i:02d}:00"]
+    (folder / f"{name}.cue").write_text("\n".join(lines) + "\n")
+    return folder / f"{name}.cue"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", choices=["python", "preview"], default="python")
@@ -564,9 +598,10 @@ def main() -> int:
             picked[0].parent.mkdir()
             for i, f in enumerate(picked):  # two short songs for the file picker to pick
                 app.controller._ffmpeg.run(["-y", "-f", "lavfi", "-i", f"sine=frequency={440 + 110 * i}:duration=3", str(f)])
+            cue = disc_image(Path(tmp) / "image", "Live at Home", ["Opening", "In Between", "Closing Time"])
             saved = Path(tmp) / "saved"
             saved.mkdir()
-            Shim(app, picked, saved)
+            Shim(app, [picked, [cue]], saved)
         url = app.server.url + "/index.html" + ("#app" if python else "")
         shots = Path(args.shots) if args.shots else None
         if shots:

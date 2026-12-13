@@ -12,10 +12,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from .controller import MUSIC_FILES, Controller
+from .controller import CUE_SHEETS, MUSIC_FILES, Controller
 
-# What the file picker offers: music files first, anything as a way out.
-FILE_TYPES = ("Music files (" + ";".join(f"*{ext}" for ext in sorted(MUSIC_FILES)) + ")", "All files (*.*)")
+# What the file picker offers: music files and disc images first, anything as a way out.
+FILE_TYPES = ("Music files and disc images (" + ";".join(f"*{ext}" for ext in sorted(MUSIC_FILES | CUE_SHEETS)) + ")",
+              "All files (*.*)")
 IMAGE_TYPES = ("Disc image (*.cue)",)
 
 

@@ -65,3 +65,147 @@ def test_audio_goes_in_as_whole_sectors(tmp_path):
     assert len(data) == SECTOR * (3 + GAP_SECTORS + 2)
     assert data[SECTOR * 3:SECTOR * (3 + GAP_SECTORS)] == bytes(SECTOR * GAP_SECTORS)
     assert data[-SECTOR + 10:] == bytes(SECTOR - 10)  # the last sector finished with silence
+
+
+# ---------------------------------------------------------------------- reading a CUE sheet
+
+import wave  # noqa: E402
+
+import pytest  # noqa: E402
+
+from burnit.image import (CueTrack, cue_frames, cue_words, extract, find_beside, read_cue, silent,  # noqa: E402
+                          track_seconds)
+
+
+def raw_audio(*parts: tuple[int, int]) -> bytes:
+    """Raw CD audio: (sectors, sample value) stretches, 0 being silence."""
+    out = b""
+    for sectors, value in parts:
+        out += value.to_bytes(2, "little", signed=True) * (sectors * SECTOR // 2)
+    return out
+
+
+def test_cue_times_and_words_are_read():
+    assert cue_frames("03:02:07") == 150 + 60 * 75 * 3 + 7
+    assert cue_frames("80:00:00") == 80 * 60 * 75
+    with pytest.raises(ValueError):
+        cue_frames("3:2")
+    assert cue_words('FILE "My Album.bin" BINARY') == ["FILE", "My Album.bin", "BINARY"]
+    assert cue_words('  TITLE ""') == ["TITLE", ""]
+
+
+def test_a_cue_sheet_gives_each_track_its_name_and_place(tmp_path):
+    (tmp_path / "Live.bin").write_bytes(raw_audio((300, 1000), (150, 0), (450, 2000)))
+    (tmp_path / "Live.cue").write_bytes(
+        'REM made elsewhere\r\nPERFORMER "Ada"\r\nTITLE "Live at Home"\r\nFILE "Live.bin" BINARY\r\n'
+        '  TRACK 01 AUDIO\r\n    TITLE "Hello"\r\n    INDEX 01 00:00:00\r\n'
+        '  TRACK 02 AUDIO\r\n    TITLE "Goodbye"\r\n    PERFORMER "Bo"\r\n    INDEX 00 00:04:00\r\n'
+        '    INDEX 01 00:06:00\r\n'.encode())
+    sheet = read_cue(tmp_path / "Live.cue")
+    assert (sheet.title, sheet.performer) == ("Live at Home", "Ada")
+    one, two = sheet.tracks
+    assert (one.number, one.title, one.performer, one.index1, one.end) == (1, "Hello", "", 0, 300)
+    assert (two.number, two.title, two.performer, two.index0, two.index1, two.end) == (2, "Goodbye", "Bo", 300, 450, None)
+    assert one.file == two.file == tmp_path / "Live.bin"
+    assert sheet.files() == [tmp_path / "Live.bin"]
+    assert track_seconds(one) == 4.0  # up to the gap before track 2, which is silence
+    assert track_seconds(two) == 6.0  # to the end of the file
+
+
+def test_music_in_the_gap_stays_with_the_track_before(tmp_path):
+    (tmp_path / "a.bin").write_bytes(raw_audio((300, 1000), (150, 500), (75, 2000)))
+    (tmp_path / "a.cue").write_text('FILE "a.bin" BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n'
+                                    'TRACK 02 AUDIO\nINDEX 00 00:04:00\nINDEX 01 00:06:00\n')
+    one, _two = read_cue(tmp_path / "a.cue").tracks
+    assert one.end == 450  # a live album's applause isn't lost
+    assert silent(tmp_path / "a.bin", 0, 0)
+    assert not silent(tmp_path / "a.bin", 300, 450)
+
+
+def test_a_track_is_cut_out_of_the_bin_as_a_wav(tmp_path):
+    (tmp_path / "a.bin").write_bytes(raw_audio((75, 1000), (75, 0), (75, 2000)))
+    (tmp_path / "a.cue").write_text('FILE "a.bin" BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n'
+                                    'TRACK 02 AUDIO\nINDEX 00 00:01:00\nINDEX 01 00:02:00\n')
+    one, two = read_cue(tmp_path / "a.cue").tracks
+    extract(one, tmp_path / "one.wav", ffmpeg=None)
+    extract(two, tmp_path / "two.wav", ffmpeg=None)
+    with wave.open(str(tmp_path / "one.wav")) as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()) == (2, 2, 44100, 44100)
+        assert w.readframes(1) == (1000).to_bytes(2, "little") * 2
+    with wave.open(str(tmp_path / "two.wav")) as w:
+        assert w.getnframes() == 44100
+        assert w.readframes(1) == (2000).to_bytes(2, "little") * 2
+
+
+def test_big_endian_audio_is_turned_round(tmp_path):
+    (tmp_path / "a.bin").write_bytes((1000).to_bytes(2, "big") * (75 * SECTOR // 2))
+    (tmp_path / "a.cue").write_text('FILE "a.bin" MOTOROLA\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n')
+    (track,) = read_cue(tmp_path / "a.cue").tracks
+    extract(track, tmp_path / "t.wav", ffmpeg=None)
+    with wave.open(str(tmp_path / "t.wav")) as w:
+        assert w.readframes(1) == (1000).to_bytes(2, "little") * 2
+
+
+def test_a_sheet_of_music_files_is_cut_with_ffmpeg(tmp_path):
+    for name in ("one.wav", "two.wav"):
+        (tmp_path / name).write_bytes(b"RIFF")
+    (tmp_path / "a.cue").write_text('FILE "one.wav" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n'
+                                    'TRACK 02 AUDIO\nINDEX 01 03:00:00\n'
+                                    'FILE "two.wav" WAVE\nTRACK 03 AUDIO\nINDEX 01 00:00:00\n')
+    sheet = read_cue(tmp_path / "a.cue")
+    one, two, three = sheet.tracks
+    assert (one.file_type, one.end, two.end, three.end) == ("WAVE", 3 * 60 * 75, None, None)
+    assert two.file == one.file and three.file == tmp_path / "two.wav"
+    assert track_seconds(two, file_seconds=200.0) == 20.0  # the rest of one.wav
+    ran = []
+
+    class FakeFfmpeg:
+        def run(self, args, **_):
+            ran.append(args)
+
+    extract(one, tmp_path / "x.wav", FakeFfmpeg())
+    extract(two, tmp_path / "y.wav", FakeFfmpeg())
+    assert ran[0][:6] == ["-y", "-ss", "0.000000", "-i", str(tmp_path / "one.wav"), "-t"]
+    assert ran[0][6] == "180.000000"
+    assert ran[1][:5] == ["-y", "-ss", "180.000000", "-i", str(tmp_path / "one.wav")] and "-t" not in ran[1]
+
+
+def test_the_file_a_sheet_names_is_found_even_when_moved_or_renamed(tmp_path):
+    (tmp_path / "Album.BIN").write_bytes(b"")
+    cue = tmp_path / "Album.cue"
+    assert find_beside(cue, r"C:\Rips\album.bin", only=True) == tmp_path / "Album.BIN"
+    assert find_beside(cue, "old name.bin", only=True) == tmp_path / "Album.BIN"  # the sheet's own name
+    with pytest.raises(ValueError, match="isn’t next to it"):
+        find_beside(cue, "old name.bin", only=False)
+
+
+def test_sheets_burnit_cant_use_say_why(tmp_path):
+    cue = tmp_path / "a.cue"
+    cue.write_text("REM nothing here\n")
+    with pytest.raises(ValueError, match="no tracks"):
+        read_cue(cue)
+    cue.write_text("TRACK 01 AUDIO\nINDEX 01 00:00:00\n")
+    with pytest.raises(ValueError, match="before the file"):
+        read_cue(cue)
+    (tmp_path / "a.bin").write_bytes(b"")
+    cue.write_text('FILE "a.bin" BINARY\nTRACK 01 AUDIO\nINDEX 01 soon\n')
+    with pytest.raises(ValueError, match="can’t read"):
+        read_cue(cue)
+    cue.write_text('FILE "a.bin" BINARY\nTRACK 01 AUDIO\n')
+    with pytest.raises(ValueError, match="doesn’t say where it starts"):
+        read_cue(cue)
+    cue.write_text('FILE "gone.bin" BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n'
+                   'FILE "b.bin" BINARY\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n')
+    with pytest.raises(ValueError, match="isn’t next to it"):
+        read_cue(cue)
+
+
+def test_data_tracks_are_kept_apart_and_windows_text_is_read(tmp_path):
+    (tmp_path / "game.bin").write_bytes(b"")
+    (tmp_path / "game.cue").write_bytes('FILE "game.bin" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n'
+                                        'TRACK 02 AUDIO\nTITLE "Café"\nINDEX 01 01:00:00\n'.encode("cp1252"))
+    sheet = read_cue(tmp_path / "game.cue")
+    assert [t.number for t in sheet.audio()] == [2]
+    assert sheet.audio()[0].title == "Café"
+    assert sheet.tracks[0].kind == "MODE1/2352"
+    assert isinstance(sheet.tracks[0], CueTrack)

@@ -106,6 +106,7 @@ MUSIC_FILES = frozenset({
     ".mp3", ".m4a", ".m4b", ".aac", ".flac", ".wav", ".wave", ".aif", ".aiff", ".aifc", ".ogg", ".oga",
     ".opus", ".wma", ".ape", ".wv", ".mka", ".caf", ".alac", ".webm", ".mp4", ".m4v", ".mov", ".mkv",
 })
+CUE_SHEETS = frozenset({".cue"})  # disc images: their tracks are added, cut from the .bin they name
 MAX_FILES = 300  # in one go: far more than a disc holds
 MAX_LOOKED_AT = 20000  # files and folders looked through for them, so a drop of a whole drive stops soon
 
@@ -157,11 +158,11 @@ def music_files(paths: list[str]) -> Picked:
                 dirs[:] = sorted((d for d in dirs if not d.startswith(".") and os.path.join(here, d) not in system),
                                  key=natural_order)
                 for name in sorted(files, key=natural_order):
-                    if not name.startswith(".") and Path(name).suffix.lower() in MUSIC_FILES:
+                    if not name.startswith(".") and Path(name).suffix.lower() in MUSIC_FILES | CUE_SHEETS:
                         take(Path(here) / name)
                 if len(picked.found) >= MAX_FILES or looked >= MAX_LOOKED_AT:
                     break
-        elif path.suffix.lower() in MUSIC_FILES:
+        elif path.suffix.lower() in MUSIC_FILES | CUE_SHEETS:
             take(path)  # one that can't be opened is found out when its key is made
         else:
             picked.skipped.append(path.name)
@@ -175,6 +176,16 @@ def file_key(path: Path) -> str:
     where = f"{st.st_dev}:{st.st_ino}" if st.st_ino else os.path.normcase(os.path.realpath(path))
     sig = f"{where}|{st.st_size}|{st.st_mtime_ns}"
     return "f-" + hashlib.sha1(sig.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def image_key(sheet: image.CueSheet, number: int) -> str:
+    """Names a disc image's track in the cache: a changed .cue or .bin gets new names."""
+    sig = "|".join(file_key(p) for p in [sheet.path, *sheet.files()])
+    return "f-" + hashlib.sha1(sig.encode("utf-8", "surrogateescape")).hexdigest()[:14] + f"t{number:02d}"
+
+
+def is_cue(path: str) -> bool:
+    return Path(path).suffix.lower() in CUE_SHEETS
 
 
 def is_file(path: str) -> bool:
@@ -409,17 +420,43 @@ class Controller:
                 return answer(refuse("Wait for this burn to finish first."))
         picked = music_files(list(paths or [])[:MAX_FILES])
         unreadable = list(picked.unreadable)
+        # Disc images: each CUE sheet's music tracks come in, and the files it plays from don't
+        # come in again by themselves (a folder holding album.cue and its WAVs, say).
+        sheets, problems = [], []
+        for path in [p for p in picked.found if is_cue(str(p))]:
+            try:
+                sheets.append(image.read_cue(path))
+            except ValueError as e:
+                problems.append(str(e))
+            except OSError:
+                unreadable.append(path.name)
+        inside = {os.path.normcase(os.path.realpath(f)) for sheet in sheets for f in sheet.files()}
         keyed = []
         for path in picked.found:
+            if is_cue(str(path)) or os.path.normcase(os.path.realpath(path)) in inside:
+                continue
             try:
                 keyed.append((path, file_key(path)))
             except (OSError, ValueError):
                 unreadable.append(path.name)
+        from_images = []  # (sheet, its music tracks, their keys)
+        for sheet in sheets:
+            music = sheet.audio()
+            if not music:
+                problems.append(f"There’s no music in “{sheet.path.name}”, only data.")
+                continue
+            if len(music) < len(sheet.tracks):
+                problems.append(f"“{sheet.path.name}” has a data track too, which was left out.")
+            try:
+                from_images.append((sheet, music, [image_key(sheet, t.number) for t in music]))
+            except OSError:
+                unreadable.append(sheet.path.name)
         added, already = [], 0
         with self._lock:
             if self._phase == BURNING:
                 return answer(refuse("Wait for this burn to finish first."))
             have = {t.key for t in self._disc.tracks if t.key}
+            fresh = not self._disc.tracks
             for path, key in keyed:
                 if key in have:
                     already += 1
@@ -429,6 +466,19 @@ class Controller:
                               key=key, source="file", path=str(path))
                 self._disc.tracks.append(track)
                 added.append(track.id)
+            for sheet, music, keys in from_images:
+                for t, key in zip(music, keys):
+                    if key in have:
+                        already += 1
+                        continue
+                    have.add(key)
+                    track = Track(id=new_id(), url="", title=t.title or f"Track {t.number}",
+                                  artist=t.performer or sheet.performer, color=self._next_color(), key=key,
+                                  source="file", path=str(sheet.path), disc_track=t.number)
+                    self._disc.tracks.append(track)
+                    added.append(track.id)
+            if fresh and len(from_images) == 1 and from_images[0][0].title and self._disc.name == Disc.name:
+                self._disc.name = from_images[0][0].title[:80]  # a new disc takes the image's name
         if added:
             self._changed()
             self._background(self._read_files, added)
@@ -436,7 +486,7 @@ class Controller:
         def names(items: list[str]) -> str:
             return ", ".join(items[:3]) + (f" and {len(items) - 3} more" if len(items) > 3 else "")
 
-        notes = []
+        notes = list(problems)
         if picked.skipped:
             notes.append(f"Skipped {names(picked.skipped)}: only music files can go on a disc.")
         if unreadable:
@@ -615,7 +665,8 @@ class Controller:
                 track = Track(id=new_id(), url=url, title=str(item.get("title") or url or "Track"),
                               artist=str(item.get("artist") or ""), duration=float(item.get("duration") or 0),
                               color=int(item.get("color") or 0) % PALETTE_SIZE, key=key, source=source,
-                              path=str(item.get("path") or ""))
+                              path=str(item.get("path") or ""),
+                              disc_track=int(item.get("disc_track") or 0) if source == "file" else 0)
                 if key in self._audio_keys:
                     track.status = READY
                     if source == "file":  # its copy's own length: a file's header can be wrong
@@ -1205,6 +1256,7 @@ class Controller:
                                  track.key or safe_key(video_id(track.url)))
                 track.key = info.key
                 local = Path(track.path) if track.source == "file" else None  # copied in, not downloaded
+                number = track.disc_track  # a disc image's track: which one
             self._changed()
 
             def progress(fraction: float) -> None:
@@ -1224,17 +1276,18 @@ class Controller:
                             track.status, track.progress = READY, 1.0
                     self._changed()
                     return
-                self._fetch(track_id, info, local, dest, progress)
+                self._fetch(track_id, info, local, dest, progress, number)
 
     def _key_lock(self, key: str) -> threading.Lock:
         with self._lock:
             return self._key_locks.setdefault(key, threading.Lock())
 
-    def _fetch(self, track_id: str, info: TrackInfo, local: Path | None, dest: Path, progress) -> None:
+    def _fetch(self, track_id: str, info: TrackInfo, local: Path | None, dest: Path, progress,
+               number: int = 0) -> None:
         """Download a track's audio (or copy its file in), then mark it ready."""
         try:
             if local is not None:
-                meta = self._copy_in(local, dest, info.duration, progress)
+                meta = self._copy_in(local, dest, info.duration, progress, number)
             else:
                 meta = self._engines.downloader.download(info, dest, progress, self._closing)
         except Cancelled:
@@ -1278,6 +1331,8 @@ class Controller:
         if not is_file(str(path)):
             self._fail(track_id, EngineError("missing", missing_file(str(path))))
             return False
+        if is_cue(str(path)):
+            return self._read_image_track(track_id, path)
         info = self._ffmpeg.probe(path)
         if not info["audio"]:
             self._fail(track_id, EngineError("file", f"There’s no music BurnIT can read in “{path.name}”. "
@@ -1295,10 +1350,55 @@ class Controller:
         self._changed()
         return True
 
-    def _copy_in(self, src: Path, dest: Path, duration: float, progress) -> dict | None:
-        """A music file from this computer into the cache, kept like a download (see Ffmpeg.store)."""
+    def _image_track(self, cue: Path, number: int) -> image.CueTrack:
+        try:
+            sheet = image.read_cue(cue)
+        except OSError as e:
+            raise EngineError("missing", missing_file(str(cue))) from e
+        except ValueError as e:
+            raise EngineError("file", str(e)) from e
+        track = next((t for t in sheet.audio() if t.number == number), None)
+        if track is None:
+            raise EngineError("file", f"“{cue.name}” doesn’t have a track {number} any more.")
+        return track
+
+    def _read_image_track(self, track_id: str, cue: Path) -> bool:
+        """A disc image's track: its length, from where it starts and ends in the image."""
+        with self._lock:
+            number = (self._find(track_id) or Track(id="", url="")).disc_track
+        try:
+            found = self._image_track(cue, number)
+        except EngineError as e:
+            self._fail(track_id, e)
+            return False
+        whole = None if found.end is not None or found.file_type in image.RAW_TYPES else self._ffmpeg.duration(found.file)
+        seconds = image.track_seconds(found, whole)
+        if seconds <= 0:
+            self._fail(track_id, EngineError("file", f"Track {number} of “{cue.name}” has no music in it."))
+            return False
+        with self._lock:
+            track = self._find(track_id)
+            if track is None or track.status != RESOLVING:
+                return False
+            track.duration = seconds
+            track.status, track.progress = QUEUED, 0.0
+        self._changed()
+        return True
+
+    def _copy_in(self, src: Path, dest: Path, duration: float, progress, number: int = 0) -> dict | None:
+        """A music file from this computer into the cache, kept like a download (see Ffmpeg.store).
+        A disc image's track (number, in the CUE sheet src) is cut out of its image first."""
         if not is_file(str(src)):
             raise EngineError("missing", missing_file(str(src)))
+        if is_cue(str(src)):
+            found = self._image_track(src, number)
+            with tempfile.TemporaryDirectory(prefix="burnit-cue-") as tmp:
+                wav = Path(tmp) / "track.wav"
+                try:
+                    image.extract(found, wav, self._ffmpeg)
+                except OSError as e:
+                    raise EngineError("file", f"Couldn’t read track {number} of “{src.name}”: {e}") from e
+                return self._copy_in(wav, dest, duration, progress)
         try:
             return self._ffmpeg.store(src, dest, duration or self._ffmpeg.duration(src), progress, self._closing)
         except EngineError as e:
@@ -2086,7 +2186,8 @@ class Controller:
         with self._lock:
             written = [t for t in self._disc.tracks if t.id in set(self._burning_ids)]
             tracks = [{"url": t.url, "title": t.title, "artist": t.artist, "duration": t.duration,
-                       "color": t.color, "key": t.key, "source": t.source, **({"path": t.path} if t.path else {})}
+                       "color": t.color, "key": t.key, "source": t.source, **({"path": t.path} if t.path else {}),
+                       **({"disc_track": t.disc_track} if t.source == "file" and t.disc_track else {})}
                       for t in written]
             name, mode = self._disc.name, self._disc.mode
             run = self._run or {}

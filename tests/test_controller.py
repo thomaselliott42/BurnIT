@@ -1026,6 +1026,74 @@ def test_a_library_disc_made_of_files_copies_them_in_again_or_says_one_has_gone(
     assert all(t["status"] == "ready" for t in snap["disc"]["tracks"])
 
 
+def raw_cd_audio(*parts):
+    """Raw CD audio for a .bin: (seconds, sample value) stretches, 0 being silence."""
+    return b"".join(value.to_bytes(2, "little", signed=True) * int(seconds * 75 * SECTOR // 2) for seconds, value in parts)
+
+
+@needs_ffmpeg
+def test_a_disc_image_brings_in_its_songs_with_their_names(tmp_path):
+    c, _, lib = make(tmp_path, keep_audio=False)
+    rip = tmp_path / "rip"
+    rip.mkdir()
+    (rip / "Live.bin").write_bytes(raw_cd_audio((3, 900), (2, 0), (2, -900)))
+    (rip / "Live.cue").write_text('PERFORMER "Ada"\nTITLE "Live at Home"\nFILE "Live.bin" BINARY\n'
+                                  '  TRACK 01 AUDIO\n    TITLE "Hello"\n    INDEX 01 00:00:00\n'
+                                  '  TRACK 02 AUDIO\n    TITLE "Goodbye"\n    PERFORMER "Bo"\n'
+                                  '    INDEX 00 00:03:00\n    INDEX 01 00:05:00\n')
+    result = c.add_files([str(rip)])  # the folder: its .bin isn't a song of its own
+    assert result["ok"] and result["added"] == 2
+    snap = wait_for(c, all_ready)
+    assert snap["disc"]["name"] == "Live at Home"
+    tracks = snap["disc"]["tracks"]
+    assert [(t["title"], t["artist"]) for t in tracks] == [("Hello", "Ada"), ("Goodbye", "Bo")]
+    assert [round(t["duration"]) for t in tracks] == [3, 2]
+    assert all(t["source"] == "file" and c._cache.has(t["key"]) for t in tracks)
+    assert tracks[0]["key"] != tracks[1]["key"]
+    assert not c.add_files([str(rip / "Live.cue")])["ok"]  # already on this disc
+
+    c.start_burn()
+    wait_for(c, done)
+    saved = lib.get(lib.summaries()[0]["id"])["tracks"]
+    assert [(t["path"], t["disc_track"]) for t in saved] == [(str(rip / "Live.cue"), 1), (str(rip / "Live.cue"), 2)]
+
+    c.dismiss()  # from the library, with the copies gone: cut out of the image again
+    assert c.open_disc(lib.summaries()[0]["id"])["ok"]
+    assert statuses(c.snapshot()) == ["saved", "saved"]
+    c.start_burn()
+    snap = wait_for(c, lambda s: s["phase"] == "done" or all(t["has_audio"] for t in s["disc"]["tracks"]))
+    assert [round(t["duration"]) for t in snap["disc"]["tracks"]] == [3, 2]
+
+
+@needs_ffmpeg
+def test_a_cue_sheet_of_music_files_cuts_them_into_its_tracks(tmp_path):
+    c, _, _ = make(tmp_path)
+    rip = tmp_path / "rip"
+    tone(rip / "whole.wav", 5)
+    (rip / "whole.cue").write_text('FILE "whole.wav" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n'
+                                   'TRACK 02 AUDIO\nINDEX 01 00:02:00\n')
+    assert c.add_files([str(rip)])["added"] == 2  # not whole.wav a third time
+    snap = wait_for(c, all_ready)
+    assert [t["title"] for t in snap["disc"]["tracks"]] == ["Track 1", "Track 2"]
+    assert [round(t["duration"]) for t in snap["disc"]["tracks"]] == [2, 3]
+    assert snap["disc"]["name"] == "Untitled mix"  # the sheet has no title
+
+
+def test_a_disc_image_with_data_on_it_says_what_was_left_out(tmp_path):
+    c, _, _ = make(tmp_path)
+    (tmp_path / "game.bin").write_bytes(raw_cd_audio((1, 0), (1, 500)))
+    (tmp_path / "game.cue").write_text('FILE "game.bin" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n'
+                                       'TRACK 02 AUDIO\nINDEX 01 00:01:00\n')
+    (tmp_path / "data.cue").write_text('FILE "game.bin" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n')
+    (tmp_path / "broken.cue").write_text('FILE "gone.bin" BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n')
+    result = c.add_files([str(tmp_path / "game.cue")])
+    assert result["added"] == 1
+    assert "data track" in c.snapshot()["notice"]["text"]
+    refused = c.add_files([str(tmp_path / "data.cue"), str(tmp_path / "broken.cue")])
+    assert not refused["ok"]
+    assert "only data" in refused["message"] and "gone.bin" in refused["message"]
+
+
 @needs_ffmpeg
 def test_a_file_with_no_music_in_it_is_a_problem_to_fix(tmp_path):
     c, _, _ = make(tmp_path)
@@ -1214,7 +1282,7 @@ def test_the_file_picker_adds_only_what_was_picked(tmp_path):
         picked = None
 
         def create_file_dialog(self, kind, allow_multiple, file_types):
-            assert allow_multiple and file_types[0].startswith("Music files (")
+            assert allow_multiple and file_types[0].startswith("Music files and disc images (") and "*.cue" in file_types[0]
             return self.picked
 
     window = Window()

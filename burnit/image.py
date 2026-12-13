@@ -1,4 +1,5 @@
-"""A disc saved as a CUE/BIN image: one .bin of raw CD audio and a .cue that lists its tracks.
+"""Disc images as CUE/BIN: one .bin of raw CD audio and a .cue that lists its tracks. BurnIT
+saves a disc as one, and reads one in (read_cue), so its tracks can be burned like any others.
 
 The .bin is 2352-byte sectors of 16-bit little-endian stereo at 44.1 kHz (75 sectors a second),
 the tracks one after another with 2 seconds of silence between them, as burning leaves them.
@@ -9,7 +10,9 @@ has no silence in front of it in the file: every CD has those 2 seconds anyway.
 
 from __future__ import annotations
 
+import array
 import re
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -82,3 +85,194 @@ def append_audio(out: BinaryIO, raw: Path) -> int:
         out.write(bytes(SECTOR - size % SECTOR))
         size += SECTOR - size % SECTOR
     return size // SECTOR
+
+
+# ---------------------------------------------------------------------- reading a CUE sheet
+
+RAW_TYPES = ("BINARY", "MOTOROLA")  # raw CD audio: little-endian, or big-endian (byte-swapped)
+CUE_LIMIT = 1 << 20  # a CUE sheet is a few kilobytes: anything bigger isn't one
+
+
+@dataclass
+class CueTrack:
+    number: int
+    kind: str  # AUDIO, or a data track's mode (MODE1/2352...)
+    title: str = ""
+    performer: str = ""
+    file: Path | None = None
+    file_type: str = "BINARY"  # BINARY | MOTOROLA | WAVE | MP3 | AIFF ...
+    index0: int | None = None  # sectors into its file where the gap before it starts
+    index1: int | None = None  # ...and where its music starts
+    end: int | None = None  # where it ends, in sectors: the next track's start in the same file, or None for the end
+
+
+@dataclass
+class CueSheet:
+    path: Path
+    title: str
+    performer: str
+    tracks: list[CueTrack]
+
+    def audio(self) -> list[CueTrack]:
+        return [t for t in self.tracks if t.kind == "AUDIO"]
+
+    def files(self) -> list[Path]:
+        seen: list[Path] = []
+        for t in self.tracks:
+            if t.file is not None and t.file not in seen:
+                seen.append(t.file)
+        return seen
+
+
+def cue_frames(text: str) -> int:
+    """mm:ss:ff -> sectors."""
+    m = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2})", text.strip())
+    if not m:
+        raise ValueError(text)
+    return (int(m.group(1)) * 60 + int(m.group(2))) * SECTORS_PER_SECOND + int(m.group(3))
+
+
+def cue_words(line: str) -> list[str]:
+    """A CUE line's words, with "quoted strings" kept whole."""
+    return [a if a else b for a, b in re.findall(r'"([^"]*)"|(\S+)', line)]
+
+
+def find_beside(cue: Path, name: str, only: bool) -> Path:
+    """The file a CUE sheet names, next to it. Capitals needn't match, and a sheet that names a
+    single file which has been renamed still finds the .bin with the sheet's own name."""
+    folder = cue.parent
+    base = re.split(r"[\\/]", name)[-1]  # a sheet made on another computer may name a whole path
+    try:
+        here = [p for p in folder.iterdir() if p.is_file()]
+    except OSError:
+        here = []
+    # Its name as it's spelled on disk, which macOS and Windows don't make it match
+    match = next((p for p in here if p.name == base), None) or next(
+        (p for p in here if p.name.lower() == base.lower()), None)
+    if match is None and (folder / base).is_file():
+        match = folder / base
+    if match is None and only:
+        match = next((p for p in here if p.stem.lower() == cue.stem.lower() and p.suffix.lower() in (".bin", ".img")), None)
+    if match is None:
+        raise ValueError(f"“{base}”, which “{cue.name}” plays from, isn’t next to it.")
+    return match
+
+
+def read_cue(cue: Path) -> CueSheet:
+    """The tracks of a CUE sheet, with where each one's music is. Raises ValueError, saying in
+    plain words what's wrong, for a sheet BurnIT can't use."""
+    raw = cue.read_bytes()
+    if len(raw) > CUE_LIMIT:
+        raise ValueError(f"“{cue.name}” is too big to be a CUE sheet.")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", errors="replace")  # the older programs that make them write Windows text
+    title = performer = ""
+    named: list[tuple[str, str]] = []  # (file name, type), as the sheet gives them
+    tracks: list[CueTrack] = []
+    in_file: list[int] = []  # which of the named files each track is in
+    file_index = -1
+    for line in text.splitlines():
+        words = cue_words(line)
+        if not words:
+            continue
+        command, args = words[0].upper(), words[1:]
+        if command == "FILE" and args:
+            named.append((args[0], (args[1] if len(args) > 1 else "BINARY").upper()))
+            file_index = len(named) - 1
+        elif command == "TRACK" and len(args) >= 2 and args[0].isdigit():
+            if file_index < 0:
+                raise ValueError(f"“{cue.name}” names a track before the file it’s in.")
+            tracks.append(CueTrack(number=int(args[0]), kind=args[1].upper(), file_type=named[file_index][1]))
+            in_file.append(file_index)
+        elif command in ("TITLE", "PERFORMER") and args:
+            value = " ".join(" ".join(args).split())[:120]
+            target = tracks[-1] if tracks else None
+            if command == "TITLE":
+                if target:
+                    target.title = value
+                else:
+                    title = value
+            elif target:
+                target.performer = value
+            else:
+                performer = value
+        elif command == "INDEX" and len(args) >= 2 and tracks:
+            try:
+                number, at = int(args[0]), cue_frames(args[1])
+            except ValueError:
+                raise ValueError(f"“{cue.name}” has an index BurnIT can’t read: {line.strip()[:60]}") from None
+            if number == 0:
+                tracks[-1].index0 = at
+            elif number == 1:
+                tracks[-1].index1 = at
+    if not tracks:
+        raise ValueError(f"There are no tracks in “{cue.name}”.")
+    files = [find_beside(cue, name, len(named) == 1) for name, _kind in named]
+    for t, index in zip(tracks, in_file):
+        t.file = files[index]
+        if t.index1 is None:
+            raise ValueError(f"Track {t.number} in “{cue.name}” doesn’t say where it starts.")
+    for t, after in zip(tracks, tracks[1:] + [None]):
+        if after is not None and after.file == t.file:
+            t.end = after.index0 if after.index0 is not None else after.index1
+            if t.file_type in RAW_TYPES and after.index0 is not None and not silent(t.file, after.index0, after.index1):
+                t.end = after.index1  # music in the gap (a live album, say): it stays, on the end of this track
+    return CueSheet(cue, title, performer, tracks)
+
+
+def silent(path: Path, start: int, end: int) -> bool:
+    """Whether a stretch of raw CD audio is all silence (what a CD's 2-second gaps hold)."""
+    if end <= start:
+        return True
+    try:
+        with open(path, "rb") as f:
+            f.seek(start * SECTOR)
+            return not any(f.read((end - start) * SECTOR))
+    except OSError:
+        return True
+
+
+def track_seconds(track: CueTrack, file_seconds: float | None = None) -> float:
+    """How long a track is. The last one in a file runs to its end: give the file's length,
+    unless it's raw audio, whose length is its size."""
+    start = track.index1 or 0
+    if track.end is not None:
+        return max(0.0, (track.end - start) / SECTORS_PER_SECOND)
+    if track.file_type in RAW_TYPES:
+        try:
+            size = track.file.stat().st_size
+        except OSError:
+            return 0.0
+        return max(0.0, (size - start * SECTOR) / (SECTOR * SECTORS_PER_SECOND))
+    return max(0.0, (file_seconds or 0.0) - start / SECTORS_PER_SECOND)
+
+
+def extract(track: CueTrack, dest: Path, ffmpeg) -> None:
+    """One track of an image as a WAV file, for copying in like any other music file."""
+    start = (track.index1 or 0)
+    if track.file_type not in RAW_TYPES:  # a WAV, MP3 or AIFF the sheet plays from: ffmpeg cuts it
+        args = ["-y", "-ss", f"{start / SECTORS_PER_SECOND:.6f}", "-i", str(track.file)]
+        if track.end is not None:
+            args += ["-t", f"{(track.end - start) / SECTORS_PER_SECOND:.6f}"]
+        ffmpeg.run(args + ["-map", "0:a:0", "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(dest)])
+        return
+    with open(track.file, "rb") as f, wave.open(str(dest), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        f.seek(start * SECTOR)
+        left = None if track.end is None else (track.end - start) * SECTOR
+        while left is None or left > 0:
+            chunk = f.read(1 << 20 if left is None else min(1 << 20, left))
+            if not chunk:
+                break
+            if left is not None:
+                left -= len(chunk)
+            chunk = chunk[:len(chunk) - len(chunk) % 4]  # whole stereo samples
+            if track.file_type == "MOTOROLA":  # big-endian samples: turned round for WAV
+                samples = array.array("h", chunk)
+                samples.byteswap()
+                chunk = samples.tobytes()
+            w.writeframes(chunk)

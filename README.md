@@ -47,3 +47,8 @@
   **Disc's in** to go with what's there). The Burning screen follows the slowest and lists each
   burner's progress. Each burner keeps its own speed, and if one fails, you choose what to do
   about its copy while the others' copies count.
+- **Burn a disc image's songs.** **Add files** (or dropping files on the window) also takes a
+  `.cue` sheet: its music tracks come in as songs, each with its title and artist from the sheet
+  and cut out of the `.bin` (or the WAV, FLAC or MP3 files) it names. They can be reordered,
+  mixed with other songs and burned like any others. A new disc takes the sheet's title as its
+  name. A data track on the image is left out, and BurnIT says so.
