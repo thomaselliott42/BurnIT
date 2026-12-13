@@ -91,6 +91,13 @@ def pcm_seconds(path: Path | None) -> float:
         return 0.0
 
 
+def library_track(t: Track) -> dict:
+    """A track as the library keeps it: enough to find its audio again, or download it."""
+    return {"url": t.url, "title": t.title, "artist": t.artist, "duration": t.duration, "color": t.color,
+            "key": t.key, "source": t.source, **({"path": t.path} if t.path else {}),
+            **({"disc_track": t.disc_track} if t.source == "file" and t.disc_track else {})}
+
+
 def fmt_length(seconds: float) -> str:
     seconds = max(0, int(round(seconds)))
     return f"{seconds // 60}:{seconds % 60:02d}"
@@ -353,7 +360,7 @@ class Controller:
                 "demo": self._engines.demo,
                 "platform": sys.platform,
                 "phase": self._phase,
-                "disc": {"name": self._disc.name, "mode": self._disc.mode, "tracks": tracks,
+                "disc": {"id": self._disc.id, "name": self._disc.name, "mode": self._disc.mode, "tracks": tracks,
                          "origin": self._disc.origin},
                 "capacity": summary,
                 "burn": burn,
@@ -660,7 +667,8 @@ class Controller:
         with self._lock:
             if self._phase == BURNING:
                 return refuse("Wait for this burn to finish first.")
-            disc = Disc(name=str(entry.get("name") or "Untitled mix"), mode=entry.get("mode", "audio"))
+            disc = Disc(name=str(entry.get("name") or "Untitled mix"), mode=entry.get("mode", "audio"),
+                        id=str(entry.get("id") or disc_id))
             for item in entry.get("tracks", []):
                 url = str(item.get("url") or "")
                 key = str(item.get("key") or "") or (safe_key(video_id(url)) if url else "")
@@ -697,6 +705,41 @@ class Controller:
         for track_id in unread:  # only links whose length was never known need a quick look
             self._background(self._resolve, track_id, False)
         return ok()
+
+    def save_disc(self) -> dict:
+        """Keep the disc being made in the library without burning it, to open and burn later.
+        Saving it again keeps the newer version, and burning it turns it into the disc burned."""
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("Wait for this burn to finish first.")
+            disc = self._disc
+            kept = [t for t in disc.tracks if t.status != ERROR]
+            if not kept:
+                return refuse("Add some tracks first.")
+            tracks = [library_track(t) for t in kept]
+            left_out = len(disc.tracks) - len(kept)
+            name, mode, disc_id = disc.name, disc.mode, disc.id
+            total = capacity.summarize(kept, mode, self._settings.get("disc_minutes"))["used"]
+        entry_id = self._keep_as(disc_id)
+        again = entry_id == disc_id and self._library.get(disc_id) is not None
+        try:
+            self._library.put(entry_id, name, mode, tracks, total, burned=False)
+        except OSError as e:
+            return refuse(f"Couldn’t save the disc to your library: {e.strerror or e}.")
+        with self._lock:
+            if self._disc is disc:
+                disc.id = entry_id  # so saving it again, or burning it, keeps this one up to date
+        problems = (f" Left out {left_out} track{'s' if left_out > 1 else ''} with "
+                    f"{'problems' if left_out > 1 else 'a problem'}." if left_out else "")
+        self._notify((f"Updated “{name}” in your library." if again
+                      else f"Saved “{name}” to your library, to burn later.") + problems)
+        return ok()
+
+    def _keep_as(self, disc_id: str) -> str:
+        """The library id to keep the disc being made under: its own, unless that's one burned
+        before (then saving or burning it again makes a new one, and the burned one stays)."""
+        kept = self._library.get(disc_id)
+        return disc_id if kept is None or not kept.get("burned_at") else uuid.uuid4().hex[:10]
 
     def rename_library_disc(self, disc_id: str, name: str) -> dict:
         name = " ".join(str(name or "").split())[:60]
@@ -775,6 +818,8 @@ class Controller:
     def _match_library(self, found: list[DiscTrack]) -> dict | None:
         """A library disc with the same number of tracks and the same lengths (to a second or two)."""
         for summary in self._library.summaries():
+            if not summary["burned_at"]:
+                continue  # saved for later: it can't be in the drive
             entry = self._library.get(summary["id"]) or {}
             tracks = entry.get("tracks", [])
             if len(tracks) != len(found):
@@ -1138,24 +1183,38 @@ class Controller:
 
     # ------------------------------------------------------------------ the cover and a case insert
 
-    def _finished(self) -> dict | None:
-        """The disc on the Done screen, if it's music (a disc image has no cover)."""
+    def _cover_disc(self, which: str, what: str) -> tuple[dict | None, str]:
+        """The disc a cover or a case insert is for, as {name, mode, tracks, total}: the Done
+        screen's ("done"; a disc image has no cover), or the one being made on the Burn screen
+        ("disc"). Else (None, why not), what being "save a cover" or "print an insert"."""
         with self._lock:
-            done = self._done
-        return done if done and done.get("mode") != "iso" else None
+            if which != "disc":
+                done = self._done
+                if done and done.get("mode") != "iso":
+                    return done, ""
+                return None, f"There’s no finished disc to {what} for."
+            if any(t.status == RESOLVING for t in self._disc.tracks):
+                return None, "Wait until every song’s name and length have been read."
+            kept = [t for t in self._disc.tracks if t.status != ERROR]
+            if not kept:
+                return None, f"Add some tracks first, to {what} for them."
+            mode = self._disc.mode
+            return {"name": self._disc.name, "mode": mode,
+                    "tracks": [{"title": t.title, "artist": t.artist, "duration": t.duration} for t in kept],
+                    "total": capacity.summarize(kept, mode, self._settings.get("disc_minutes"))["used"]}, ""
 
-    def cover_name(self) -> dict:
+    def cover_name(self, which: str = "done") -> dict:
         """What the cover's file is called, before the save dialog opens."""
-        done = self._finished()
-        if done is None:
-            return refuse("There’s no finished disc to save a cover for.")
-        return ok(file_name=f"{file_name(done['name'])} cover.png")
+        disc, why = self._cover_disc(which, "save a cover")
+        if disc is None:
+            return refuse(why)
+        return ok(file_name=f"{file_name(disc['name'])} cover.png")
 
-    def save_cover(self, chosen: str, data: str) -> dict:
+    def save_cover(self, chosen: str, data: str, which: str = "done") -> dict:
         """The cover the page drew (a PNG), saved where the person picked in the save dialog."""
-        done = self._finished()
-        if done is None:
-            return refuse("There’s no finished disc to save a cover for.")
+        disc, why = self._cover_disc(which, "save a cover")
+        if disc is None:
+            return refuse(why)
         png = insert.cover_png(data)
         if png is None:
             return refuse("The cover didn’t come through. Try once more.")
@@ -1173,21 +1232,22 @@ class Controller:
         self._notify(f"Saved the cover as “{target.name}”.")
         return ok()
 
-    def print_insert(self, data: str) -> dict:
-        """A case insert for the disc on the Done screen (see insert.py), with the cover the page
-        drew: it's kept in the data folder's inserts folder and opens in the web browser to print."""
-        done = self._finished()
-        if done is None:
-            return refuse("There’s no finished disc to print an insert for.")
+    def print_insert(self, data: str, which: str = "done") -> dict:
+        """A case insert (see insert.py) for the disc on the Done screen, or the one being made,
+        with the cover the page drew: it's kept in the data folder's inserts folder and opens in the
+        web browser to print."""
+        disc, why = self._cover_disc(which, "print an insert")
+        if disc is None:
+            return refuse(why)
         png = insert.cover_png(data)
         if png is None:
             return refuse("The cover didn’t come through. Try once more.")
         if self._data_dir is None:
             return refuse("There’s no data folder to keep the insert in.")
-        target = self._data_dir / "inserts" / f"{file_name(done['name'])}.html"
+        target = self._data_dir / "inserts" / f"{file_name(disc['name'])}.html"
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(insert.page(done["name"], done["mode"], done["tracks"], done["total"], png),
+            target.write_text(insert.page(disc["name"], disc["mode"], disc["tracks"], disc["total"], png),
                               encoding="utf-8")
         except OSError as e:
             return refuse(f"Couldn’t make the insert: {e.strerror or e}.")
@@ -2333,11 +2393,8 @@ class Controller:
         self._note("== Done" + (f": {copies} of {wanted} copies" if wanted > 1 else ""))
         with self._lock:
             written = [t for t in self._disc.tracks if t.id in set(self._burning_ids)]
-            tracks = [{"url": t.url, "title": t.title, "artist": t.artist, "duration": t.duration,
-                       "color": t.color, "key": t.key, "source": t.source, **({"path": t.path} if t.path else {}),
-                       **({"disc_track": t.disc_track} if t.source == "file" and t.disc_track else {})}
-                      for t in written]
-            name, mode = self._disc.name, self._disc.mode
+            tracks = [library_track(t) for t in written]
+            disc, name, mode = self._disc, self._disc.name, self._disc.mode
             run = self._run or {}
             total = run.get("total") or (self._burn["total"] if self._burn else 0.0)
             started = run.get("started") or (self._burn or {}).get("started") or time.monotonic()
@@ -2349,8 +2406,12 @@ class Controller:
                        "duration": job["seconds"], "color": 0}]
             written = []
         else:
-            try:
-                entry_id, saved = self._library.add(name, mode, tracks, total)["id"], True
+            try:  # one saved for later becomes the disc burned
+                entry_id = self._library.put(self._keep_as(disc.id), name, mode, tracks, total, burned=True)["id"]
+                saved = True
+                with self._lock:
+                    if self._disc is disc:
+                        disc.id = entry_id  # its cover is drawn as the burned one's
             except Exception:  # a full disk, say: the CD is fine, so say so and keep the audio for another go
                 log.exception("saving the disc to the library failed")
                 self._note("Couldn’t save the disc to the library: " + traceback.format_exc().strip().splitlines()[-1])

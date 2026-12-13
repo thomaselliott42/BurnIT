@@ -20,6 +20,8 @@ FILE_TYPES = ("Music files and disc images (" + ";".join(f"*{ext}" for ext in so
 IMAGE_TYPES = ("Disc image (*.cue)",)
 ISO_TYPES = ("Disc image (*.iso)",)
 COVER_TYPES = ("PNG image (*.png)",)
+COVER_OF = ("done", "disc")  # a cover for the Done screen's disc, or for the one being made on the Burn screen
+NO_SUCH_DISC = {"ok": False, "message": "BurnIT doesn’t know which disc that cover is for."}
 
 
 def _text(value: Any, limit: int = 2000) -> str:
@@ -176,18 +178,26 @@ class Api:
         picked, answer = self._pick_one(save_as=check["file_name"], file_types=IMAGE_TYPES)
         return self._controller.export_image(picked) if picked else answer
 
-    def save_cover(self, png: Any) -> dict:
-        """The Done screen's cover, drawn by the page as a PNG, saved where the person picks in
-        the system's own save dialog."""
-        check = self._controller.cover_name()
+    def save_cover(self, png: Any, which: Any = "done") -> dict:
+        """A disc's cover, drawn by the page as a PNG, saved where the person picks in the system's
+        own save dialog. which: the Done screen's disc ("done"), or the one being made ("disc")."""
+        if which not in COVER_OF:
+            return NO_SUCH_DISC
+        check = self._controller.cover_name(which)
         if not check["ok"]:
             return check
         picked, answer = self._pick_one(save_as=check["file_name"], file_types=COVER_TYPES)
-        return self._controller.save_cover(picked, png if isinstance(png, str) else "") if picked else answer
+        return self._controller.save_cover(picked, png if isinstance(png, str) else "", which) if picked else answer
 
-    def print_insert(self, png: Any) -> dict:
-        """A case insert for the Done screen's disc, with the cover the page drew, to print."""
-        return self._controller.print_insert(png if isinstance(png, str) else "")
+    def print_insert(self, png: Any, which: Any = "done") -> dict:
+        """A case insert for a disc (as save_cover's which), with the cover the page drew, to print."""
+        if which not in COVER_OF:
+            return NO_SUCH_DISC
+        return self._controller.print_insert(png if isinstance(png, str) else "", which)
+
+    def save_disc(self) -> dict:
+        """Keep the disc being made in the library, to burn later."""
+        return self._controller.save_disc()
 
     def burn_image(self) -> dict:
         """Burn an .iso disc image as it is, picked in the system's own file dialog."""

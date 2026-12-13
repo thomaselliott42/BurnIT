@@ -45,7 +45,7 @@
         { id: 'reader', name: 'Reading discs', purpose: 'Copies music off a CD so you can edit it', status: 'waiting', progress: 0, version: '', note: '' }
       ]
     };
-    s.disc = { name: 'Untitled mix', mode: settings.default_mode, tracks: [], origin: null };
+    s.disc = { id: discId(), name: 'Untitled mix', mode: settings.default_mode, tracks: [], origin: null };
     s.second = { media: 'none', inserted: false };  // the pretend second burner, E: (empty to start with)
     s.driveChoice = '';  // the burner picked on the Burn screen, or 'all'
     var library = seedLibrary();
@@ -279,7 +279,7 @@
       return JSON.parse(JSON.stringify({
         app: 'BurnIT', version: '0.2.0 (browser preview)', demo: true, platform: 'browser', phase: s.phase,
         disc: {
-          name: s.disc.name, mode: s.disc.mode, origin: s.disc.origin,
+          id: s.disc.id, name: s.disc.name, mode: s.disc.mode, origin: s.disc.origin,
           tracks: s.disc.tracks.map(function (t) {
             var slot = lay.slots[t.id];
             return Object.assign({}, t, { fits: slot ? slot.fits : true, start: slot ? slot.start : null, end: slot ? slot.end : null,
@@ -292,7 +292,7 @@
         copies: s.copies, run: s.run ? { copies: s.run.copies, copy: s.run.copy, round: s.run.round || 1, burned: s.run.burned,
                                          waiting: s.run.waiting, choosing: s.run.choosing } : null,
         library: library.map(function (e) {
-          return { id: e.id, name: e.name, mode: e.mode, burned_at: e.burned_at, total: e.total, count: e.tracks.length,
+          return { id: e.id, name: e.name, mode: e.mode, burned_at: e.burned_at, saved_at: e.saved_at || '', total: e.total, count: e.tracks.length,
                    colors: e.tracks.slice(0, 4).map(function (t) { return t.color; }),
                    tracks: e.tracks.map(function (t) { return { key: t.key, duration: t.duration, color: t.color, has_audio: !!audioKeys[t.key] }; }) };
         }),
@@ -445,6 +445,33 @@
     }
 
     /* The run is over: show what was burned. quiet: it was left part way, so just say so. */
+    /* Every disc being made has an id: its library entry's once it's kept there. */
+    function discId() { return 'disc' + Math.random().toString(16).slice(2, 12); }
+    /* The id to keep the disc being made under: its own, unless that one's burned (then a new one). */
+    function keepAs(id) {
+      var kept = library.filter(function (e) { return e.id === id; })[0];
+      return kept && kept.burned_at ? discId() : id;
+    }
+    /* As Python's Library.put: first on the shelf, in place of one kept under the same id. */
+    function keep(id, tracks, total, burned) {
+      var now = new Date().toISOString();
+      var entry = { id: id, name: s.disc.name, mode: s.disc.mode, burned_at: burned ? now : '', saved_at: burned ? '' : now,
+                    total: total, tracks: tracks };
+      library = [entry].concat(library.filter(function (e) { return e.id !== id; }));
+      return entry;
+    }
+    function libraryTrack(t) {
+      return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
+    }
+
+    /* Why there's no cover or insert for that disc (as controller.py's _cover_disc), or ''. */
+    function coverProblem(which, what) {
+      if (which !== 'done' && which !== 'disc') { return 'BurnIT doesn’t know which disc that cover is for.'; }
+      if (which === 'done') { return !s.done || s.done.mode === 'iso' ? 'There’s no finished disc to ' + what + ' for.' : ''; }
+      if (s.disc.tracks.some(function (t) { return t.status === 'resolving'; })) { return 'Wait until every song’s name and length have been read.'; }
+      return s.disc.tracks.some(function (t) { return t.status !== 'error'; }) ? '' : 'Add some tracks first, to ' + what + ' for them.';
+    }
+
     function finishRun(ruined, quiet) {
       var r = s.run, results = r.results;
       s.run = null; s.copies = 1; stopBurn = null; s.burn = null; s.spans = []; s.failure = null;
@@ -458,11 +485,9 @@
                                  tracks: [item], colors: [0], checked: false }, run);
       } else {
         var written = s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; });
-        var tracks = written.map(function (t) {
-          return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
-        });
-        var entry = { id: 'mock' + Date.now(), name: s.disc.name, mode: s.disc.mode, burned_at: new Date().toISOString(), total: r.total, tracks: tracks };
-        library.unshift(entry);
+        var tracks = written.map(libraryTrack);
+        var entry = keep(keepAs(s.disc.id), tracks, r.total, true);
+        s.disc.id = entry.id;
         s.lastBurn = tracks;
         s.done = Object.assign({ id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: r.total, tracks: tracks,
                                  colors: tracks.slice(0, 4).map(function (t) { return t.color; }),
@@ -753,7 +778,7 @@
       },
       new_disc: function () {
         if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
-        s.disc = { name: 'Untitled mix', mode: settings.default_mode, tracks: [], origin: null };
+        s.disc = { id: discId(), name: 'Untitled mix', mode: settings.default_mode, tracks: [], origin: null };
         s.phase = 'idle'; s.done = null; s.failure = null;
         emit();
         return ok();
@@ -778,7 +803,7 @@
         var entry = library.filter(function (e) { return e.id === id; })[0];
         if (!entry) { return refuse('That disc isn’t in your library any more.'); }
         if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
-        s.disc = { name: entry.name, mode: entry.mode, tracks: [], origin: null };
+        s.disc = { id: entry.id, name: entry.name, mode: entry.mode, tracks: [], origin: null };
         entry.tracks.forEach(function (item) {
           if (s.disc.tracks.some(function (t) { return t.url === item.url && item.url; })) { return; }
           var t = makeTrack(item.url);
@@ -808,10 +833,10 @@
         return new Promise(function (done) {
           setTimeout(function () {
             var last = s.lastBurn;
-            var matched = last ? library[0].name : '';
+            var matched = last ? library.filter(function (e) { return e.burned_at; })[0].name : '';
             var source = last || [4, 7, 1, 12, 9].map(function (i, n) { return { title: 'Track ' + (n + 1), artist: '', duration: SAMPLES[i][2] }; });
             var fp = (hash(source.map(function (x) { return Math.round(x.duration); }).join(',')) % 1e8).toString(16);
-            s.disc = { name: matched || 'Edited disc', mode: 'audio', origin: { drive: d.id, drive_name: d.name, matched: matched, tracks: source.length }, tracks: [] };
+            s.disc = { id: discId(), name: matched || 'Edited disc', mode: 'audio', origin: { drive: d.id, drive_name: d.name, matched: matched, tracks: source.length }, tracks: [] };
             source.forEach(function (x, n) {
               var t = makeTrack('');
               t.title = x.title; t.artist = x.artist; t.duration = x.duration; t.source = 'disc'; t.disc_track = n + 1;
@@ -941,16 +966,31 @@
         notify('Preview: a disc image of ' + B.plural(ready, 'track') + ' (a .cue and a .bin) would be saved where you pick.');
         return ok();
       },
-      save_cover: function (png) {
-        if (!s.done || s.done.mode === 'iso') { return refuse('There’s no finished disc to save a cover for.'); }
+      save_cover: function (png, which) {
+        var why = coverProblem(which, 'save a cover');
+        if (why) { return refuse(why); }
         if (!/^data:image\/png;base64,/.test(String(png || ''))) { return refuse('The cover didn’t come through. Try once more.'); }
         notify('Preview: the cover would be saved as a PNG picture where you pick.');
         return ok();
       },
-      print_insert: function (png) {
-        if (!s.done || s.done.mode === 'iso') { return refuse('There’s no finished disc to print an insert for.'); }
+      print_insert: function (png, which) {
+        var why = coverProblem(which, 'print an insert');
+        if (why) { return refuse(why); }
         if (!/^data:image\/png;base64,/.test(String(png || ''))) { return refuse('The cover didn’t come through. Try once more.'); }
         notify('Preview: the case insert would open in your web browser, ready to print.');
+        return ok();
+      },
+      save_disc: function () {
+        if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
+        var kept = s.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+        if (!kept.length) { return refuse('Add some tracks first.'); }
+        var id = keepAs(s.disc.id), again = id === s.disc.id && library.some(function (e) { return e.id === id; });
+        var total = kept.reduce(function (n, t) { return n + t.duration + (s.disc.mode === 'audio' && t.duration > 0 ? GAP : 0); }, 0);
+        keep(id, kept.map(libraryTrack), total, false);
+        s.disc.id = id;
+        var left = s.disc.tracks.length - kept.length;
+        notify((again ? 'Updated “' + s.disc.name + '” in your library.' : 'Saved “' + s.disc.name + '” to your library, to burn later.') +
+               (left ? ' Left out ' + B.plural(left, 'track') + ' with ' + (left > 1 ? 'problems.' : 'a problem.') : ''));
         return ok();
       },
       finish_setup: function () { if (s.phase === 'setup') { s.phase = 'idle'; } emit(); return ok(); },

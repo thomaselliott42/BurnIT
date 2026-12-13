@@ -653,6 +653,34 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     expect(page.locator(".disc-card").count() == shelf, "a disc image isn't added to the library")
     expect(page.inner_text("[data-bind=heroLabel]").startswith("Back to "), "the disc being made is still there")
 
+    # Not burning it yet: the Burn screen saves its cover, prints its insert, and keeps it for later
+    burned = page.locator("[data-region=shelf] .disc-card").count()
+    page.click("[data-nav=burn]")
+    wait_text("Music URLs")
+    page.fill("#disc-name", "For the car")
+    page.press("#disc-name", "Enter")
+    page.wait_for_function("() => BurnIT.snapshot().disc.name === 'For the car'", timeout=5000)
+    page.click("[data-action=saveDiscCover]")
+    said = "For the car cover.png" if python else "the cover would be saved"
+    page.wait_for_function("(said) => document.getElementById('toast').innerText.includes(said)", arg=said, timeout=5000)
+    if python:
+        expect((saved / "For the car cover.png").read_bytes().startswith(b"\x89PNG"), "the cover is saved before the disc is burned")
+    page.click("[data-action=printDiscInsert]")
+    page.wait_for_function("() => document.getElementById('toast').innerText.includes('insert')", timeout=5000)
+    if python:
+        expect(len(OPENED) == 2 and OPENED[-1].endswith("For%20the%20car.html"), f"so is its case insert ({OPENED})")
+    page.click("[data-action=saveForLater]")
+    page.wait_for_function("() => document.getElementById('toast').innerText.includes('to burn later')", timeout=5000)
+    page.wait_for_function("() => document.querySelector('[data-region=later]').innerText.includes('saved in your library')", timeout=5000)
+    shot("19-saved-for-later")
+    page.click("[data-nav=library]")
+    wait_text("Saved for later")
+    shot("20-library-saved-for-later")
+    expect("For the car" in page.inner_text("[data-region=savedShelf]"), "the disc waits on the shelf, not burned yet")
+    expect(page.locator("[data-region=shelf] .disc-card").count() == burned, "it isn't with the discs burned")
+    page.click("[data-region=savedShelf] .disc-card")
+    page.wait_for_function("() => (document.getElementById('disc-name') || {}).value === 'For the car'", timeout=10000)
+
     accent = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
     expect(accent.lower() == "#d6246e", f"the accent colour applies (got {accent})")
     safe = page.evaluate("() => { const d = document.createElement('div'); d.innerHTML = BurnIT.esc('<img src=x onerror=alert(1)>'); return d.children.length === 0; }")
