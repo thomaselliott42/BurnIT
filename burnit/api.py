@@ -19,6 +19,7 @@ FILE_TYPES = ("Music files and disc images (" + ";".join(f"*{ext}" for ext in so
               "All files (*.*)")
 IMAGE_TYPES = ("Disc image (*.cue)",)
 ISO_TYPES = ("Disc image (*.iso)",)
+COVER_TYPES = ("PNG image (*.png)",)
 
 
 def _text(value: Any, limit: int = 2000) -> str:
@@ -187,6 +188,32 @@ class Api:
         if not picked:
             return {"ok": False, "message": ""}  # the person closed the dialog
         return self._controller.export_image(str(picked))
+
+    def save_cover(self, png: Any) -> dict:
+        """The Done screen's cover, drawn by the page as a PNG, saved where the person picks in
+        the system's own save dialog."""
+        check = self._controller.cover_name()
+        if not check["ok"]:
+            return check
+        window = self._window
+        if window is None:
+            return {"ok": False, "message": "The save dialog isn’t available here."}
+        try:
+            import webview  # imported here so the tests don't need a GUI
+
+            picked = window.create_file_dialog(webview.FileDialog.SAVE, save_filename=check["file_name"],
+                                               file_types=COVER_TYPES)
+        except Exception:
+            return {"ok": False, "message": "Couldn’t open the save dialog."}
+        if isinstance(picked, (list, tuple)):
+            picked = picked[0] if picked else None
+        if not picked:
+            return {"ok": False, "message": ""}  # the person closed the dialog
+        return self._controller.save_cover(str(picked), png if isinstance(png, str) else "")
+
+    def print_insert(self, png: Any) -> dict:
+        """A case insert for the Done screen's disc, with the cover the page drew, to print."""
+        return self._controller.print_insert(png if isinstance(png, str) else "")
 
     def burn_image(self) -> dict:
         """Burn an .iso disc image as it is, picked in the system's own file dialog."""

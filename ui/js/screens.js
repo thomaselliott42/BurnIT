@@ -563,8 +563,8 @@
             '<tfoot><tr><td><br></td><th scope="row">Total' + (d.mode === 'audio' ? ', with 2-second gaps' : '') + '</th><td class="num">' + fmt(d.total) + '</td></tr></tfoot></table>' +
           '</section>' +
           (iso ? '' : '<section class="card side" aria-labelledby="extras-h"><h2 id="extras-h">Make it official</h2><div>' +
-            actionRow('pink', I.image, 'Save the cover', 'The collage as an image, to print or share', 'notYet', 'Save') +
-            actionRow('info', I.printer, 'Print a case insert', 'Cover and tracklist that fold into a jewel case', 'notYet', 'Print') +
+            actionRow('pink', I.image, 'Save the cover', 'The collage as a picture, to print or share', 'saveCover', 'Save') +
+            actionRow('info', I.printer, 'Print a case insert', 'The cover and tracklist, to cut out for a jewel case', 'printInsert', 'Print') +
             actionRow('ok', I.copy, 'Copy the tracklist', 'Paste it into a message or a post', 'copyTracklist', 'Copy') +
           '</div></section>') +
         '</div></div>';

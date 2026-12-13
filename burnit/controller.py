@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 from urllib.parse import urlparse
 
-from . import APP_NAME, __version__, capacity, image
+from . import APP_NAME, __version__, capacity, image, insert
 from .audio import Ffmpeg, gain_for
 from .awake import NoKeepAwake
 from .burnlog import BurnLog, describe_drive
@@ -1118,6 +1118,69 @@ class Controller:
         self._notify(f"Saved a disc image of {count}: {cue.name} and {bin_path.name} in {cue.parent}")
 
     # ------------------------------------------------------------------ setup, engine, settings
+
+    # ------------------------------------------------------------------ the cover and a case insert
+
+    def _finished(self) -> dict | None:
+        """The disc on the Done screen, if it's music (a disc image has no cover)."""
+        with self._lock:
+            done = self._done
+        return done if done and done.get("mode") != "iso" else None
+
+    def cover_name(self) -> dict:
+        """What the cover's file is called, before the save dialog opens."""
+        done = self._finished()
+        if done is None:
+            return refuse("There’s no finished disc to save a cover for.")
+        return ok(file_name=f"{file_name(done['name'])} cover.png")
+
+    def save_cover(self, chosen: str, data: str) -> dict:
+        """The cover the page drew (a PNG), saved where the person picked in the save dialog."""
+        done = self._finished()
+        if done is None:
+            return refuse("There’s no finished disc to save a cover for.")
+        png = insert.cover_png(data)
+        if png is None:
+            return refuse("The cover didn’t come through. Try once more.")
+        target = Path(chosen or "")
+        if not chosen or not target.is_absolute():
+            return refuse("Pick where to save the cover.")
+        if target.suffix.lower() != ".png":
+            target = target.with_name(target.name + ".png")
+        try:
+            target.write_bytes(png)
+        except OSError as e:
+            return refuse(f"Couldn’t save the cover: {e.strerror or e}.")
+        self._notify(f"Saved the cover as “{target.name}”.")
+        return ok()
+
+    def print_insert(self, data: str) -> dict:
+        """A case insert for the disc on the Done screen (see insert.py), with the cover the page
+        drew: it's kept in the data folder's inserts folder and opens in the web browser to print."""
+        done = self._finished()
+        if done is None:
+            return refuse("There’s no finished disc to print an insert for.")
+        png = insert.cover_png(data)
+        if png is None:
+            return refuse("The cover didn’t come through. Try once more.")
+        if self._data_dir is None:
+            return refuse("There’s no data folder to keep the insert in.")
+        target = self._data_dir / "inserts" / f"{file_name(done['name'])}.html"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(insert.page(done["name"], done["mode"], done["tracks"], done["total"], png),
+                              encoding="utf-8")
+        except OSError as e:
+            return refuse(f"Couldn’t make the insert: {e.strerror or e}.")
+        try:
+            opened = webbrowser.open(target.as_uri())
+        except Exception:
+            opened = False
+        if not opened:
+            return refuse(f"Couldn’t open your web browser. The insert is in BurnIT’s data folder: inserts/{target.name}")
+        self._notify("The case insert is open in your web browser. Print it at actual size (100%), "
+                     "then cut along the dotted lines.")
+        return ok()
 
     def finish_setup(self) -> dict:
         with self._lock:

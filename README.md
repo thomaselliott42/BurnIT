@@ -65,3 +65,9 @@
   and dragging it scratches back and forth from wherever the music is, not from where your hand
   landed, so grabbing it by the middle scratches the music too rather than making the empty spin
   sound. A song that won't fit on the disc still plays on its own.
+- **Save the cover, and print a case insert.** On the Done screen, **Save the cover** saves the
+  disc's cover as a PNG picture where you pick. **Print a case insert** opens a page in your web
+  browser and asks to print it: the cover with the disc's name on it for the front of a jewel
+  case, and the tracklist with the name on both spines for the back. Print it at actual size,
+  cut along the dotted lines and fold at the dashed ones. A copy stays in the `inserts` folder
+  inside BurnIT's data folder.

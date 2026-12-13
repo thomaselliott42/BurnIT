@@ -1356,6 +1356,54 @@ def test_a_disc_image_that_fails_can_be_tried_again(tmp_path):
     assert snap["done"]["mode"] == "iso" and snap["done"]["speed"] == "8"
 
 
+def test_the_done_screen_saves_its_cover_and_prints_a_case_insert(tmp_path, monkeypatch):
+    from burnit import controller as controller_module
+    from test_insert import data_url, png_bytes  # (pytest puts this folder on the path)
+
+    c, _, _ = make(tmp_path)
+    assert not c.cover_name()["ok"]  # nothing burned yet
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    c.rename_disc("Mum’s <birthday>")
+    c.start_burn()
+    wait_for(c, done)
+    cover = data_url(png_bytes())
+
+    api = Api(c)
+
+    class Window:
+        def create_file_dialog(self, kind, save_filename, file_types):
+            assert save_filename == "Mum’s birthday cover.png" and file_types == ("PNG image (*.png)",)
+            return str(tmp_path / "out" / "front")
+
+    (tmp_path / "out").mkdir()
+    api._attach(Window())
+    assert api.save_cover(cover) == {"ok": True}
+    assert (tmp_path / "out" / "front.png").read_bytes() == png_bytes()  # .png added
+    assert c.save_cover(str(tmp_path / "x.png"), "data:image/png;base64,R0lGODlh")["message"] == \
+        "The cover didn’t come through. Try once more."
+    assert not c.save_cover("relative.png", cover)["ok"]
+
+    opened = []
+    monkeypatch.setattr(controller_module.webbrowser, "open", lambda url: opened.append(url) or True)
+    assert api.print_insert(cover) == {"ok": True}
+    page = tmp_path / "inserts" / "Mum’s birthday.html"
+    assert opened == [page.as_uri()]
+    text = page.read_text(encoding="utf-8")
+    assert "Mum’s &lt;birthday&gt;" in text and "<birthday>" not in text
+    assert "Print it at actual size" in c.snapshot()["notice"]["text"]
+    monkeypatch.setattr(controller_module.webbrowser, "open", lambda url: False)
+    assert "inserts/Mum’s birthday.html" in c.print_insert(cover)["message"]
+    assert not api.print_insert(12345)["ok"]
+
+    c.dismiss()
+    iso = iso_image(tmp_path / "data.iso", 1)
+    c.burn_image(str(iso))
+    c.continue_burn()
+    wait_for(c, done)
+    assert not c.cover_name()["ok"] and not c.print_insert(cover)["ok"]  # a disc image has no cover
+
+
 def test_the_file_picker_adds_only_what_was_picked(tmp_path):
     c, _, _ = make(tmp_path)
     api = Api(c)

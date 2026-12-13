@@ -934,6 +934,18 @@
         notify('Preview: a disc image of ' + B.plural(ready, 'track') + ' (a .cue and a .bin) would be saved where you pick.');
         return ok();
       },
+      save_cover: function (png) {
+        if (!s.done || s.done.mode === 'iso') { return refuse('There’s no finished disc to save a cover for.'); }
+        if (!/^data:image\/png;base64,/.test(String(png || ''))) { return refuse('The cover didn’t come through. Try once more.'); }
+        notify('Preview: the cover would be saved as a PNG picture where you pick.');
+        return ok();
+      },
+      print_insert: function (png) {
+        if (!s.done || s.done.mode === 'iso') { return refuse('There’s no finished disc to print an insert for.'); }
+        if (!/^data:image\/png;base64,/.test(String(png || ''))) { return refuse('The cover didn’t come through. Try once more.'); }
+        notify('Preview: the case insert would open in your web browser, ready to print.');
+        return ok();
+      },
       finish_setup: function () { if (s.phase === 'setup') { s.phase = 'idle'; } emit(); return ok(); },
       update_engine: function () {
         if (s.toolsBusy) { return refuse('The download engine is already updating.'); }

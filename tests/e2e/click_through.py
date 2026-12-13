@@ -30,6 +30,10 @@ import bottle
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from urllib.parse import urlparse  # noqa: E402
+from urllib.request import url2pathname  # noqa: E402
+
+import burnit.controller  # noqa: E402
 from burnit.api import Api  # noqa: E402
 from burnit.app import create  # noqa: E402
 from burnit.publisher import StatePublisher  # noqa: E402
@@ -408,6 +412,22 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     badge = page.inner_text(".hero-text .chip")
     expect("verified" in badge.lower(), f"the done screen says the disc was checked ({badge})")
     drag_disc("[data-spin=done]")
+
+    # Save the cover, and print a case insert with it
+    page.click("[data-action=saveCover]")
+    time.sleep(0.8)
+    expect("cover" in page.inner_text("#toast"), "saving the cover says what happened")
+    if python:
+        covers = list(saved.glob("*cover.png"))
+        expect(len(covers) == 1 and covers[0].read_bytes().startswith(b"\x89PNG"), f"the cover is saved as a picture ({covers})")
+    page.click("[data-action=printInsert]")
+    time.sleep(0.8)
+    expect("insert" in page.inner_text("#toast"), "printing a case insert says what happened")
+    if python:
+        expect(len(OPENED) == 1 and OPENED[0].endswith(".html"), f"the insert opens in the web browser ({OPENED})")
+        text = Path(url2pathname(urlparse(OPENED[0]).path)).read_text(encoding="utf-8") if OPENED else ""
+        expect("&lt;b&gt;bold&lt;/b&gt;" in text and "data:image/png;base64,iVBOR" in text,
+               "the insert has the cover, and shows names as text")
     page.click("text=Back to library")
     wait_text("Previously burnt")
     expect(page.locator(".disc-card").count() == 5, "the new disc is on the shelf")
@@ -639,6 +659,9 @@ def disc_image(folder: Path, name: str, titles: list[str]) -> Path:
     return folder / f"{name}.cue"
 
 
+OPENED: list[str] = []  # what the app opened in the web browser (a case insert): nothing really opens
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", choices=["python", "preview"], default="python")
@@ -651,6 +674,7 @@ def main() -> int:
 
     python = args.backend == "python"
     problems: list[str] = []
+    burnit.controller.webbrowser.open = lambda url, *rest, **kw: OPENED.append(url) or True
     with tempfile.TemporaryDirectory() as tmp:
         app = create(data=Path(tmp), demo=True, pace=args.pace)
         if python:

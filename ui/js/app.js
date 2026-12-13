@@ -11,6 +11,7 @@
   var engineDot = document.getElementById('engine-dot');
   var engineText = document.getElementById('engine-text');
 
+  var COVER_PIXELS = 1200;  // the saved cover, across: about 250 dpi on a 12 cm case insert
   var PHASE_SCREEN = {
     setup: 'setup', burning: 'burning', done: 'done', no_disc: 'nodisc',
     download_problems: 'problems', burn_failed: 'burnfailed'
@@ -610,7 +611,15 @@
         toast('Couldn’t reach the clipboard.', 'error');
       }
     },
-    notYet: function () { toast('That one comes in a later step.'); }
+    // The Done screen's cover, drawn here as a picture: Python saves it, or prints it on a case insert.
+    saveCover: function () {
+      var d = state.done;
+      return d ? send('save_cover', [B.disc.coverImage(d.colors, d.id, COVER_PIXELS)]) : null;
+    },
+    printInsert: function () {
+      var d = state.done;
+      return d ? send('print_insert', [B.disc.coverImage(d.colors, d.id, COVER_PIXELS)]) : null;
+    }
   };
 
   var QUIET = { play: 1, rename: 1, remove: 1, continueBurn: 1, renameLibrary: 1, removeLibraryYes: 1 };  // these make their own sounds
