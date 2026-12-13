@@ -35,6 +35,7 @@
       phase: 'setup', burn: null, done: null, failure: null, notice: null, setupComplete: false, toolsBusy: false,
       media: 'used', inserted: false, burning: [], spans: [], skipFailed: false, attempts: {}, reading: false, lastBurn: null,
       copies: 1, run: null,  // how many copies the next burn makes; the copies being burned
+      image: null,  // a disc image (.iso) being burned as it is, not the disc (see burn_image)
       tools: [
         { id: 'yt-dlp', name: 'yt-dlp', purpose: 'Downloads the audio from YouTube links', status: 'waiting', progress: 0, version: '', note: '' },
         { id: 'deno', name: 'Deno', purpose: 'Solves YouTube’s JavaScript checks for yt-dlp', status: 'waiting', progress: 0, version: '', note: '' },
@@ -76,6 +77,7 @@
     /* Music files, as Python's add_files: the preview only knows their names. */
     var MUSIC = /\.(mp3|m4a|m4b|aac|flac|wav|wave|aif|aiff|aifc|ogg|oga|opus|wma|ape|wv|mka|caf|alac|webm|mp4|m4v|mov|mkv)$/i;
     var knownFiles = {};  // the pretend files on this computer
+    function megabytes(bytes) { return Math.max(1, Math.round(bytes / 1048576)) + ' MB'; }
     function addFiles(names) {
       if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
       names = (names || []).map(String).filter(function (n) { return n && n.charAt(0) !== '.'; });
@@ -281,6 +283,7 @@
           })
         },
         capacity: lay.summary, burn: s.burn ? Object.assign({}, s.burn, current()) : null, done: s.done, failure: s.failure, drives: drives(),
+        image: s.image && s.phase !== 'idle' ? s.image : null,
         drive_choice: everyBurner() ? 'all' : burners()[0].id,
         copies: s.copies, run: s.run ? { copies: s.run.copies, copy: s.run.copy, round: s.run.round || 1, burned: s.run.burned,
                                          waiting: s.run.waiting, choosing: s.run.choosing } : null,
@@ -401,7 +404,13 @@
       if (!drive) { s.phase = 'no_disc'; return 'no_disc'; }
       var resume = s.run && s.run.waiting;  // the next copy's blank disc
       var lay = summarize().summary;
-      if (lay.over && lay.from_disc) {  // the music won't fit the disc that went in: say so, as overfilling does
+      if (s.image && drive.capacity && s.image.seconds > drive.capacity) {
+        if (!resume) { s.phase = 'idle'; }
+        notify('“' + s.image.name + '” is ' + megabytes(s.image.bytes) + ', and the blank disc in the drive holds ' +
+               megabytes(drive.capacity * 75 * 2048) + '. Put in a bigger disc.', 'error');
+        return 'too_small';
+      }
+      if (!s.image && lay.over && lay.from_disc) {  // the music won't fit the disc that went in: say so, as overfilling does
         if (!resume) { s.phase = 'idle'; }
         notify('The blank disc in the drive holds ' + B.fmt(drive.capacity) + ', but these tracks need ' + B.fmt(lay.used) +
                '. Remove a few, put in a longer disc, or switch to MP3 CD.', 'error');
@@ -410,7 +419,7 @@
       s.phase = 'burning';
       s.burnMaker = drive.maker;
       s.burn = { step: resume ? 'burn' : 'download', drive: drive.id, speed: drive.speed.speed, written: 0, total: resume ? s.run.total : 0,
-                 percent: 0, converted: 0, eta: null, started: null, check: !!settings.verify };
+                 percent: 0, converted: 0, eta: null, started: null, check: !!settings.verify && !s.image };
       if (resume) {
         s.run.waiting = false; s.spans = s.run.spans.slice(); stopBurn = s.run.stop;
         s.run.next();
@@ -433,7 +442,18 @@
     function finishRun(ruined, quiet) {
       var r = s.run, results = r.results;
       s.run = null; s.copies = 1; stopBurn = null; s.burn = null; s.spans = []; s.failure = null;
-      if (!results.length) { s.phase = 'idle'; notify('Stopped. No copies were burned.'); return; }
+      if (!results.length) { s.phase = 'idle'; s.image = null; notify('Stopped. No copies were burned.'); return; }
+      var unchecked = results.map(function (x) { return x.unchecked; }).filter(Boolean)[0] || '';
+      if (s.image) {  // a disc image isn't music: it doesn't go in the library
+        var item = { title: s.image.name, artist: 'Disc image · ' + megabytes(s.image.bytes), duration: s.image.seconds, color: 0 };
+        s.done = { id: 'image' + Date.now(), name: s.image.name, mode: 'iso', count: 1, total: s.image.seconds, took: (Date.now() - r.started) / 1000,
+                   speed: results[results.length - 1].speed, tracks: [item], colors: [0], checked: false, unchecked: unchecked,
+                   copies: results.length, wanted: r.copies, skipped: r.skipped };
+        if (quiet) { s.done = null; notify('Stopped after ' + results.length + ' of ' + r.copies + ' copies.'); return; }
+        s.phase = 'done';
+        if (ruined) { notify('Stopped. The disc in the drive can’t be used now, so grab a fresh one next time.'); } else { emit(); }
+        return;
+      }
       var written = s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; });
       var tracks = written.map(function (t) {
         return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
@@ -441,7 +461,6 @@
       var entry = { id: 'mock' + Date.now(), name: s.disc.name, mode: s.disc.mode, burned_at: new Date().toISOString(), total: r.total, tracks: tracks };
       library.unshift(entry);
       s.lastBurn = tracks;
-      var unchecked = results.map(function (x) { return x.unchecked; }).filter(Boolean)[0] || '';
       s.done = { id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: r.total, took: (Date.now() - r.started) / 1000,
                  speed: results[results.length - 1].speed, tracks: tracks, colors: tracks.slice(0, 4).map(function (t) { return t.color; }),
                  checked: results.every(function (x) { return x.checked; }), unchecked: unchecked,
@@ -464,11 +483,17 @@
         if (ruined) { usedUp(); }
         if (s.run && s.run.results.length) { finishRun(ruined); return; }  // the copies not started are dropped
         s.run = null; s.copies = 1;
-        s.phase = 'idle'; s.burn = null; s.spans = [];
+        s.phase = 'idle'; s.burn = null; s.spans = []; s.image = null;
         notify(ruined ? 'Burn stopped. That CD-R can’t be used now, so grab a fresh one.' : 'Burn cancelled. The disc wasn’t touched.');
       };
       s.run.stop = stopBurn;
 
+      if (s.image) {  // a disc image: nothing to download or convert, it's burned as it is
+        s.spans = [{ id: 'image', key: '', start: 0, end: s.image.seconds }]; s.burning = [];
+        s.burn.total = s.image.seconds; s.run.total = s.burn.total; s.run.spans = s.spans.slice(); s.run.next = write;
+        later(write, 200);
+        return;
+      }
       queueSaved();
       var wait = every(function () {
         var wanted = s.disc.tracks.filter(function (t) { return !(s.skipFailed && t.status === 'error'); });
@@ -520,7 +545,7 @@
           if (step >= steps) {
             clearInterval(t); usedUp();
             b.step = 'finalise'; b.percent = 100;
-            later(b.check ? check : function () { finish(''); }, 600);
+            later(b.check ? check : function () { finish(s.image && settings.verify ? 'BurnIT can only check music CDs.' : ''); }, 600);
           }
           emit();
         }, 100);
@@ -556,7 +581,8 @@
     function burnLog(outcome) {
       var b = s.burn || {}, lines = [
         'BurnIT (browser preview) — nothing was really burned',
-        'Disc: “' + s.disc.name + '”, ' + (s.disc.mode === 'audio' ? 'an audio CD' : 'an MP3 CD'),
+        s.image ? 'Disc image: ' + s.image.name + ' (' + megabytes(s.image.bytes) + '), burned as it is'
+          : 'Disc: “' + s.disc.name + '”, ' + (s.disc.mode === 'audio' ? 'an audio CD' : 'an MP3 CD'),
         'Drive: DVD-RW drive (pretend) (id ' + (b.drive || 'D:') + '), holding a blank disc' + (s.burnMaker ? ', made by ' + s.burnMaker : ''),
         'Speed for this drive: ' + (b.speed || settings.burn_speed),
         'Settings: speed ' + settings.burn_speed + ', check after burning ' + (settings.verify ? 'on' : 'off') + ', eject ' + (settings.eject ? 'on' : 'off') +
@@ -566,9 +592,10 @@
       s.disc.tracks.filter(function (t) { return s.burning.indexOf(t.id) >= 0; }).forEach(function (t, i) {
         lines.push('  ' + (i + 1) + '. ' + t.title + (t.artist ? ' – ' + t.artist : '') + '  ' + B.fmt(t.duration));
       });
-      var text = s.disc.mode === 'audio' && settings.cd_text;
+      var text = s.disc.mode === 'audio' && settings.cd_text && !s.image;
+      if (s.image) { lines.pop(); }  // no tracks: the image is burned as it is
       lines.push('== Burning at speed ' + (b.speed || settings.burn_speed),
-        '   | $ demo-burner -v dev=D: ' + (text ? '-dao -useinfo -text ' : '') + '-pad -audio (pretend)');
+        '   | $ demo-burner -v dev=D: ' + (s.image ? '-data ' + s.image.name : (text ? '-dao -useinfo -text ' : '') + '-pad -audio') + ' (pretend)');
       if (text) { lines.push('   | CD-Text: “' + s.disc.name + '”, with names for ' + s.burning.length + ' tracks'); }
       lines.push.apply(lines, outcome);
       s.burnLog = lines.join('\n') + '\n';
@@ -798,6 +825,7 @@
         if (sum.count === 0 && sum.waiting === 0 && !sum.failed) { return refuse('Add some tracks first.'); }
         if (sum.count === 0 && sum.waiting === 0 && skipFailed === true) { return refuse('Every track has a problem, so there’s nothing to burn yet.'); }
         if (sum.over) { return refuse('These tracks are too long for one disc.'); }
+        s.image = null;  // the disc's music now, not a disc image
         var step;
         if (sum.failed && skipFailed !== true) { s.phase = 'download_problems'; step = 'problems'; }
         else { s.skipFailed = skipFailed === true; queueSaved(); step = checkDiscAndBegin(); }
@@ -857,7 +885,19 @@
         if (!(count >= 1 && count <= 10 && Math.floor(count) === count)) { return refuse('Make between 1 and 10 copies.'); }
         if (s.phase !== 'done' || s.run) { return refuse('There’s no finished disc to copy.'); }
         s.phase = 'idle'; s.done = null; s.copies = count;
+        if (s.image) { var again = checkDiscAndBegin(); emit(); return ok({ step: again }); }  // the same disc image again
         return api.start_burn(false);
+      },
+      // The file picker: the preview pretends an .iso was picked.
+      burn_image: function () {
+        if (s.phase === 'burning' || s.run) { return refuse('Wait for this burn to finish first.'); }
+        var bytes = 512 * 1048576;
+        s.image = { name: 'Linux installer.iso', bytes: bytes, seconds: bytes / 2048 / 75 };
+        s.phase = 'idle'; s.done = null; s.failure = null;
+        var step = checkDiscAndBegin();
+        if (step === 'too_small') { s.image = null; }
+        emit();
+        return ok({ step: step });
       },
       burn_log: function () {
         return s.burnLog ? ok({ text: s.burnLog }) : refuse('There’s no burn to show details of yet.');
@@ -876,7 +916,7 @@
       },
       dismiss: function () {
         if (s.run && (s.run.waiting || s.run.choosing)) { finishRun(false, true); }  // leaving stops the copies
-        if (['done', 'no_disc', 'download_problems', 'burn_failed'].indexOf(s.phase) >= 0) { s.phase = 'idle'; s.done = null; s.failure = null; }
+        if (['done', 'no_disc', 'download_problems', 'burn_failed'].indexOf(s.phase) >= 0) { s.phase = 'idle'; s.done = null; s.failure = null; s.image = null; }
         emit();
         return ok();
       },

@@ -506,6 +506,7 @@
     eraseBurn: function () { return send('erase_and_burn'); },
     exportFolder: function () { return send('export_folder'); },
     exportImage: function () { return send('export_image'); },
+    burnImage: function () { return send('burn_image'); },
     copyLog: function () {
       function copy(text) {
         var done = copyText(text);
@@ -535,6 +536,8 @@
     skipCopy: function () { return send('skip_copy'); },
     stopCopies: function () { return send('stop_copies'); },
     finish: function () { ui.screen = 'library'; return send('new_disc').then(render); },
+    // After burning a disc image: the disc being made on the Burn screen stays as it was.
+    leaveImage: function () { ui.screen = 'library'; return send('dismiss').then(render); },
     newDisc: function () { B.listen.stop(); ui.screen = 'burn'; return send('new_disc').then(render); },
     finishSetup: function () { ui.screen = 'library'; return send('finish_setup').then(render); },
     setting: function (el) {

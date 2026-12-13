@@ -559,6 +559,29 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     stats = page.inner_text(".hero-text .lede")
     expect(stats.startswith("2 copies of"), f"both copies are done ({stats})")
 
+    # A disc image (.iso), from the Library: burned as it is, with the disc being made left alone
+    page.click("[data-nav=library]")
+    wait_text("Previously burnt")
+    shelf = page.locator(".disc-card").count()
+    page.click("[data-action=burnImage]")  # the picker's third pick is Linux installer.iso
+    wait_text("Disc’s in, close the tray")
+    expect("“Linux installer.iso” is" in page.inner_text("[data-bind=lede]") or "already has something on it" in page.inner_text("[data-bind=lede]"),
+           "it asks for a blank disc for the image")
+    page.click("[data-action=continueBurn]")
+    page.wait_for_function("() => { var h = document.getElementById('writing-h'); return h && h.textContent === 'Disc image'; }", timeout=30000)
+    expect(page.locator("[data-bind=previewRow]").is_hidden(), "there are no songs to play while an image burns")
+    expect("MB" in page.inner_text("[data-bind=written]"), "an image's progress is in megabytes")
+    expect("Linux installer.iso" in page.inner_text("[data-region=rows]"), "the image is what's being written")
+    shot("18-disc-image-burning")
+    wait_text("Linux installer.iso is ready", 60)
+    stats = page.inner_text(".hero-text .lede")
+    expect(stats.startswith("The disc image, burned at"), f"the Done screen says the image is burned ({stats})")
+    expect(page.locator("#extras-h").count() == 0, "an image has no cover or tracklist to print")
+    page.click("[data-action=leaveImage]")
+    wait_text("Previously burnt")
+    expect(page.locator(".disc-card").count() == shelf, "a disc image isn't added to the library")
+    expect(page.inner_text("[data-bind=heroLabel]").startswith("Back to "), "the disc being made is still there")
+
     accent = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
     expect(accent.lower() == "#d6246e", f"the accent colour applies (got {accent})")
     safe = page.evaluate("() => { const d = document.createElement('div'); d.innerHTML = BurnIT.esc('<img src=x onerror=alert(1)>'); return d.children.length === 0; }")
@@ -601,7 +624,12 @@ def main() -> int:
             cue = disc_image(Path(tmp) / "image", "Live at Home", ["Opening", "In Between", "Closing Time"])
             saved = Path(tmp) / "saved"
             saved.mkdir()
-            Shim(app, [picked, [cue]], saved)
+            iso = Path(tmp) / "image" / "Linux installer.iso"
+            with open(iso, "wb") as f:  # a 5-minute data CD's worth, ISO 9660 by its header
+                f.seek(16 * 2048 + 1)
+                f.write(b"CD001")
+                f.truncate(5 * 60 * 75 * 2048)
+            Shim(app, [picked, [cue], [iso]], saved)
         url = app.server.url + "/index.html" + ("#app" if python else "")
         shots = Path(args.shots) if args.shots else None
         if shots:

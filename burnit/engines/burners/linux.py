@@ -266,8 +266,8 @@ class LinuxBurner:
         if eject:
             args.append("-eject")
 
-        if mode == "mp3":
-            iso = self._make_iso(items, label, cancel, log, drive_id)
+        if mode in ("mp3", "iso"):
+            iso = Path(items[0].path) if mode == "iso" else self._make_iso(items, label, cancel, log, drive_id)
             args += ["-data", str(iso)]
             durations = [1.0]
         else:

@@ -18,6 +18,7 @@ from .controller import CUE_SHEETS, MUSIC_FILES, Controller
 FILE_TYPES = ("Music files and disc images (" + ";".join(f"*{ext}" for ext in sorted(MUSIC_FILES | CUE_SHEETS)) + ")",
               "All files (*.*)")
 IMAGE_TYPES = ("Disc image (*.cue)",)
+ISO_TYPES = ("Disc image (*.iso)",)
 
 
 def _text(value: Any, limit: int = 2000) -> str:
@@ -186,6 +187,23 @@ class Api:
         if not picked:
             return {"ok": False, "message": ""}  # the person closed the dialog
         return self._controller.export_image(str(picked))
+
+    def burn_image(self) -> dict:
+        """Burn an .iso disc image as it is, picked in the system's own file dialog."""
+        window = self._window
+        if window is None:
+            return {"ok": False, "message": "The file picker isn’t available here."}
+        try:
+            import webview  # imported here so the tests don't need a GUI
+
+            picked = window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False, file_types=ISO_TYPES)
+        except Exception:
+            return {"ok": False, "message": "Couldn’t open the file picker."}
+        if isinstance(picked, (list, tuple)):
+            picked = picked[0] if picked else None
+        if not picked:
+            return {"ok": False, "message": ""}  # the person closed the dialog
+        return self._controller.burn_image(str(picked))
 
     # Setup, engine and settings
     def finish_setup(self) -> dict:

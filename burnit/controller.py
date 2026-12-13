@@ -242,6 +242,7 @@ class Controller:
         self._copies = 1  # how many copies the next burn makes
         self._drive_choice = ""  # the burner picked on the Burn screen ("" = the first), or EVERY_BURNER
         self._run: dict | None = None  # the copies being burned (see _burn_copies)
+        self._image: dict | None = None  # a disc image (.iso) being burned as it is, not the disc (see burn_image)
         self._disc_ready = threading.Event()  # the next copy's blank disc is in
         self._chosen = threading.Event()  # after a failed copy: try again, skip it or stop
         self._notice: dict | None = None
@@ -356,6 +357,8 @@ class Controller:
                 "burn": burn,
                 "done": self._done,
                 "failure": self._failure,
+                "image": {k: self._image[k] for k in ("name", "bytes", "seconds")}
+                if self._image and self._phase != IDLE else None,
                 "drives": [dict(asdict(d), speed=self._speed_for(d)) for d in self._drives],
                 "drive_choice": self._drive_choice_now(),
                 "copies": self._copies,
@@ -791,6 +794,7 @@ class Controller:
                 return refuse("Every track has a problem, so there’s nothing to burn yet.")
             if summary["over"]:
                 return refuse("These tracks are too long for one disc.")
+            self._image = None  # the disc's music now, not a disc image
             if summary["failed"] and not skip_failed:
                 self._phase = DOWNLOAD_PROBLEMS
                 result = "problems"
@@ -905,7 +909,39 @@ class Controller:
             if self._phase != DONE or self._run is not None:
                 return refuse("There’s no finished disc to copy.")
             self._phase, self._done, self._copies = IDLE, None, count
+            if self._image is not None:  # the same disc image again
+                result = self._check_disc_and_begin()
+        if self._image is not None:
+            self._changed()
+            return ok(step=result)
         return self.start_burn()
+
+    def burn_image(self, chosen: str) -> dict:
+        """Burn a disc image (an .iso, picked in Python's own dialog) onto a CD as it is: a data
+        disc, with nothing converted. It goes through the same steps as a disc's music (a blank
+        disc, copies, every burner at once), and the disc being made on the Burn screen stays."""
+        path = Path(chosen or "")
+        if not chosen or not path.is_absolute() or path.suffix.lower() not in image.IMAGE_FILES:
+            return refuse("Pick an .iso disc image.")
+        if not is_file(str(path)):
+            return refuse(f"BurnIT can’t find “{path.name}”.")
+        problem = image.iso_problem(path)
+        if problem:
+            return refuse(problem)
+        size = path.stat().st_size
+        if image.image_seconds(size) > image.BIGGEST_CD:
+            return refuse(f"“{path.name}” is {image.megabytes(size)}, more than any CD holds. "
+                          "It needs a DVD and a program that burns them.")
+        with self._lock:
+            if self._phase == BURNING or self._run is not None:
+                return refuse("Wait for this burn to finish first.")
+            self._image = {"path": path, "name": path.name, "bytes": size, "seconds": image.image_seconds(size)}
+            self._phase, self._done, self._failure = IDLE, None, None
+            result = self._check_disc_and_begin()
+            if result in ("no_drive", "too_small"):
+                self._image = None
+        self._changed()
+        return ok(step=result)
 
     def choose_drive(self, choice: str) -> dict:
         """The burner the Burn screen picked: one drive's id, or EVERY_BURNER to burn copies on
@@ -957,6 +993,7 @@ class Controller:
                 self._disc_ready.set()
             if self._phase in (DONE, NO_DISC, DOWNLOAD_PROBLEMS, BURN_FAILED):
                 self._phase, self._done, self._failure = IDLE, None, None
+                self._image = None
         self._changed()
         return ok()
 
@@ -1567,7 +1604,8 @@ class Controller:
             "eta": None,
             "started": None,
             # the disc gets read back after burning (where the burning tool doesn't check it itself)
-            "check": bool(self._settings.get("verify")) and not self._engines.burner.verifies_itself,
+            "check": bool(self._settings.get("verify")) and not self._engines.burner.verifies_itself
+            and self._image is None,  # BurnIT reads back music CDs only
             "burners": [],  # each burner's own progress, once burning (see _merge_burners)
         }
 
@@ -1579,7 +1617,7 @@ class Controller:
         self._burn = self._new_burn(drive, "erase" if erase else "download")
         self._burning_spans = []
         self._run = {"copies": self._copies, "copy": 1, "burned": 0, "waiting": False, "choosing": False,
-                     "stop": False, "started": None}
+                     "stop": False, "started": None, "image": self._image}
         self._burn_thread = self._background(self._run_burn, drive.id, self._skip_failed, erase, self._burn_thread)
         return "burning"
 
@@ -1623,9 +1661,14 @@ class Controller:
             drive = next((d for d in self._drives if d.id == drive_id), None)
             others = [d for d in self._burners() if d.id != drive_id] if self._drive_choice == EVERY_BURNER else []
             mode, name = self._disc.mode, self._disc.name
+            job = (self._run or {}).get("image")
         s = self._settings
         burn_log.write(f"BurnIT {__version__}{' (demo)' if self._engines.demo else ''} on {platform.platform()}")
-        burn_log.write(f"Disc: “{name}”, {'an audio CD' if mode == 'audio' else 'an MP3 CD'}")
+        if job is not None:
+            mode = "iso"
+            burn_log.write(f"Disc image: {job['path']} ({image.megabytes(job['bytes'])}), burned as it is")
+        else:
+            burn_log.write(f"Disc: “{name}”, {'an audio CD' if mode == 'audio' else 'an MP3 CD'}")
         if others:
             burn_log.write("Burning on every burner at once, a copy in each")
         for each in ([drive] if drive is not None else []) + others:
@@ -1645,7 +1688,7 @@ class Controller:
 
     def _cd_text_note(self, mode: str) -> str:
         if mode != "audio":
-            return "not on an MP3 CD"
+            return "not on an MP3 CD" if mode == "mp3" else "not on a disc image"
         if not self._settings.get("cd_text"):
             return "off"
         return "on" if self._cd_text[0] else f"on, but not here: {self._cd_text[1]}"
@@ -1676,6 +1719,18 @@ class Controller:
                     self._changed()
                     return
                 self._set_burn(step="download", percent=0, erased=True)
+
+            job = (run or {}).get("image")
+            if job is not None:  # a disc image: nothing to download or convert, it's burned as it is
+                if not is_file(str(job["path"])):
+                    self._finish_failure(EngineError("missing", missing_file(str(job["path"]))), before_burn=True)
+                    return
+                with self._lock:
+                    self._burning_spans, self._burning_ids = [("image", "", 0.0, job["seconds"])], []
+                self._set_burn(total=job["seconds"])
+                items = [BurnItem(track_id="image", duration=job["seconds"], path=job["path"], title=job["name"])]
+                self._burn_copies(drive_id, items, "iso", job["name"], burn_log, cancel)
+                return
 
             # 1. Wait for any downloads (or copying off a CD) that are still going. A library
             #    track whose length was only just read turns up as saved, so it's queued here too.
@@ -1984,7 +2039,8 @@ class Controller:
         burner = self._engines.burner
         verify = bool(self._settings.get("verify"))
         eject = bool(self._settings.get("eject")) or not last  # between copies it always comes out
-        check_after = verify and not burner.verifies_itself  # then the disc stays in until it's checked
+        # then the disc stays in until it's checked: BurnIT reads back music CDs only
+        check_after = verify and not burner.verifies_itself and mode != "iso"
         where = f"{drive_id}: " if tag else ""
         tool = (lambda line: burn_log.tool(f"[{drive_id}] {line}")) if tag else burn_log.tool
         burn_log.step(f"{where}Burning at speed {speed}")
@@ -2036,7 +2092,7 @@ class Controller:
 
         # Check the disc reads back, where the burning tool didn't do that itself.
         checked = verify and burner.verifies_itself
-        unchecked = ""
+        unchecked = "BurnIT can only check music CDs." if verify and mode == "iso" and not checked else ""
         if check_after:
             burn_log.step(f"{where}Checking the disc")
             move_to("verify")
@@ -2092,7 +2148,7 @@ class Controller:
             with self._lock:
                 if self._phase in (BURNING, NO_DISC, BURN_FAILED):
                     self._phase = IDLE
-                self._burn, self._failure, self._burning_spans = None, None, []
+                self._burn, self._failure, self._burning_spans, self._image = None, None, [], None
                 self._notice = {"id": next(self._notice_ids), "tone": "info", "text": "Stopped. No copies were burned."}
                 self._end_run()
             self._refresh_drives()
@@ -2194,13 +2250,20 @@ class Controller:
             total = run.get("total") or (self._burn["total"] if self._burn else 0.0)
             started = run.get("started") or (self._burn or {}).get("started") or time.monotonic()
             took = time.monotonic() - started
-        try:
-            entry_id, saved = self._library.add(name, mode, tracks, total)["id"], True
-        except Exception:  # a full disk, say: the CD is fine, so say so and keep the audio for another go
-            log.exception("saving the disc to the library failed")
-            self._note("Couldn’t save the disc to the library: " + traceback.format_exc().strip().splitlines()[-1])
-            entry_id, saved = uuid.uuid4().hex[:10], False
-        if saved and not self._settings.get("keep_audio"):
+            job = run.get("image")
+        if job is not None:  # a disc image isn't music: it doesn't go in the library
+            entry_id, saved, name, mode, total = uuid.uuid4().hex[:10], True, job["name"], "iso", job["seconds"]
+            tracks = [{"title": job["name"], "artist": f"Disc image · {image.megabytes(job['bytes'])}",
+                       "duration": job["seconds"], "color": 0}]
+            written = []
+        else:
+            try:
+                entry_id, saved = self._library.add(name, mode, tracks, total)["id"], True
+            except Exception:  # a full disk, say: the CD is fine, so say so and keep the audio for another go
+                log.exception("saving the disc to the library failed")
+                self._note("Couldn’t save the disc to the library: " + traceback.format_exc().strip().splitlines()[-1])
+                entry_id, saved = uuid.uuid4().hex[:10], False
+        if saved and job is None and not self._settings.get("keep_audio"):
             # Downloads can come back, and so can files still on this computer. Copies of a CD,
             # or of a file that's gone (a USB stick taken out, say), can't.
             gone = [t for t in written if t.source == "disc" or (t.source == "file" and not is_file(t.path))]
@@ -2231,7 +2294,8 @@ class Controller:
             if quiet:
                 self._done = None
                 self._notice = {"id": next(self._notice_ids), "tone": "info",
-                                "text": f"Stopped after {copies} of {wanted} copies. It’s saved in your library."}
+                                "text": f"Stopped after {copies} of {wanted} copies." +
+                                        ("" if job is not None else " It’s saved in your library.")}
             else:
                 self._phase = DONE
             self._burn, self._burning_spans = None, []
@@ -2247,7 +2311,7 @@ class Controller:
     def _finish_cancel(self, ruined: bool) -> None:
         self._note(f"== Cancelled{' (the disc can’t be used now)' if ruined else ' (the disc wasn’t touched)'}")
         with self._lock:
-            self._phase, self._burn = IDLE, None
+            self._phase, self._burn, self._image = IDLE, None, None
             self._burning_spans = []
         self._refresh_drives()
         if ruined:
@@ -2401,6 +2465,13 @@ class Controller:
     def _too_small(self, drive) -> str:
         """Call with the lock held. Why these tracks won't fit the blank disc that went in, or ""."""
         holds = self._disc_seconds(drive)
+        if self._image is not None:
+            need = self._image["seconds"]
+            if holds is None or need <= holds:
+                return ""
+            return (f"“{self._image['name']}” is {image.megabytes(self._image['bytes'])}, and the blank disc in the "
+                    f"drive holds {image.megabytes(holds * image.SECTORS_PER_SECOND * image.DATA_SECTOR)}. "
+                    "Put in a bigger disc.")
         if holds is None or self._disc.mode != "audio":
             return ""
         fit = capacity.summarize(self._disc.tracks, "audio", self._settings.get("disc_minutes"), holds)

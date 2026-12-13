@@ -52,3 +52,10 @@
   and cut out of the `.bin` (or the WAV, FLAC or MP3 files) it names. They can be reordered,
   mixed with other songs and burned like any others. A new disc takes the sheet's title as its
   name. A data track on the image is left out, and BurnIT says so.
+- **Burn an .iso disc image.** On the Library screen, **Burn a disc image** burns an `.iso`
+  onto a CD as it is, as a data disc. It asks for a blank disc, makes copies and burns on every
+  burner at once like any other burn, and says first if the image is bigger than the disc in
+  the drive (or than any CD: DVD images need a DVD burning program). Nothing is converted, the
+  disc you're making on the Burn screen stays as it was, and images aren't added to the library.
+  BurnIT only reads back music CDs, so an image is checked only on a Mac, where `drutil` checks
+  as it burns.

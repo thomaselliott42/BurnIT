@@ -571,6 +571,30 @@ def test_mac_burner_runs_drutil(tmp_path, monkeypatch):
     assert "-speed" not in args and seen[-1] == 1.0
 
 
+
+@posix_only
+def test_a_disc_image_is_burned_as_it_is(tmp_path, monkeypatch):
+    log = tmp_path / "args.txt"
+    for name in ("wodim", "drutil"):
+        fake_tool(tmp_path, name, f"""
+            import sys
+            open({str(log)!r}, "w").write(" ".join(sys.argv[1:]))
+            print("Fixating...")
+        """)
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(tmp_path / "wodim"))
+    monkeypatch.setattr(linux, "iso_tool", lambda: None)  # no genisoimage: an image doesn't need it
+    monkeypatch.setattr(macos, "drutil", lambda: str(tmp_path / "drutil"))
+    iso = tmp_path / "Installer.iso"
+    items = [BurnItem("image", 60, iso, title="Installer.iso")]
+    seen = []
+    linux.LinuxBurner().burn("/dev/sr0", items, "iso", "16", True, False, "Installer.iso", seen.append, threading.Event())
+    args = log.read_text()
+    assert args.endswith(f"-data {iso}") and "-audio" not in args and seen[-1] == 1.0
+    macos.MacBurner().burn("1", items, "iso", "8", True, True, "Installer.iso", seen.append, threading.Event())
+    args = log.read_text()
+    assert args == f"-drive 1 burn -speed 8 {iso}"  # drutil burns an image file as it is, and checks it
+
+
 # ---------------------------------------------------------------------- checking a disc after burning
 
 def test_comparing_what_reads_back_with_what_was_burned():

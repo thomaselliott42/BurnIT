@@ -1273,6 +1273,89 @@ def test_files_are_not_added_mid_burn_or_when_there_is_no_music(tmp_path):
     assert not c.add_files([str(folder)])["ok"]
 
 
+def iso_image(path, minutes, kind=b"CD001"):
+    """A pretend .iso: an ISO 9660 header where one goes, the rest left empty (and sparse)."""
+    with open(path, "wb") as f:
+        f.seek(16 * 2048 + 1)
+        f.write(kind)
+        f.truncate(int(minutes * 60 * 75) * 2048)
+    return path
+
+
+def test_a_disc_image_is_burned_as_it_is(tmp_path):
+    c, _, lib = make(tmp_path, verify=True)
+    c.add_link(YT + "keep")
+    wait_for(c, all_ready)
+    iso = iso_image(tmp_path / "Installer.iso", 20)
+    assert c.burn_image(str(iso)) == {"ok": True, "step": "burning"}
+    snap = c.snapshot()
+    assert snap["image"]["name"] == "Installer.iso" and snap["image"]["seconds"] == 20 * 60
+    assert snap["burn"]["check"] is False  # BurnIT reads back music CDs only
+    snap = wait_for(c, done)
+    burner = c._engines.burner
+    assert burner.last_mode == "iso" and burner.last_burn[0].path == iso
+    d = snap["done"]
+    assert (d["mode"], d["name"], d["count"], d["checked"]) == ("iso", "Installer.iso", 1, False)
+    assert d["tracks"][0]["artist"] == "Disc image · 176 MB"
+    assert d["unchecked"] == "BurnIT can only check music CDs."
+    assert lib.summaries() == []  # not music: it isn't kept in the library
+    assert "Disc image: " + str(iso) in c.burn_log()["text"]
+    assert [t["key"] for t in snap["disc"]["tracks"]] == ["keep"]  # the disc being made is left alone
+
+    assert c.burn_more(1) == {"ok": True, "step": "no_disc"}  # the same image again, on a new disc
+    assert c.snapshot()["image"]["name"] == "Installer.iso"
+    c.continue_burn()
+    snap = wait_for(c, lambda s: done(s) and s["done"]["id"] != d["id"])
+    assert snap["done"]["mode"] == "iso"
+    c.dismiss()
+    assert c.snapshot()["image"] is None
+    c.start_burn()  # now the disc's music
+    c.continue_burn()
+    snap = wait_for(c, done)
+    assert snap["done"]["mode"] == "audio" and burner.last_mode == "audio"
+
+
+def test_only_a_cd_image_that_fits_is_burned(tmp_path):
+    c, _, _ = make(tmp_path, demo_mini_disc=True)
+    assert not c.burn_image("relative.iso")["ok"]
+    assert not c.burn_image(str(tmp_path / "song.mp3"))["ok"]
+    assert c.burn_image(str(tmp_path / "gone.iso"))["message"] == "BurnIT can’t find “gone.iso”."
+    junk = tmp_path / "junk.iso"
+    junk.write_bytes(b"not a disc image" * 4096)
+    assert "isn’t a disc image BurnIT can burn" in c.burn_image(str(junk))["message"]
+    udf = iso_image(tmp_path / "udf.iso", 1, kind=b"BEA01")
+    huge = iso_image(tmp_path / "dvd.iso", 100)
+    assert "more than any CD holds" in c.burn_image(str(huge))["message"]
+    long = iso_image(tmp_path / "long.iso", 30)
+    assert c.burn_image(str(long))["step"] == "too_small"  # the blank disc in is a 21-minute mini
+    snap = c.snapshot()
+    assert "holds 185 MB" in snap["notice"]["text"] and snap["image"] is None and snap["phase"] == "idle"
+    assert c.burn_image(str(udf))["step"] == "burning"
+    wait_for(c, done)
+
+
+def test_a_disc_image_that_fails_can_be_tried_again(tmp_path):
+    c, settings, _ = make(tmp_path, demo_fail_burn=True, auto_start=False)
+    iso = iso_image(tmp_path / "Rescue.iso", 10)
+    api = Api(c)
+    assert api.burn_image()["message"] == "The file picker isn’t available here."
+
+    class Window:
+        def create_file_dialog(self, kind, allow_multiple, file_types):
+            assert not allow_multiple and file_types == ("Disc image (*.iso)",)
+            return (str(iso),)
+
+    api._attach(Window())
+    assert api.burn_image()["step"] == "burning"
+    snap = wait_for(c, lambda s: s["phase"] == "burn_failed")
+    assert snap["image"]["name"] == "Rescue.iso" and snap["failure"]["track_number"] == 1
+    settings.set("demo_fail_burn", False)
+    assert c.retry_burn("8")["step"] == "no_disc"  # the spoilt disc is still in
+    c.continue_burn()
+    snap = wait_for(c, done)
+    assert snap["done"]["mode"] == "iso" and snap["done"]["speed"] == "8"
+
+
 def test_the_file_picker_adds_only_what_was_picked(tmp_path):
     c, _, _ = make(tmp_path)
     api = Api(c)

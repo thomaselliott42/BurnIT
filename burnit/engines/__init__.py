@@ -119,6 +119,7 @@ class Burner(Protocol):
              eject: bool, label: str, progress: ProgressFn, cancel: threading.Event, log: LogFn | None = None,
              cd_text: bool = False) -> None:
         """Write the tracks (audio) or files (mp3) to the disc. progress(0..1) for the whole job.
+        mode "iso": items is one disc image (an .iso), written to the disc as it is.
 
         label is the disc's name. With cd_text, an audio CD also gets the disc's and each item's
         title and artist as CD-Text, where cd_text() says this burner can.

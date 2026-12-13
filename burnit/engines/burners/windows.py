@@ -196,6 +196,18 @@ def stream_of(path: Path):
     return stream
 
 
+def file_stream(path: Path):
+    """An IStream reading a file where it is (a disc image can be 700 MB), or failing that, a copy
+    in memory (stream_of)."""
+    try:
+        from win32com.shell import shell
+        from win32com.storagecon import STGM_READ, STGM_SHARE_DENY_WRITE
+
+        return shell.SHCreateStreamOnFileEx(str(path), STGM_READ | STGM_SHARE_DENY_WRITE, 0, False, None)
+    except Exception:
+        return stream_of(path)
+
+
 class WindowsBurner:
     audio_format = "raw"  # 44.1 kHz 16-bit stereo, whole 2352-byte sectors, no header
     verifies_itself = False
@@ -265,9 +277,13 @@ class WindowsBurner:
                 which = f" ({str(rec.VendorId).strip()} {str(rec.ProductId).strip()}, firmware {str(rec.ProductRevision).strip()})"
             except Exception:
                 which = ""
-            log(f"IMAPI2: burning {len(items)} {'files' if mode == 'mp3' else 'tracks'} on {drive_id}{which}")
+            what = {"mp3": f"{len(items)} files", "iso": f"the disc image {Path(items[0].path).name}"}.get(
+                mode, f"{len(items)} tracks")
+            log(f"IMAPI2: burning {what} on {drive_id}{which}")
             try:
-                if mode == "mp3":
+                if mode == "iso":
+                    self._burn_image(rec, Path(items[0].path), speed, progress, cancel, win32com.client, log)
+                elif mode == "mp3":
                     self._burn_data(rec, items, speed, label, progress, cancel, win32com.client, log)
                 else:
                     self._burn_audio(rec, items, speed, progress, cancel, win32com.client, log)
@@ -329,6 +345,20 @@ class WindowsBurner:
             with contextlib.suppress(Exception):
                 writer.SetWriteSpeed(75 * SPEEDS[speed], False)
         writer.Write(result.ImageStream)
+        log("IMAPI2: finished")
+        progress(1.0)
+
+    def _burn_image(self, rec, path: Path, speed, progress, cancel, client, log) -> None:
+        """An .iso as it is: its 2048-byte sectors are what IMAPI2 writes to a data disc."""
+        tracker = Progress([1.0], progress, cancel, log, DATA_ACTIONS)
+        writer = client.DispatchWithEvents("IMAPI2.MsftDiscFormat2Data", events_for(tracker))
+        writer.Recorder = rec
+        writer.ClientName = "BurnIT"
+        writer.ForceMediaToBeClosed = True
+        if SPEEDS.get(speed):
+            with contextlib.suppress(Exception):
+                writer.SetWriteSpeed(75 * SPEEDS[speed], False)
+        writer.Write(file_stream(path))
         log("IMAPI2: finished")
         progress(1.0)
 

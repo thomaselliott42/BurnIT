@@ -105,8 +105,24 @@
   }
   function capital(text) { return text.charAt(0).toUpperCase() + text.slice(1); }
 
+  /* What a burn writes: the disc's tracks, or a disc image (.iso) burned as it is, shown as one
+     track that fills its share of the disc. */
+  function burnTracks(st) {
+    if (st.image) {
+      return [{ id: 'image', title: st.image.name, artist: '', duration: st.image.seconds, size: megabytes(st.image.bytes),
+                start: 0, end: st.image.seconds, status: 'ready', color: 0 }];
+    }
+    return st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+  }
+  function megabytes(bytes) { return Math.max(1, Math.round(bytes / 1048576)) + ' MB'; }  // as CD-Rs are labelled
+  /* "Your 12 tracks are", or the disc image's name: what's lined up for the disc. */
+  function linedUp(st, n) {
+    return st.image ? '“' + st.image.name + '” is' : 'Your ' + B.plural(n, 'track') + ' ' + (n === 1 ? 'is' : 'are');
+  }
+
   /* Ways to keep the music without burning it. A disc image is audio only: an MP3 CD's files are the folder. */
   function saveButtons(st) {
+    if (st.image) { return ''; }  // burning a disc image: there's no music to save
     return '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button>' +
       (st.disc.mode === 'mp3' ? '' : '<button class="btn-ghost" data-action="exportImage">Save as disc image</button>');
   }
@@ -156,6 +172,7 @@
               '<button class="btn-ghost" data-action="editDisc" data-bind="editBtn">' + I.pencil + '<span data-bind="editLabel"></span></button>' +
             '</div>' +
             '<p class="muted small" data-region="heroNote"></p>' +
+            '<p class="muted small">Got an .iso file? <button class="link-btn" data-action="burnImage">Burn a disc image</button> onto a CD as it is.</p>' +
           '</div>' +
           '<div class="hero-art" aria-hidden="true">' + stars() +
             '<div class="disc bright hero-disc" data-spin="hero" data-grab><div class="ring-line"></div><div class="hub"></div></div>' +
@@ -354,8 +371,8 @@
 
   function burnInfo(st) {
     var b = st.burn || { step: 'download', written: 0, total: 0, percent: 0, eta: null, speed: st.settings.burn_speed, converted: 0 };
-    var name = st.disc.name;
-    var count = st.disc.tracks.filter(function (t) { return t.status !== 'error'; }).length;
+    var name = st.image ? st.image.name : st.disc.name;
+    var count = burnTracks(st).length;
     var text = {
       erase: ['Wiping', 'warn', 'Wiping the CD-RW', 'Clearing the old music off, so the new version can go on. This takes a minute or two.'],
       download: ['Getting ready', 'info', 'Getting the tracks ready', 'A few downloads are still finishing. Burning starts as soon as they’re done.'],
@@ -386,11 +403,11 @@
             '<p class="muted small" data-bind="burners"></p>' +
             '<div class="burn-bar" style="align-items:center;justify-content:space-between">' +
               '<label class="check"><input type="checkbox" data-setting="eject" data-bind="set_eject">Eject when done</label>' +
-              '<label class="check"><input type="checkbox" data-setting="burn_preview" data-bind="set_burn_preview">Play each song</label>' +
+              '<label class="check" data-bind="previewRow"><input type="checkbox" data-setting="burn_preview" data-bind="set_burn_preview">Play each song</label>' +
               '<div data-region="cancel"></div></div>' +
           '</section>' +
           '<section class="card grow" aria-labelledby="writing-h">' +
-            '<div class="section-head"><h2 id="writing-h">Tracks</h2><span class="muted small" data-bind="count"></span></div>' +
+            '<div class="section-head"><h2 id="writing-h" data-bind="tracksHead"></h2><span class="muted small" data-bind="count"></span></div>' +
             '<ol class="tracks" data-region="rows"></ol>' +
           '</section>' +
         '</div></div>';
@@ -410,9 +427,11 @@
         }).join(' · ') };
       },
       subline: function (st) { return { text: burnInfo(st).subline }; },
+      previewRow: function (st) { return { hidden: !!st.image }; },  // a disc image has no songs to play
+      tracksHead: function (st) { return { text: st.image ? 'Disc image' : 'Tracks' }; },
       grooves: function (st) {
         var b = burnInfo(st).b, writing = b.step === 'burn' || b.step === 'finalise' || b.step === 'verify';
-        var tracks = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+        var tracks = burnTracks(st);
         var segs = B.disc.segmentsFor(tracks, writing ? { upTo: b.written } : { paleUnlessReady: true });
         return { style: { background: B.disc.grooves(segs, st.capacity.capacity) } };
       },
@@ -433,11 +452,15 @@
         if (b.step !== 'burn' || b.eta === null) { return { text: b.step === 'convert' ? 'Converting…' : 'Waiting for downloads' }; }
         return { text: 'About ' + B.fmtWords(b.eta) + ' left' };
       },
-      written: function (st) { var b = burnInfo(st).b; return { text: fmt(b.written) + ' of ' + fmt(b.total || st.capacity.used) }; },
+      written: function (st) {
+        var b = burnInfo(st).b;
+        if (st.image) { return { text: megabytes(b.total ? st.image.bytes * b.written / b.total : 0).replace(' MB', '') + ' of ' + megabytes(st.image.bytes) }; }
+        return { text: fmt(b.written) + ' of ' + fmt(b.total || st.capacity.used) };
+      },
       bar: function (st) { return { attrs: { 'aria-valuenow': String(burnInfo(st).b.percent) } }; },
       barFill: function (st) { return { style: { width: burnInfo(st).b.percent + '%' } }; },
       count: function (st) {
-        var b = burnInfo(st).b, tracks = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+        var b = burnInfo(st).b, tracks = burnTracks(st);
         if (b.step !== 'burn' && b.step !== 'finalise' && b.step !== 'verify') {
           return { text: tracks.filter(function (t) { return t.status === 'ready'; }).length + ' of ' + tracks.length + ' ready' };
         }
@@ -447,7 +470,8 @@
     regions: {
       steps: function (st) {
         var b = burnInfo(st).b;
-        var steps = b.step === 'erase' || st.burn && st.burn.erased ? [['erase', 'Wipe']].concat(STEPS) : STEPS;
+        var steps = st.image ? STEPS.filter(function (x) { return x[0] !== 'download' && x[0] !== 'convert'; }) : STEPS;  // an image is burned as it is
+        steps = b.step === 'erase' || st.burn && st.burn.erased ? [['erase', 'Wipe']].concat(steps) : steps;
         if (b.check || b.step === 'verify') { steps = steps.concat([['verify', 'Check']]); }
         var at = steps.map(function (s) { return s[0]; }).indexOf(b.step);
         return steps.map(function (s, i) {
@@ -457,7 +481,7 @@
       },
       rows: function (st) {
         var b = burnInfo(st).b, writing = b.step === 'burn' || b.step === 'finalise' || b.step === 'verify';
-        var tracks = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+        var tracks = burnTracks(st);
         return tracks.map(function (t, i) {
           var state, label, pct = 0;
           if (!writing) {
@@ -476,7 +500,7 @@
             '<span class="badge" aria-hidden="true" style="width:36px;height:36px;font-size:12px;background:' + B.color(t.color) + (state === 'done' ? '' : ';opacity:.45') + '">' +
               (state === 'current' ? I.note : (i + 1)) + '</span>' +
             '<span class="text"><span class="title">' + esc(t.title) + '</span>' + bar + '</span>' +
-            '<span class="time">' + fmt(t.duration) + '</span>' + chip(label[0], esc(label[1])) + '</li>';
+            '<span class="time">' + (t.size || fmt(t.duration)) + '</span>' + chip(label[0], esc(label[1])) + '</li>';
         }).join('');
       },
       cancel: function (st, ui) {
@@ -510,22 +534,24 @@
       }).join('');
       var badges = 'Burnt' + (d.checked ? ' · verified' : '') + (st.settings.eject ? ' · ejected' : '');
       var copies = (d.wanted || 1) < 2 ? '' : (d.copies === d.wanted ? d.copies + ' copies' : d.copies + ' of ' + d.wanted + ' copies' + (d.skipped ? ' (' + d.skipped + ' skipped)' : '')) + ' of ';
-      var stats = copies + B.plural(d.count, 'track') + ', ' + fmt(d.total) + ', burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) +
+      var iso = d.mode === 'iso';  // a disc image, burned as it is: not music, and not in the library
+      var stats = iso ? capital(copies + 'the disc image, burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) + '.')
+        : copies + B.plural(d.count, 'track') + ', ' + fmt(d.total) + ', burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) +
         '. It’s saved in your library with this cover, made from ' + (d.count >= 4 ? 'the first four tracks.' : 'its tracks.');
       return '<div class="page">' +
         '<section class="card hero" style="gap:48px">' +
           '<div class="hero-art">' + stars() +
-            '<div class="pop" style="width:300px;height:300px"><div class="spinner" style="width:100%;height:100%" data-spin="done" data-grab>' + B.disc.collage(d.colors, null, d.id) + '</div></div></div>' +
+            '<div class="pop" style="width:300px;height:300px"><div class="spinner" style="width:100%;height:100%" data-spin="done"' + (iso ? '' : ' data-grab') + '>' + B.disc.collage(d.colors, null, d.id) + '</div></div></div>' +
           '<div class="hero-text" style="gap:16px">' +
             '<p class="chip caps ok">' + I.check + badges + '</p>' +
             '<h1 class="h1-xl" style="font-size:48px">' + esc(d.name) + ' is ready</h1>' +
             '<p class="lede">' + esc(stats) + '</p>' +
             '<div class="btn-row"><button class="btn" data-action="burnMore" data-count="1">' + I.disc + 'Burn another copy</button>' +
-              '<button class="btn-ghost" data-action="finish">Back to library</button></div>' +
+              '<button class="btn-ghost" data-action="' + (iso ? 'leaveImage' : 'finish') + '">Back to library</button></div>' +
             '<p class="row-sub">Or burn <button class="link-btn" data-action="burnMore" data-count="2">2 more</button>, ' +
               '<button class="link-btn" data-action="burnMore" data-count="3">3 more</button> or ' +
               '<button class="link-btn" data-action="burnMore" data-count="5">5 more</button>, one after another.</p>' +
-            '<p class="muted small">Grab the cover and spin it to hear what’s on the disc.</p>' +
+            (iso ? '' : '<p class="muted small">Grab the cover and spin it to hear what’s on the disc.</p>') +
             (d.unchecked ? '<p class="row-sub">' + esc('It wasn’t checked after burning: ' + d.unchecked) + '</p>' : '') +
           '</div>' +
         '</section>' +
@@ -535,11 +561,11 @@
             '<tbody>' + rows + '</tbody>' +
             '<tfoot><tr><td><br></td><th scope="row">Total' + (d.mode === 'audio' ? ', with 2-second gaps' : '') + '</th><td class="num">' + fmt(d.total) + '</td></tr></tfoot></table>' +
           '</section>' +
-          '<section class="card side" aria-labelledby="extras-h"><h2 id="extras-h">Make it official</h2><div>' +
+          (iso ? '' : '<section class="card side" aria-labelledby="extras-h"><h2 id="extras-h">Make it official</h2><div>' +
             actionRow('pink', I.image, 'Save the cover', 'The collage as an image, to print or share', 'notYet', 'Save') +
             actionRow('info', I.printer, 'Print a case insert', 'Cover and tracklist that fold into a jewel case', 'notYet', 'Print') +
             actionRow('ok', I.copy, 'Copy the tracklist', 'Paste it into a message or a post', 'copyTracklist', 'Copy') +
-          '</div></section>' +
+          '</div></section>') +
         '</div></div>';
     }
   };
@@ -771,7 +797,7 @@
             return { text: B.plural(r.burned, 'copy', 'copies') + ' done. Take ' + (r.burned === 1 ? 'it' : 'them') + ' out and put a blank CD-R in each burner for ' +
               copyWord(r, r.copy, st.drives.length) + ' of ' + r.copies + '.' + soon };
           }
-          return { text: 'Your ' + B.plural(n, 'track') + ' ' + (n === 1 ? 'is' : 'are') + ' lined up for ' + st.copies + ' copies, burned ' + st.drives.length +
+          return { text: linedUp(st, n) + ' lined up for ' + st.copies + ' copies, burned ' + st.drives.length +
             ' at a time. Put a blank CD-R in each burner.' + soon };
         }
         if (r) {
@@ -779,13 +805,13 @@
             (st.settings.auto_start ? ' Burning starts as soon as it’s in.' : '') };
         }
         if (st.copies > 1 && !(d && d.media === 'used')) {
-          return { text: 'Your ' + B.plural(n, 'track') + ' ' + (n === 1 ? 'is' : 'are') + ' lined up for ' + st.copies + ' copies. Burning starts as soon as there’s a blank disc in drive ' + (d ? d.id : '') + ', and asks for the next one after each.' };
+          return { text: linedUp(st, n) + ' lined up for ' + st.copies + ' copies. Burning starts as soon as there’s a blank disc in drive ' + (d ? d.id : '') + ', and asks for the next one after each.' };
         }
         if (d && d.media === 'used') {
           return { text: 'The disc in drive ' + d.id + ' already has something on it. Swap in a blank CD-R' + (d.rewritable ? ', or wipe this CD-RW,' : '') + ' to carry on.' };
         }
-        if (d && d.media === 'wrong') { return { text: 'DVDs and Blu-rays can’t be audio CDs. Swap in a blank CD-R to carry on.' }; }
-        return { text: 'Your ' + B.plural(n, 'track') + ' ' + (n === 1 ? 'is' : 'are') + ' lined up. Burning starts as soon as there’s a blank disc in drive ' + (d ? d.id : '') + '.' };
+        if (d && d.media === 'wrong') { return { text: (st.image ? 'BurnIT burns disc images onto CDs only.' : 'DVDs and Blu-rays can’t be audio CDs.') + ' Swap in a blank CD-R to carry on.' }; }
+        return { text: linedUp(st, n) + ' lined up. Burning starts as soon as there’s a blank disc in drive ' + (d ? d.id : '') + '.' };
       }
     },
     regions: {
@@ -903,7 +929,8 @@
         '<div class="hero-text" style="gap:16px">' +
           '<p class="chip caps bad" role="alert">' + (choosing(st) ? capital(copyWord(st.run)) + ' of ' + st.run.copies + ' · ' : '') + 'The check failed</p>' +
           '<h1 style="font-size:44px">The disc burned, but doesn’t read back properly</h1>' +
-          '<p class="lede">' + esc(f.message + ' It may skip or not play at all. Your music is fine, and ready to go again.') + '</p>' +
+          '<p class="lede">' + esc(f.message + (st.image ? ' It may not open properly. The disc image is fine, and ready to go again.'
+            : ' It may skip or not play at all. Your music is fine, and ready to go again.')) + '</p>' +
           '<div class="note-box" style="align-self:stretch"><span class="row-title" style="font-size:15px">What probably happened</span>' +
             '<span class="row-sub">A cheap or scratched disc, or burning faster than this drive likes. Burning more slowly usually fixes it.</span></div>' +
           (choosing(st) ? copyChoices(st, ['retrySlow', 'Try ' + copyWord(st.run) + ' again at 8×']) :
@@ -923,7 +950,7 @@
     shell: function (st, ui) {
       var f = st.failure || { percent: 0, track_number: 1, written: 0, total: 0, speed: '16', drive: 'D:', message: '' };
       var cap = st.capacity.capacity;
-      var ready = st.disc.tracks.filter(function (t) { return t.status === 'ready'; });
+      var ready = burnTracks(st).filter(function (t) { return t.status === 'ready'; });
       var segs = B.disc.segmentsFor(ready, {}).filter(function (s) { return s.start < f.written; }).map(function (s) {
         return { start: s.start, end: Math.min(s.end, f.written), color: s.color };
       });
@@ -952,10 +979,11 @@
             '<span class="sticker" style="left:-6%;bottom:2%">now a very shiny coaster</span>') +
           '</div></div>' +
           '<div class="hero-text" style="gap:16px">' +
-            '<p class="chip caps bad" role="alert">' + (choosing(st) ? capital(copyWord(st.run)) + ' of ' + st.run.copies + ' · ' : '') + (before ? 'Couldn’t get the audio ready' : 'Burn stopped at ' + f.percent + '%') + '</p>' +
+            '<p class="chip caps bad" role="alert">' + (choosing(st) ? capital(copyWord(st.run)) + ' of ' + st.run.copies + ' · ' : '') + (before ? (st.image ? 'Couldn’t start the burn' : 'Couldn’t get the audio ready') : 'Burn stopped at ' + f.percent + '%') + '</p>' +
             '<h1 style="font-size:44px">' + (before ? 'The disc wasn’t touched' : 'That disc didn’t make it') + '</h1>' +
             '<p class="lede">' + esc(before
-              ? 'Something went wrong preparing the audio, before the laser came on, so the CD-R is still blank. ' + f.message
+              ? 'Something went wrong ' + (st.image ? 'getting ready' : 'preparing the audio') + ', before the laser came on, so the CD-R is still blank. ' + f.message
+              : st.image ? 'The drive stopped writing partway through, so this CD-R won’t open. The disc image is fine, and ready to go again.'
               : 'The drive stopped writing partway through track ' + f.track_number + ', so this CD-R won’t play. Your music is fine: all ' + B.plural(n, 'track') + ' are still downloaded and ready to go again.') + '</p>' +
             (before ? '' : '<div class="note-box" style="align-self:stretch"><span class="row-title" style="font-size:15px">What probably happened</span>' +
               '<span class="row-sub">A cheap or scratched disc, or burning faster than this drive likes. A busy or sleeping computer can interrupt a burn too.</span></div>') +
@@ -968,7 +996,7 @@
               saveButtons(st) + '</div>') +
             '<p class="row-sub">Was it a CD-RW? Those can be wiped and used again.</p>' +
             '<details style="align-self:stretch;padding-top:12px;border-top:1px solid var(--line-soft)"><summary>Technical details</summary>' +
-              '<p class="muted small" style="margin-top:8px">' + esc('Drive ' + (f.drive || '') + ': ' + (f.message || 'write error') + (before ? '' : ' It happened during track ' + f.track_number + ' at ' + speedLabel(f.speed || '16') + '.')) + '</p>' +
+              '<p class="muted small" style="margin-top:8px">' + esc('Drive ' + (f.drive || '') + ': ' + (f.message || 'write error') + (before ? '' : ' It happened ' + (st.image ? '' : 'during track ' + f.track_number + ' ') + 'at ' + speedLabel(f.speed || '16') + '.')) + '</p>' +
               '<div class="btn-row" style="margin-top:12px;align-items:center"><button class="btn-ghost btn-small" data-action="copyLog">Copy details</button>' +
               '<span class="muted small">Everything the drive said during this burn, to send to someone who’s helping. It includes your song names.</span></div></details>' +
           '</div>' +

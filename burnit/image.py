@@ -276,3 +276,35 @@ def extract(track: CueTrack, dest: Path, ffmpeg) -> None:
                 samples.byteswap()
                 chunk = samples.tobytes()
             w.writeframes(chunk)
+
+
+# ---------------------------------------------------------------------- burning an .iso as it is
+
+IMAGE_FILES = frozenset({".iso"})
+DATA_SECTOR = 2048  # a data CD holds 2048 bytes of the image in each sector, 75 sectors a second
+BIGGEST_CD = 99 * 60  # seconds: the longest CD-Rs made, 99 minutes (about 870 MB of data)
+
+
+def iso_problem(path: Path) -> str:
+    """Why a file isn't a disc image BurnIT can burn as it is, in plain words, or "" if it is one:
+    ISO 9660 (or UDF) in whole 2048-byte sectors."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            f.seek(16 * DATA_SECTOR)  # where an ISO 9660 or UDF image says what it is
+            head = f.read(6)
+    except OSError:
+        return f"BurnIT couldn’t open “{path.name}”."
+    if head[1:6] not in (b"CD001", b"BEA01") or size % DATA_SECTOR:
+        return f"“{path.name}” isn’t a disc image BurnIT can burn. It takes .iso files made for a CD."
+    return ""
+
+
+def image_seconds(size: int) -> float:
+    """How much of a CD an image of this many bytes takes, in the minutes CDs are sold by."""
+    return size / DATA_SECTOR / SECTORS_PER_SECOND
+
+
+def megabytes(size: float) -> str:
+    """As CD-Rs are labelled: 80 minutes is "700 MB"."""
+    return f"{max(1, round(size / (1 << 20)))} MB"

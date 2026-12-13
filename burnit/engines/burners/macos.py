@@ -157,11 +157,12 @@ class MacBurner:
 
     def burn(self, drive_id: str, items: list[BurnItem], mode: str, speed: str, verify: bool,
              eject: bool, label: str, progress, cancel: threading.Event, log=None, cd_text: bool = False) -> None:
-        folder = Path(items[0].path).parent  # the converted files, named so they sort in order
+        # The converted files, named so they sort in order; or a disc image, which drutil burns as it is.
+        source = Path(items[0].path) if mode == "iso" else Path(items[0].path).parent
         args = [drutil(), "-drive", drive_id, "burn"]
         if mode == "mp3":
             args += ["-nohfsplus", "-noudf"]  # plain ISO 9660 + Joliet, what car stereos read
-        else:
+        elif mode == "audio":
             args.append("-audio")
         if SPEEDS.get(speed):
             args += ["-speed", str(SPEEDS[speed])]
@@ -169,7 +170,7 @@ class MacBurner:
             args.append("-noverify")
         if not eject:
             args.append("-mount")  # keep the disc in (and open it) rather than pushing it out
-        args.append(str(folder))
+        args.append(str(source))
 
         stage = {"name": ""}
 

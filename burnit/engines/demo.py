@@ -133,6 +133,7 @@ class DemoBurner:
         self._inserted = {"D:": False, "E:": False}
         self._lock = threading.Lock()
         self.last_burn: list[BurnItem] = []
+        self.last_mode = ""
         self.last_cd_text = False  # whether the last burn wrote CD-Text
 
     def available(self) -> tuple[bool, str]:
@@ -189,7 +190,8 @@ class DemoBurner:
         x = {"max": 48, "24": 24, "16": 16, "8": 8}.get(speed, 16)
         text = cd_text and mode == "audio"
         self.last_cd_text = text
-        how = "-data disc.iso" if mode == "mp3" else ("-dao -useinfo -text -pad -audio" if text else "-pad -audio")
+        how = (f"-data {Path(items[0].path).name}" if mode == "iso" else "-data disc.iso" if mode == "mp3"
+               else "-dao -useinfo -text -pad -audio" if text else "-pad -audio")
         log(f"$ demo-burner -v dev={drive_id} speed={x} {how} {len(items)} files   (pretend: the demo burns nothing)")
         if text:
             title, artist, names = cdtext.fit(label, cdtext.disc_performer([i.artist for i in items]),
@@ -226,7 +228,7 @@ class DemoBurner:
         log("Fixating...")
         log("Fixating time:   14.210s")
         log("(it ended with exit code 0)")
-        self.last_burn = list(items)
+        self.last_burn, self.last_mode = list(items), mode
         self._used_up(drive_id)
 
 
