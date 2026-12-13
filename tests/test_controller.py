@@ -7,11 +7,12 @@ import time
 import pytest
 
 from burnit.api import Api
-from burnit.audio import Ffmpeg
+from burnit.audio import SECTOR, Ffmpeg
 from burnit.cache import AudioCache
 from burnit.controller import Controller
 from burnit.engines import Cancelled, EngineError
 from burnit.engines.demo import demo_engines, seed_library
+from burnit.image import disc_performer
 from burnit.library import Library
 from burnit.publisher import StatePublisher
 from burnit.settings import Settings
@@ -959,6 +960,79 @@ def test_removing_a_track_while_its_folder_is_being_saved_keeps_its_audio(tmp_pa
     assert c._cache.has("one")  # the folder still needs it
     release.set()
     wait_for(c, lambda s: s["notice"] and "Saved 1 track" in s["notice"]["text"])
+
+
+@needs_ffmpeg
+def test_a_disc_saves_as_a_cue_and_bin_image(tmp_path):
+    c, _, _ = make(tmp_path)
+    c.add_link(YT + "one")
+    c.add_link(YT + "two")
+    wait_for(c, all_ready)
+    snap = c.snapshot()
+    name, tracks = snap["disc"]["name"], snap["disc"]["tracks"]
+    assert c.image_name() == {"ok": True, "file_name": name + ".cue"}
+    out = tmp_path / "out"
+    out.mkdir()
+    assert c.export_image(str(out / 'Our "mix".cue'))["ok"]  # the names go in quotes in the .cue, so no quotes
+    wait_for(c, lambda s: s["notice"] and "Saved a disc image of 2 tracks" in s["notice"]["text"], timeout=30)
+    assert sorted(p.name for p in out.iterdir()) == ["Our mix.bin", "Our mix.cue"]
+    data = (out / "Our mix.bin").read_bytes()
+    assert len(data) % SECTOR == 0
+    lines = (out / "Our mix.cue").read_bytes().decode("ascii").split("\r\n")  # CUE sheets end lines the DOS way
+    assert lines[:3] == [f'TITLE "{name}"', f'PERFORMER "{disc_performer([t["artist"] for t in tracks])}"',
+                         'FILE "Our mix.bin" BINARY']
+    assert lines.count("  TRACK 01 AUDIO") == lines.count("  TRACK 02 AUDIO") == 1
+    assert f'    TITLE "{tracks[1]["title"]}"' in lines
+    index = [line.split()[1:] for line in lines if line.strip().startswith("INDEX")]
+    at = {(n, m): mm * 60 * 75 + ss * 75 + ff
+          for (n, (m, t)) in zip((1, 2, 2), index) for mm, ss, ff in [map(int, t.split(":"))]}
+    assert at[(1, "01")] == 0
+    first = at[(2, "00")]  # the first track runs to where the gap starts: at least 4 seconds of it
+    assert 4 * 75 <= first <= 4.2 * 75
+    assert at[(2, "01")] == first + 150  # then 2 seconds of silence
+    assert data[first * SECTOR:(first + 150) * SECTOR] == bytes(150 * SECTOR)
+    assert 4 * 75 <= len(data) // SECTOR - at[(2, "01")] <= 4.2 * 75  # and the second track to the end
+    assert not c._exporting
+
+
+def test_a_disc_image_is_for_audio_cds_with_tracks_ready(tmp_path):
+    c, _, _ = make(tmp_path)
+    assert "No tracks are ready" in c.image_name()["message"]
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    assert not c.export_image(str(tmp_path / "gone" / "x.cue"))["ok"]  # no such folder
+    c.set_mode("mp3")
+    assert "audio CDs" in c.image_name()["message"]
+    assert not c.export_image(str(tmp_path / "x.cue"))["ok"]
+    assert not list(tmp_path.glob("x.*"))
+
+
+def test_the_save_dialog_picks_where_the_image_goes(tmp_path):
+    c, _, _ = make(tmp_path)
+    api = Api(c)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    assert not api.export_image()["ok"]  # no window yet
+
+    class Window:
+        picked = None
+
+        def create_file_dialog(self, kind, save_filename, file_types):
+            import webview
+
+            assert kind == webview.FileDialog.SAVE and save_filename.endswith(".cue")
+            assert file_types == ("Disc image (*.cue)",)
+            return self.picked
+
+    window = Window()
+    api._attach(window)
+    assert api.export_image() == {"ok": False, "message": ""}  # closed without saving
+    window.picked = str(tmp_path / "Mine")  # macOS hands back a path, without .cue if none was typed
+    assert api.export_image()["ok"]
+    wait_for(c, lambda s: s["notice"] and "Saved a disc image" in s["notice"]["text"], timeout=30)
+    assert (tmp_path / "Mine.cue").exists() and (tmp_path / "Mine.bin").exists()
+    c.set_mode("mp3")
+    assert "audio CDs" in api.export_image()["message"]  # refused before any dialog opens
 
 
 @needs_ffmpeg

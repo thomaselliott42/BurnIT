@@ -36,21 +36,27 @@ from burnit.publisher import StatePublisher  # noqa: E402
 
 
 class PickerWindow:
-    """Where the Api opens the system's file picker, pywebview's window would: this one picks the given files."""
+    """Where the Api opens the system's dialogs, pywebview's window would: this one's file picker
+    picks the given files, and its save dialog saves into the given folder under the name it suggests."""
 
-    def __init__(self, files):
+    def __init__(self, files, save_to: Path | None = None):
         self.files = tuple(str(f) for f in files)
+        self.save_to = save_to
 
-    def create_file_dialog(self, *args, **kwargs):
+    def create_file_dialog(self, dialog_type=10, directory="", allow_multiple=False, save_filename="", file_types=()):
+        import webview
+
+        if dialog_type == webview.FileDialog.SAVE:
+            return str(self.save_to / save_filename) if self.save_to else None
         return self.files
 
 
 class Shim:
     """The real controller and Api, with the state kept for the page to collect."""
 
-    def __init__(self, app, picked=()):
+    def __init__(self, app, picked=(), save_to: Path | None = None):
         self.api = Api(app.controller)
-        self.api._attach(PickerWindow(picked))
+        self.api._attach(PickerWindow(picked, save_to))
         self.version, self.app = 0, None
         self.library, self.library_version = None, 0
         self.changed = threading.Condition()
@@ -103,7 +109,7 @@ def shim_script() -> str:
     return (Path(__file__).parent / "fake_pywebview.js").read_text(encoding="utf-8").replace("/*STATE_JS*/", state_js)
 
 
-def click_through(page, shot, problems: list[str], python: bool) -> None:
+def click_through(page, shot, problems: list[str], python: bool, saved: Path | None = None) -> None:
     def wait_text(text: str, timeout: float = 30):
         page.get_by_text(text, exact=False).first.wait_for(timeout=timeout * 1000)
 
@@ -299,6 +305,32 @@ def click_through(page, shot, problems: list[str], python: bool) -> None:
     wait_text("Pop in a blank CD-R")
     expect("isn’t blank" in page.inner_text("[data-bind=status]").lower(), "a used disc is called out")
     shot("06-no-disc")
+
+    # Save the disc as a CUE/BIN image instead (an audio CD's only: an MP3 CD's is the folder)
+    page.click("[data-action=exportImage]")
+    page.wait_for_function("() => /Saved a disc image|Preview: a disc image/.test(document.getElementById('toast').innerText)",
+                           timeout=60000)
+    if saved is not None:
+        made = sorted(p.suffix for p in saved.iterdir())
+        expect(made == [".bin", ".cue"], f"the image is a .cue and a .bin ({made})")
+        cue_file = next(saved.glob("*.cue"))
+        cue = cue_file.read_bytes().decode("utf-8-sig")
+        expect(f'FILE "{cue_file.stem}.bin" BINARY' in cue and "TRACK 02 AUDIO" in cue and "INDEX 00 " in cue,
+               "the .cue names the .bin and lists the tracks with the gaps between them")
+    page.click("[data-action=backToTracks]")
+    wait_text("Music URLs")
+    page.click("[data-mode=mp3]")
+    time.sleep(0.4)
+    page.click("[data-action=burn]")
+    wait_text("Pop in a blank CD-R")
+    expect(page.locator("[data-action=exportFolder]").count() == 1, "an MP3 CD can still be saved as a folder")
+    expect(page.locator("[data-action=exportImage]").count() == 0, "but not as a disc image")
+    page.click("[data-action=backToTracks]")
+    wait_text("Music URLs")
+    page.click("[data-mode=audio]")
+    time.sleep(0.4)
+    page.click("[data-action=burn]")
+    wait_text("Pop in a blank CD-R")
     page.click("[data-action=continueBurn]")
     page.wait_for_selector("text=Laser on", timeout=40000)
     time.sleep(0.5)
@@ -501,7 +533,9 @@ def main() -> int:
             picked[0].parent.mkdir()
             for i, f in enumerate(picked):  # two short songs for the file picker to pick
                 app.controller._ffmpeg.run(["-y", "-f", "lavfi", "-i", f"sine=frequency={440 + 110 * i}:duration=3", str(f)])
-            Shim(app, picked)
+            saved = Path(tmp) / "saved"
+            saved.mkdir()
+            Shim(app, picked, saved)
         url = app.server.url + "/index.html" + ("#app" if python else "")
         shots = Path(args.shots) if args.shots else None
         if shots:
@@ -529,7 +563,7 @@ def main() -> int:
 
             print(f"Clicking through with the {args.backend} backend")
             try:
-                click_through(page, shot, problems, python)
+                click_through(page, shot, problems, python, saved if python else None)
             except Exception as e:
                 problems.append(f"stopped: {e}")
                 if shots:

@@ -93,6 +93,12 @@
 
   function drive(st) { return st.drives[0] || null; }
 
+  /* Ways to keep the music without burning it. A disc image is audio only: an MP3 CD's files are the folder. */
+  function saveButtons(st) {
+    return '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button>' +
+      (st.disc.mode === 'mp3' ? '' : '<button class="btn-ghost" data-action="exportImage">Save as disc image</button>');
+  }
+
   /* Minutes on an audio CD: what the blank disc in the drive holds, or before one is in, the setting. */
   function discMinutes(st) {
     var d = drive(st);
@@ -735,7 +741,7 @@
         var r = nextCopy(st);
         return '<button class="btn" data-action="continueBurn">' + I.eject + 'Disc’s in, close the tray</button>' + wipe +
           (r ? '<button class="btn-ghost" data-action="stopCopies">Stop at ' + B.plural(r.burned, 'copy', 'copies') + '</button>'
-             : '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button>');
+             : saveButtons(st));
       }
     }
   };
@@ -847,7 +853,7 @@
             '<span class="row-sub">A cheap or scratched disc, or burning faster than this drive likes. Burning more slowly usually fixes it.</span></div>' +
           (choosing(st) ? copyChoices(st, ['retrySlow', 'Try copy ' + st.run.copy + ' again at 8×']) :
           '<div class="btn-row"><button class="btn" data-action="retrySlow">' + I.disc + 'Try again at 8×</button>' +
-            '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button></div>') +
+            saveButtons(st) + '</div>') +
           '<p class="row-sub">Was it a CD-RW? Those can be wiped and used again.</p>' +
           '<details style="align-self:stretch;padding-top:12px;border-top:1px solid var(--line-soft)"><summary>Technical details</summary>' +
             '<p class="muted small" style="margin-top:8px">' + esc('Drive ' + (f.drive || '') + ', burned at ' + speedLabel(f.speed || '16') + ': ' + f.message) + '</p>' +
@@ -904,7 +910,7 @@
             '</fieldset>' +
             (choosing(st) ? copyChoices(st, ['retryBurn', 'Try copy ' + st.run.copy + ' again']) :
             '<div class="btn-row"><button class="btn" data-action="retryBurn">' + I.disc + (before ? 'Try again' : 'Try again with a new disc') + '</button>' +
-              '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button></div>') +
+              saveButtons(st) + '</div>') +
             '<p class="row-sub">Was it a CD-RW? Those can be wiped and used again.</p>' +
             '<details style="align-self:stretch;padding-top:12px;border-top:1px solid var(--line-soft)"><summary>Technical details</summary>' +
               '<p class="muted small" style="margin-top:8px">' + esc('Drive ' + (f.drive || '') + ': ' + (f.message || 'write error') + (before ? '' : ' It happened during track ' + f.track_number + ' at ' + speedLabel(f.speed || '16') + '.')) + '</p>' +

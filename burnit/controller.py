@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -28,7 +29,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 from urllib.parse import urlparse
 
-from . import APP_NAME, __version__, capacity
+from . import APP_NAME, __version__, capacity, image
 from .audio import Ffmpeg, gain_for
 from .awake import NoKeepAwake
 from .burnlog import BurnLog, describe_drive
@@ -921,6 +922,86 @@ class Controller:
             self._notify(f"Couldn’t save the folder: {getattr(e, 'message', e)}", "error")
             return
         self._notify(f"Saved {len(tracks)} tracks to {target}")
+
+    def image_name(self) -> dict:
+        """Before the save dialog opens: whether this disc can be saved as a disc image, and the
+        name to suggest for it."""
+        with self._lock:
+            tracks, mode, name = self._image_tracks()
+        why = self._why_no_image(tracks, mode)
+        return refuse(why) if why else ok(file_name=f"{file_name(name)}.cue")
+
+    def export_image(self, chosen: str) -> dict:
+        """Save the disc's ready tracks as a CUE/BIN image. chosen is where the system's save dialog
+        put the .cue; the .bin goes beside it, with the same name."""
+        with self._lock:
+            tracks, mode, name = self._image_tracks()
+        why = self._why_no_image(tracks, mode)
+        if why:
+            return refuse(why)
+        path = Path(chosen)
+        if not path.parent.is_dir():
+            return refuse("That folder isn’t there any more.")
+        # The .cue names the .bin in quotes, so the names stay plain (no quotes, colons or slashes).
+        stem = file_name(path.stem if path.suffix.lower() in (".cue", ".bin") else path.name, 120)
+        self._background(self._run_image, tracks, name, path.parent / f"{stem}.cue")
+        self._notify("Saving the disc image. This takes a minute or two.")
+        return ok()
+
+    def _image_tracks(self) -> tuple[list[Track], str, str]:
+        """Call with the lock held: what a disc image would hold, the disc's mode and its name."""
+        ready = [t for t in self._disc.tracks if t.status == READY and t.key in self._audio_keys]
+        return ready, self._disc.mode, self._disc.name
+
+    @staticmethod
+    def _why_no_image(tracks: list[Track], mode: str) -> str:
+        if mode == "mp3":
+            return "Disc images are for audio CDs. Switch to Audio CD to save one."
+        if not tracks:
+            return "No tracks are ready to save yet."
+        if len(tracks) > image.MAX_TRACKS:
+            extra = len(tracks) - image.MAX_TRACKS
+            return f"A disc image holds at most {image.MAX_TRACKS} tracks. Remove {extra} to save one."
+        return ""
+
+    def _run_image(self, tracks: list[Track], name: str, cue: Path) -> None:
+        keys = {t.key for t in tracks}
+        with self._lock:
+            self._exporting.append(keys)  # removing one of these tracks meanwhile keeps its audio
+        try:
+            self._save_image(tracks, name, cue)
+        finally:
+            with self._lock:
+                self._exporting.remove(keys)
+
+    def _save_image(self, tracks: list[Track], name: str, cue: Path) -> None:
+        """One .bin of raw CD audio, the tracks 2 seconds apart, and the .cue that lists them."""
+        bin_path = cue.with_suffix(".bin")
+        part = bin_path.with_name(bin_path.name + ".part")
+        layout: list[image.ImageTrack] = []
+        try:
+            # Each track is converted on its own first, outside BurnIT's work folder (which Clear cache empties).
+            with tempfile.TemporaryDirectory(prefix="burnit-image-") as tmp, open(part, "wb") as out:
+                sector = 0
+                for t in tracks:
+                    gap = None
+                    if layout:  # the silence between this track and the last, marked INDEX 00
+                        gap = sector
+                        sector += image.write_gap(out)
+                    raw = Path(tmp) / "track.raw"
+                    gain = gain_for(self._cache.meta(t.key)) if self._settings.get("level_volume") else 0.0
+                    self._ffmpeg.to_cd_audio(self._cache.path(t.key), raw, "raw", gain, t.duration)
+                    layout.append(image.ImageTrack(t.title, t.artist, start=sector, gap=gap))
+                    sector += image.append_audio(out, raw)
+            part.replace(bin_path)
+            sheet = image.cue_sheet(bin_path.name, name, image.disc_performer([t.artist for t in tracks]), layout)
+            cue.write_bytes(image.cue_bytes(sheet))
+        except (EngineError, OSError) as e:
+            part.unlink(missing_ok=True)
+            self._notify(f"Couldn’t save the disc image: {getattr(e, 'message', e)}", "error")
+            return
+        count = f"{len(tracks)} track{'' if len(tracks) == 1 else 's'}"
+        self._notify(f"Saved a disc image of {count}: {cue.name} and {bin_path.name} in {cue.parent}")
 
     # ------------------------------------------------------------------ setup, engine, settings
 

@@ -16,6 +16,7 @@ from .controller import MUSIC_FILES, Controller
 
 # What the file picker offers: music files first, anything as a way out.
 FILE_TYPES = ("Music files (" + ";".join(f"*{ext}" for ext in sorted(MUSIC_FILES)) + ")", "All files (*.*)")
+IMAGE_TYPES = ("Disc image (*.cue)",)
 
 
 def _text(value: Any, limit: int = 2000) -> str:
@@ -158,6 +159,28 @@ class Api:
         if not folder:
             return {"ok": False, "message": ""}  # the user closed the picker
         return self._controller.export_folder(folder)
+
+    def export_image(self) -> dict:
+        """The disc as a CUE/BIN image, saved where the person picks in the system's own save
+        dialog. The page never names a path itself."""
+        check = self._controller.image_name()
+        if not check["ok"]:
+            return check
+        window = self._window
+        if window is None:
+            return {"ok": False, "message": "The save dialog isn’t available here."}
+        try:
+            import webview  # imported here so the tests don't need a GUI
+
+            picked = window.create_file_dialog(webview.FileDialog.SAVE, save_filename=check["file_name"],
+                                               file_types=IMAGE_TYPES)
+        except Exception:
+            return {"ok": False, "message": "Couldn’t open the save dialog."}
+        if isinstance(picked, (list, tuple)):
+            picked = picked[0] if picked else None
+        if not picked:
+            return {"ok": False, "message": ""}  # the person closed the dialog
+        return self._controller.export_image(str(picked))
 
     # Setup, engine and settings
     def finish_setup(self) -> dict:

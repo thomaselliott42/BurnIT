@@ -813,6 +813,14 @@
         notify('Preview: ' + ready + ' WAV files and a track list would be saved to a folder you pick.');
         return ok();
       },
+      export_image: function () {
+        var ready = s.disc.tracks.filter(function (t) { return t.status === 'ready'; }).length;
+        if (s.disc.mode === 'mp3') { return refuse('Disc images are for audio CDs. Switch to Audio CD to save one.'); }
+        if (!ready) { return refuse('No tracks are ready to save yet.'); }
+        if (ready > MAX_TRACKS) { return refuse('A disc image holds at most ' + MAX_TRACKS + ' tracks. Remove ' + (ready - MAX_TRACKS) + ' to save one.'); }
+        notify('Preview: a disc image of ' + B.plural(ready, 'track') + ' (a .cue and a .bin) would be saved where you pick.');
+        return ok();
+      },
       finish_setup: function () { if (s.phase === 'setup') { s.phase = 'idle'; } emit(); return ok(); },
       update_engine: function () {
         if (s.toolsBusy) { return refuse('The download engine is already updating.'); }

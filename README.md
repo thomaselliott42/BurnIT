@@ -30,3 +30,8 @@
   and 99-minute discs show their real size. The 74/80-minute setting is only used until then.
   If the music won't fit on the disc that went in, BurnIT says so before burning, as it does
   when the disc is overfilled.
+- **Save a disc as an image.** Next to **Save as a CD-ready folder**, **Save as disc image**
+  writes the audio CD as a CUE/BIN pair where you pick, to burn later with any burning program
+  that takes cue sheets. The `.bin` holds the tracks as raw CD audio with the 2-second gaps
+  between them, and the `.cue` beside it lists each track with its title and artist.
+  MP3 CDs don't have this button: their folder is already everything on the disc.

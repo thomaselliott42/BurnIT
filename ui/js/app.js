@@ -505,6 +505,7 @@
     continueBurn: function () { B.sound.play('thunk'); return send('continue_burn'); },
     eraseBurn: function () { return send('erase_and_burn'); },
     exportFolder: function () { return send('export_folder'); },
+    exportImage: function () { return send('export_image'); },
     copyLog: function () {
       function copy(text) {
         var done = copyText(text);
