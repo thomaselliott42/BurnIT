@@ -13,3 +13,9 @@
   genisoimage, for MP3 CDs), and says so if they're missing. If the disc doesn't read back
   properly, you're told which track, with a one-click **Try again at 8×**. The Done screen
   only says *verified* when a check really ran.
+- **Each burner remembers its speed.** After a burn fails, that drive starts one step slower
+  next time (full speed, 24×, 16×, then 8×); a burn that works keeps its speed. The Burn screen
+  says what it'll use and why, for example "Burns at 8× (the last burn at 16× failed)", and
+  **Change** picks another. On Linux, where `wodim` says who made the blank disc, speeds are
+  also kept for each maker's discs. The speed in Settings is where a new drive starts. The
+  record is `drive-speeds.json` in BurnIT's data folder.

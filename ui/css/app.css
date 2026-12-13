@@ -238,6 +238,9 @@ button.badge.on { box-shadow: 0 0 0 3px var(--spark); }
 .mini-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width .2s linear; }
 .burn-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; padding-top: 18px; border-top: 1px solid var(--line-soft); }
 .burn-bar .field { flex: 1 1 220px; }
+.drive-speed { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 36px; }
+.drive-speed .link-btn { font-size: 13px; }
+.select-small { height: 36px; border-radius: 12px; font-size: 14px; padding: 0 10px; }
 .readout { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; }
 .alert { padding: 12px 14px; border-radius: 14px; background: var(--bad-bg); color: var(--bad); font-size: 14px; font-weight: 700; line-height: 1.4; }
 

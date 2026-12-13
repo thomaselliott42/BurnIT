@@ -38,6 +38,7 @@ from .engines.ytdlp import safe_key, video_id
 from .models import (BUSY, DOWNLOADING, ERROR, PALETTE_SIZE, QUEUED, READY, RESOLVING, RIPPING, SAVED, Disc,
                      Track, new_id)
 from .settings import CHOICES
+from .speeds import DriveSpeeds
 
 # Phases: what the window shows because of something Python is doing.
 IDLE = "idle"
@@ -221,6 +222,8 @@ class Controller:
         self._done: dict | None = None
         self._failure: dict | None = None
         self._burn_log: BurnLog | None = None  # the latest burn's (see burnlog.py)
+        self._speeds = DriveSpeeds(data_dir / "drive-speeds.json" if data_dir else None)
+        self._burning_on: tuple[str, str] = ("", "")  # the drive's name and the disc's maker, for the speeds
         self._notice: dict | None = None
         self._notice_ids = itertools.count(1)
         self._tools = engines.tools.status()
@@ -332,7 +335,7 @@ class Controller:
                 "burn": burn,
                 "done": self._done,
                 "failure": self._failure,
-                "drives": [asdict(d) for d in self._drives],
+                "drives": [dict(asdict(d), speed=self._speed_for(d)) for d in self._drives],
                 "library": library,
                 "settings": self._settings.to_dict(),
                 "tools": [dict(t) for t in self._tools],
@@ -773,15 +776,30 @@ class Controller:
         return ok(step=result)
 
     def retry_burn(self, speed: str = "8") -> dict:
-        if speed in CHOICES["burn_speed"]:
-            self._settings.set("burn_speed", speed)
         with self._lock:
             if self._phase != BURN_FAILED:
                 return refuse("There’s no failed burn to retry.")
+            name, maker = self._burning_on
+            if speed in CHOICES["burn_speed"] and name:
+                self._speeds.choose(name, maker, speed, self._settings.get("burn_speed"))
             self._failure = None
             result = self._check_disc_and_begin()
         self._changed()
         return ok(step=result)
+
+    def set_drive_speed(self, speed: str) -> dict:
+        """The person picked the speed for the burner (and the kind of disc in it)."""
+        if speed not in CHOICES["burn_speed"]:
+            return refuse("That isn’t a burn speed.")
+        with self._lock:
+            if self._phase == BURNING:
+                return refuse("Wait for this burn to finish first.")
+            drive = self._drives[0] if self._drives else None
+            if drive is None:
+                return refuse("No CD burner found.")
+            self._speeds.choose(drive.name, drive.maker, speed, self._settings.get("burn_speed"))
+        self._changed()
+        return ok()
 
     def cancel_burn(self) -> dict:
         with self._lock:
@@ -1225,13 +1243,18 @@ class Controller:
             return "no_disc"
         return self._begin(drive, erase=False)
 
+    def _speed_for(self, drive) -> dict:
+        """The speed this drive burns at, and why (see speeds.py)."""
+        return self._speeds.advice(drive.name, drive.maker, self._settings.get("burn_speed"))
+
     def _begin(self, drive, erase: bool) -> str:
         self._phase = BURNING
         self._burn_cancel.clear()
+        self._burning_on = (drive.name, drive.maker)
         self._burn = {
             "step": "erase" if erase else "download",
             "drive": drive.id,
-            "speed": self._settings.get("burn_speed"),
+            "speed": self._speed_for(drive)["speed"],
             "written": 0.0,
             "total": 0.0,
             "percent": 0,
@@ -1285,6 +1308,13 @@ class Controller:
         burn_log.write(f"BurnIT {__version__}{' (demo)' if self._engines.demo else ''} on {platform.platform()}")
         burn_log.write(f"Disc: “{name}”, {'an audio CD' if mode == 'audio' else 'an MP3 CD'}")
         burn_log.write(f"Drive: {describe_drive(drive)}")
+        if drive is not None:
+            advice = self._speed_for(drive)
+            why = {"settings": "the speed in Settings, as this drive has no record yet",
+                   "worked": "it worked last time", "chosen": "chosen for this drive",
+                   "failed": f"the last burn at {advice['failed']} failed"}[advice["why"]]
+            burn_log.write(f"Speed for this drive{' and these discs' if advice['maker'] else ''}: "
+                           f"{advice['speed']} ({why})")
         burn_log.write(f"Settings: speed {s.get('burn_speed')}, check after burning {'on' if s.get('verify') else 'off'}, "
                        f"eject {'on' if s.get('eject') else 'off'}, even out volume {'on' if s.get('level_volume') else 'off'}")
         return burn_log
@@ -1386,8 +1416,9 @@ class Controller:
                 self._finish_failure(e, before_burn=True)
                 return
 
-            # 4. Burn.
-            speed = self._settings.get("burn_speed")
+            # 4. Burn, at the speed that suits this drive.
+            with self._lock:
+                speed = self._burn["speed"]
             burner = self._engines.burner
             verify, eject = bool(self._settings.get("verify")), bool(self._settings.get("eject"))
             check_after = verify and not burner.verifies_itself  # then the disc stays in until it's checked
@@ -1549,6 +1580,7 @@ class Controller:
 
     def _finish_done(self, speed: str, checked: bool = False, unchecked: str = "") -> None:
         self._note("== Done")
+        self._speeds.worked(*self._burning_on, speed)  # this drive starts at this speed next time
         with self._lock:
             written = [t for t in self._disc.tracks if t.id in set(self._burning_ids)]
             tracks = [{"url": t.url, "title": t.title, "artist": t.artist, "duration": t.duration,
@@ -1616,6 +1648,11 @@ class Controller:
         self._note(f"== Failed{when}: {error.message}")
         with self._lock:
             b = self._burn or {}
+            if b.get("step") in ("burn", "finalise", "verify") and b.get("speed"):
+                # Too fast for this drive, or these discs, perhaps: next time it starts a step slower.
+                self._speeds.failed(*self._burning_on, b["speed"])
+                after = self._speeds.advice(*self._burning_on, self._settings.get("burn_speed"))["speed"]
+                self._note(f"Next time this drive starts at speed {after}.")
             written, total = b.get("written", 0.0), b.get("total", 0.0)
             number = len(self._burning_spans)
             for n, (_tid, _key, _start, end) in enumerate(self._burning_spans, 1):

@@ -46,6 +46,20 @@
   function fileName(t, st) { return String(t.path || '').split(st && st.platform === 'win32' ? /[\\/]/ : '/').pop(); }
 
   function speedLabel(speed) { return speed === 'max' ? 'full speed' : speed + '×'; }
+  var SPEEDS = [['max', 'Fastest the drive allows'], ['24', '24×'], ['16', '16×'], ['8', '8×']];
+  function slower(speed) { var i = SPEEDS.map(function (s) { return s[0]; }).indexOf(speed); return SPEEDS[Math.min(SPEEDS.length - 1, i + 1)][0]; }
+
+  /* The speed a burner burns at, and why, in words: "Burns at 8× (the last burn at 16× failed)". */
+  function speedNote(d) {
+    var a = d.speed;
+    var text = 'Burns at ' + speedLabel(a.speed) + (a.maker ? ' with ' + a.maker + ' discs' : '');
+    return text + ({
+      settings: ', the speed in Settings',
+      worked: ', which worked last time',
+      failed: ' (the last burn at ' + speedLabel(a.failed) + ' failed)',
+      chosen: ', as you chose'
+    }[a.why] || '');
+  }
 
   function capacityFor(mode, state) { return mode === 'mp3' ? 734003200 / 40000 : state.settings.disc_minutes * 60; }
 
@@ -230,6 +244,7 @@
             '<div class="burn-bar">' +
               '<div class="field"><label class="label" for="drive">Burner</label><select id="drive" class="select" data-region="drives"></select></div>' +
               '<button class="btn display" data-action="burn" data-bind="burnBtn">' + I.disc + '<span data-bind="burnLabel"></span></button>' +
+              '<div class="drive-speed" data-region="driveSpeed"></div>' +
             '</div>' +
           '</section>' +
         '</div></div>';
@@ -274,6 +289,19 @@
         if (!tracks.length) { return '<li class="empty-row">No tracks yet. Paste a YouTube link above or drop in some music files, and the disc starts filling up.</li>'; }
         var numbers = trackNumbers(tracks);
         return tracks.map(function (t, i) { return trackRow(st, ui, t, i, tracks.length, numbers); }).join('');
+      },
+      driveSpeed: function (st, ui) {
+        var d = drive(st);
+        if (!d || !d.speed) { return ''; }
+        if (!ui.changingSpeed) {
+          return '<span class="muted small">' + esc(speedNote(d)) + '.</span>' +
+            '<button class="link-btn small" data-action="changeSpeed">Change</button>';
+        }
+        return '<label class="muted small" for="drive-speed">Burn speed for this drive' + (d.maker ? ' with ' + esc(d.maker) + ' discs' : '') + '</label>' +
+          '<select id="drive-speed" class="select select-small" data-input="driveSpeed">' + SPEEDS.map(function (s) {
+            return '<option value="' + s[0] + '"' + (s[0] === d.speed.speed ? ' selected' : '') + '>' + s[1] + '</option>';
+          }).join('') + '</select>' +
+          '<button class="link-btn small" data-action="keepSpeed">Keep it</button>';
       },
       drives: function (st) {
         if (!st.drives.length) { return '<option>No CD burner found</option>'; }
@@ -545,7 +573,7 @@
             '<div class="field"><label class="label" for="speed">Burn speed</label>' +
               '<select id="speed" class="select" data-setting="burn_speed" data-bind="val_burn_speed">' +
                 '<option value="max">Fastest the drive allows</option><option value="24">24×</option><option value="16">16×</option><option value="8">8×</option>' +
-              '</select><span class="muted small">Slower burns tend to play better in older car stereos.</span></div>' +
+              '</select><span class="muted small">Slower burns tend to play better in older car stereos. Each burner then remembers the speed that works for it, and you can change that on the Burn screen.</span></div>' +
             '<div class="switch-list">' +
               switchRow('level_volume', 'Even out volume', 'Brings quiet and loud uploads closer together') +
               switchRow('verify', 'Check the disc after burning', 'Reads it back to catch a bad burn') +
@@ -795,7 +823,10 @@
           '<span class="t2" style="flex:1 1 auto;display:flex;flex-direction:column;gap:2px"><span class="row-title" style="font-size:15px">' + title + '</span><span class="row-sub">' + sub + '</span></span>' +
           (tag ? chip('ok', tag) : '') + '</label>';
       };
-      var slowMinutes = Math.max(1, Math.round((f.total || st.capacity.used) / 8 / 60));
+      var last = f.speed || '16', down = slower(last);
+      var minutes = function (speed) {
+        return 'About ' + B.plural(Math.max(1, Math.round((f.total || st.capacity.used) / ({ max: 24 }[speed] || Number(speed)) / 60)), 'minute') + ' for this disc';
+      };
       var before = f.before_burn;
       if (f.after_burn) { return checkFailed(st, f, g); }
       return '<div class="page">' +
@@ -817,8 +848,8 @@
             (before ? '' : '<div class="note-box" style="align-self:stretch"><span class="row-title" style="font-size:15px">What probably happened</span>' +
               '<span class="row-sub">A cheap or scratched disc, or burning faster than this drive likes. A busy or sleeping computer can interrupt a burn too.</span></div>') +
             '<fieldset class="fieldset" style="align-self:stretch"><legend>Next time, burn at</legend>' +
-              radio('8', '8×, slower but steadier', 'About ' + slowMinutes + ' minutes for this disc', 'Recommended') +
-              radio('16', '16×, same as last time', 'If you think the disc itself was the problem') +
+              (down !== last ? radio(down, speedLabel(down) + ', slower but steadier', minutes(down), 'Recommended') : '') +
+              radio(last, speedLabel(last) + ', same as last time', down !== last ? 'If you think the disc itself was the problem' : 'As slow as burning goes') +
             '</fieldset>' +
             '<div class="btn-row"><button class="btn" data-action="retryBurn">' + I.disc + (before ? 'Try again' : 'Try again with a new disc') + '</button>' +
               '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button></div>' +
@@ -832,5 +863,5 @@
     }
   };
 
-  B.screens.helpers = { capacityFor: capacityFor, audible: audible };
+  B.screens.helpers = { capacityFor: capacityFor, audible: audible, slower: slower };
 })(window.BurnIT);

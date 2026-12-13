@@ -83,4 +83,5 @@ def describe_drive(drive) -> str:
     disc = {"blank": "a blank disc", "used": "a disc with something on it", "none": "no disc",
             "wrong": "a DVD or Blu-ray, not a CD"}.get(drive.media, drive.media)
     extra = ", rewritable (CD-RW)" if drive.rewritable else ""
+    extra += f", made by {drive.maker}" if getattr(drive, "maker", "") else ""
     return f"{drive.name} (id {drive.id}), holding {disc}{extra}"

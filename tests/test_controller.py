@@ -253,9 +253,9 @@ def test_a_failed_burn_reports_where_it_stopped_and_can_be_retried(tmp_path):
 
     settings.set("demo_fail_burn", False)
     assert c.retry_burn("8")["step"] == "no_disc"  # the ruined disc has to come out first
-    assert settings.get("burn_speed") == "8"
+    assert settings.get("burn_speed") == "16"  # the speed is this drive's, not everyone's
     c.continue_burn()
-    wait_for(c, done)
+    assert wait_for(c, done)["done"]["speed"] == "8"
 
 
 def test_every_burn_leaves_a_log_of_what_the_drive_said(tmp_path):
@@ -415,6 +415,60 @@ def test_an_mp3_disc_is_checked_by_its_files(tmp_path):
     assert mode == "mp3" and expected == []
     assert [name[:3] for name, _size in files] == ["01 ", "02 "] and all(size > 0 for _name, size in files)
     assert snap["done"]["checked"] is True
+
+
+def drive_speed(c):
+    return c.snapshot()["drives"][0]["speed"]
+
+
+def test_each_drive_remembers_the_speed_that_works_for_it(tmp_path):
+    c, settings, _ = make(tmp_path, burn_speed="max", demo_fail_burn=True)
+    assert drive_speed(c) == {"speed": "max", "why": "settings", "failed": "", "maker": ""}
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    c.start_burn()
+    assert c.snapshot()["burn"]["speed"] == "max"
+    wait_for(c, lambda s: s["phase"] == "burn_failed")
+    # One step slower next time, for this drive and for this maker's discs.
+    assert c.snapshot()["drives"][0]["maker"] == ""  # the ruined disc is no longer blank
+    assert drive_speed(c) == {"speed": "24", "why": "failed", "failed": "max", "maker": ""}
+    assert "Next time this drive starts at speed 24." in c.burn_log()["text"]
+    c.retry_burn("24")
+    c.continue_burn()  # a blank disc from the same maker goes in
+    wait_for(c, lambda s: s["phase"] == "burn_failed")
+    assert drive_speed(c)["speed"] == "16"
+
+    settings.set("demo_fail_burn", False)
+    c.retry_burn("16")
+    c.continue_burn()
+    assert wait_for(c, done)["done"]["speed"] == "16"
+    c.dismiss()
+    c._engines.burner.close_tray("D:")  # another blank one
+    c._refresh_drives()
+    assert drive_speed(c) == {"speed": "16", "why": "worked", "failed": "", "maker": "Pretend Media"}
+    assert settings.get("burn_speed") == "max"  # still where drives with no record start
+
+    # Remembered between runs, in the data folder.
+    saved = json.loads((tmp_path / "drive-speeds.json").read_text())
+    record = saved["drives"]["DVD-RW drive (pretend)"]
+    assert record["good"] == "16" and record["bad"] == ["max", "24"]
+    assert record["makers"]["Pretend Media"]["speed"] == "16"
+    again, _, _ = make(tmp_path)
+    assert drive_speed(again)["speed"] == "16"
+
+
+def test_the_burner_list_can_change_a_drives_speed(tmp_path):
+    c, settings, _ = make(tmp_path)
+    assert Api(c).set_drive_speed("fast") == {"ok": False, "message": "That isn’t a burn speed."}
+    assert Api(c).set_drive_speed("24")["ok"]
+    assert drive_speed(c) == {"speed": "24", "why": "chosen", "failed": "", "maker": "Pretend Media"}
+    assert settings.get("burn_speed") == "16"
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    c.start_burn()
+    assert Api(c).set_drive_speed("8") == {"ok": False, "message": "Wait for this burn to finish first."}
+    assert wait_for(c, done)["done"]["speed"] == "24"
+    assert "Speed for this drive and these discs: 24 (chosen for this drive)" in c.burn_log()["text"]
 
 
 def test_cancelling_a_burn_goes_back_to_editing(tmp_path):

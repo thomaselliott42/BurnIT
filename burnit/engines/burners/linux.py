@@ -158,6 +158,15 @@ def parse_isoinfo(text: str) -> dict[str, int]:
     return found
 
 
+def parse_atip(text: str) -> dict:
+    """The parts of `wodim -atip` BurnIT uses: whether the disc can be wiped, and who made it."""
+    info: dict = {"erasable": bool(re.search(r"^\s*Is erasable", text, re.M | re.I))}
+    m = re.search(r"^\s*Manufacturer:\s*(.+?)\s*$", text, re.M)
+    if m and m.group(1).lower() not in ("unknown", "unknown manufacturer"):
+        info["maker"] = m.group(1)[:60]
+    return info
+
+
 def cd_time(seconds: float) -> str:
     """cdparanoia's time within a track: minutes:seconds.sectors (75 to a second)."""
     whole = int(seconds)
@@ -181,25 +190,40 @@ class LinuxBurner:
             return True, ""
         return False, "Install wodim to burn CDs (sudo apt install wodim), then restart BurnIT."
 
+    def __init__(self):
+        self._atip: dict[str, tuple[str, dict]] = {}  # device -> (its media then, what -atip said)
+
     def drives(self) -> list[Drive]:
         found = []
         for dev in device_paths():
             if not can_write(dev):
                 continue
             media = media_state(dev)
-            rewritable = media == "used" and self._erasable(dev)
-            found.append(Drive(id=dev, name=f"{drive_name(dev)} ({Path(dev).name})", media=media, rewritable=rewritable))
+            info = self._disc_info(dev, media)
+            found.append(Drive(id=dev, name=f"{drive_name(dev)} ({Path(dev).name})", media=media,
+                               rewritable=media == "used" and info.get("erasable", False),
+                               maker=info.get("maker", "") if media == "blank" else ""))
         return found
 
-    def _erasable(self, dev: str) -> bool:
+    def _disc_info(self, dev: str, media: str) -> dict:
+        """What `wodim -atip` says about the disc in dev. It spins the disc up, so it's asked once
+        a disc goes in, not every time the drives are looked at."""
+        if media not in ("blank", "used"):
+            self._atip.pop(dev, None)
+            return {}
+        cached = self._atip.get(dev)
+        if cached and cached[0] == media:
+            return cached[1]
+        info: dict = {}
         tool = burn_tool()
-        if not tool:
-            return False
-        try:
-            out = run([tool, f"dev={dev}", "-atip"], timeout=20)
-        except Exception:
-            return False
-        return "is erasable" in (out.stdout + out.stderr).lower()
+        if tool:
+            try:
+                out = run([tool, f"dev={dev}", "-atip"], timeout=20)
+                info = parse_atip(out.stdout + out.stderr)
+            except Exception:
+                info = {}
+        self._atip[dev] = (media, info)
+        return info
 
     def close_tray(self, drive_id: str) -> None:
         tray(drive_id, close=True)

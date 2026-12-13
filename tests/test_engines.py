@@ -410,6 +410,53 @@ def test_burn_logs_keep_the_newest_twenty_and_leave_out_the_home_folder(tmp_path
     assert log.text() == text
 
 
+ATIP_BLANK = """
+Device type    : Removable CD-ROM
+ATIP info from disk:
+  Indicated writing power: 5
+  Is not unrestricted
+  Is not erasable
+  Disk sub type: Medium Type A, low Beta category (A-) (2)
+  ATIP start of lead in:  -11849 (97:24/01)
+  ATIP start of lead out: 359847 (79:59/72)
+Disk type:    Long strategy type (Cyanine, AZO or similar)
+Manuf. index: 11
+Manufacturer: Taiyo Yuden Company Limited
+"""
+
+
+def test_reading_who_made_a_blank_disc():
+    assert linux.parse_atip(ATIP_BLANK) == {"erasable": False, "maker": "Taiyo Yuden Company Limited"}
+    rw = ATIP_BLANK.replace("Is not erasable", "Is erasable").replace("Taiyo Yuden Company Limited", "Unknown")
+    assert linux.parse_atip(rw) == {"erasable": True}
+    assert linux.parse_atip("wodim: No disk / Wrong disk!") == {"erasable": False}
+
+
+@posix_only
+def test_linux_asks_wodim_about_each_disc_once(tmp_path, monkeypatch):
+    calls = tmp_path / "calls.txt"
+    exe = fake_tool(tmp_path, "wodim", f"""
+        open({str(calls)!r}, "a").write("atip\\n")
+        print({ATIP_BLANK!r})
+    """)
+    state = {"media": "blank"}
+    monkeypatch.setattr(linux, "burn_tool", lambda: str(exe))
+    monkeypatch.setattr(linux, "device_paths", lambda: ["/dev/sr0"])
+    monkeypatch.setattr(linux, "can_write", lambda dev: True)
+    monkeypatch.setattr(linux, "drive_name", lambda dev: "HL-DT-ST DVDRAM")
+    monkeypatch.setattr(linux, "media_state", lambda dev: state["media"])
+    burner = linux.LinuxBurner()
+    for _ in range(3):
+        drive = burner.drives()[0]
+    assert drive.maker == "Taiyo Yuden Company Limited" and drive.name == "HL-DT-ST DVDRAM (sr0)"
+    assert calls.read_text().count("atip") == 1  # it spins the disc up, so once per disc
+    state["media"] = "none"
+    assert burner.drives()[0].maker == ""
+    state["media"] = "blank"  # another disc went in
+    burner.drives()
+    assert calls.read_text().count("atip") == 2
+
+
 # ---------------------------------------------------------------------- macOS burning
 
 DRUTIL_LIST = """   Vendor   Product           Rev   Bus       SupportLevel

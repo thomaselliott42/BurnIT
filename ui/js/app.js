@@ -31,7 +31,7 @@
   function enter(name) {
     if (name === 'burning') { ui.confirmCancel = false; }
     if (name === 'burnfailed') {
-      ui.retrySpeed = '8';
+      ui.retrySpeed = state.failure && state.failure.speed ? B.screens.helpers.slower(state.failure.speed) : '8';
       // Fetched now, so Copy details can copy straight away: a copy has to happen in the click itself.
       ui.burnLog = '';
       send('burn_log', [], true).then(function (r) { ui.burnLog = r.ok ? r.text : ''; });
@@ -523,6 +523,12 @@
     cancelYes: function () { ui.confirmCancel = false; return send('cancel_burn'); },
     retryBurn: function () { return send('retry_burn', [ui.retrySpeed]); },
     retrySlow: function () { return send('retry_burn', ['8']); },
+    changeSpeed: function () {
+      ui.changingSpeed = true; render();
+      var pick = document.getElementById('drive-speed');
+      if (pick) { pick.focus(); }
+    },
+    keepSpeed: function () { ui.changingSpeed = false; render(); },
     backToTracks: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
     anotherCopy: function () { ui.screen = 'burn'; return send('dismiss').then(render); },
     finish: function () { ui.screen = 'library'; return send('new_disc').then(render); },
@@ -600,6 +606,11 @@
     var input = el.getAttribute('data-input');
     if (input === 'rename') { send('rename_disc', [el.value]); }
     if (input === 'retrySpeed') { ui.retrySpeed = el.value; B.sound.play('tick'); }
+    if (input === 'driveSpeed') {
+      ui.changingSpeed = false;
+      B.sound.play('tick');
+      send('set_drive_speed', [el.value]).then(render);
+    }
   });
 
   document.addEventListener('keydown', function (e) {

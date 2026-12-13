@@ -126,6 +126,10 @@ class Api:
     def retry_burn(self, speed: Any = "8") -> dict:
         return self._controller.retry_burn(_text(speed, 4))
 
+    def set_drive_speed(self, speed: Any) -> dict:
+        """The burn speed for the burner (and the kind of disc in it): max, 24, 16 or 8."""
+        return self._controller.set_drive_speed(_text(speed, 4))
+
     def cancel_burn(self) -> dict:
         return self._controller.cancel_burn()
 

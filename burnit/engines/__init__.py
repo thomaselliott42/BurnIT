@@ -53,6 +53,7 @@ class Drive:
     name: str
     media: str               # blank | none | used
     rewritable: bool = False  # a CD-RW that could be wiped
+    maker: str = ""          # who made the blank disc in it, where the system says (wodim -atip does)
 
 
 @dataclass

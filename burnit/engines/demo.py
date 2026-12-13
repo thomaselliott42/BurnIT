@@ -138,7 +138,9 @@ class DemoBurner:
             media, inserted = self._media, self._inserted
         if self._settings.get("demo_no_disc") and not inserted:
             media = "none"
-        return [Drive(id="D:", name="DVD-RW drive (pretend)", media=media, rewritable=False)]
+        # Blank discs say who made them, as wodim -atip does on Linux, so speeds are kept per maker.
+        return [Drive(id="D:", name="DVD-RW drive (pretend)", media=media, rewritable=False,
+                      maker="Pretend Media" if media == "blank" else "")]
 
     def media(self) -> str:
         return self.drives()[0].media

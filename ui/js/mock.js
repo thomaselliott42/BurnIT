@@ -180,7 +180,39 @@
     function drives() {
       var media = s.media;
       if (settings.demo_no_disc && !s.inserted) { media = 'none'; }
-      return [{ id: 'D:', name: 'DVD-RW drive (pretend)', media: media, rewritable: false }];
+      var maker = media === 'blank' ? 'Pretend Media' : '';
+      return [{ id: 'D:', name: 'DVD-RW drive (pretend)', media: media, rewritable: false, maker: maker, speed: advice(maker) }];
+    }
+
+    /* The speed that suits the drive, as speeds.py keeps it (here, for this visit only). */
+    var STEPS = ['max', '24', '16', '8'];
+    var speeds = null;  // the drive's record, with one for each maker of disc: { speed, why, failed, bad, makers }
+    function advice(maker) {
+      if (!speeds) { return { speed: settings.burn_speed, why: 'settings', failed: '', maker: '' }; }
+      var own = maker && speeds.makers[maker], use = own || speeds;
+      return { speed: use.speed, why: use.why, failed: use.failed, maker: own ? maker : '' };
+    }
+    function remember(maker, change) {
+      function blank() { return { speed: '16', why: 'worked', failed: '', bad: [] }; }
+      speeds = speeds || Object.assign(blank(), { makers: {} });
+      change(speeds);
+      if (maker) { speeds.makers[maker] = speeds.makers[maker] || blank(); change(speeds.makers[maker]); }
+    }
+    function speedWorked(maker, speed) {
+      remember(maker, function (r) { r.speed = speed; r.why = 'worked'; r.failed = ''; r.bad = r.bad.filter(function (x) { return x !== speed; }); });
+    }
+    function speedFailed(maker, speed) {
+      remember(maker, function (r) {
+        if (r.bad.indexOf(speed) < 0) { r.bad.push(speed); }
+        var next = STEPS.slice(STEPS.indexOf(speed) + 1).filter(function (x) { return r.bad.indexOf(x) < 0; })[0] || '8';
+        r.speed = next; r.why = 'failed'; r.failed = speed;
+      });
+    }
+    function chooseSpeed(maker, speed) {  // with no maker (no blank disc in), for every disc
+      if (advice(maker).speed === speed) { return; }
+      function choose(r) { r.speed = speed; r.why = 'chosen'; r.failed = ''; }
+      remember(maker, choose);
+      if (!maker) { Object.keys(speeds.makers).forEach(function (m) { choose(speeds.makers[m]); }); }
     }
 
     function current() {
@@ -304,7 +336,7 @@
     }
 
     function usedUp() { s.media = 'used'; s.inserted = false; }
-    function speedFactor() { return SPEED[settings.burn_speed] || 16; }
+    function speedFactor() { return SPEED[s.burn ? s.burn.speed : settings.burn_speed] || 16; }
 
     function queueSaved() {
       s.disc.tracks.forEach(function (t) {
@@ -316,7 +348,8 @@
       var drive = drives()[0];
       if (drive.media !== 'blank') { s.phase = 'no_disc'; return 'no_disc'; }
       s.phase = 'burning';
-      s.burn = { step: 'download', drive: drive.id, speed: settings.burn_speed, written: 0, total: 0, percent: 0, converted: 0, eta: null, started: null,
+      s.burnMaker = drive.maker;
+      s.burn = { step: 'download', drive: drive.id, speed: drive.speed.speed, written: 0, total: 0, percent: 0, converted: 0, eta: null, started: null,
                  check: !!settings.verify };
       s.spans = [];
       runBurn();
@@ -360,7 +393,7 @@
 
       function write() {
         var total = s.burn.total;
-        Object.assign(s.burn, { step: 'burn', written: 0, percent: 0, started: Date.now(), eta: total / speedFactor(), speed: settings.burn_speed });
+        Object.assign(s.burn, { step: 'burn', written: 0, percent: 0, started: Date.now(), eta: total / speedFactor() });
         emit();
         var step = 0, steps = 220;
         var t = every(function () {
@@ -403,6 +436,7 @@
                    checked: b.check && !unchecked, unchecked: unchecked };
         burnLog(['   | Fixating...', '   | (it ended with exit code 0)'].concat(
           b.check ? ['== Checking the disc', unchecked ? 'Not checked: ' + unchecked : 'The disc reads back properly.'] : [], ['== Done']));
+        speedWorked(s.burnMaker, b.speed);  // this drive starts at this speed next time
         s.phase = 'done'; s.burn = null; s.spans = []; stopBurn = null;
         emit();
       }
@@ -413,7 +447,8 @@
       var b = s.burn || {}, lines = [
         'BurnIT (browser preview) — nothing was really burned',
         'Disc: “' + s.disc.name + '”, ' + (s.disc.mode === 'audio' ? 'an audio CD' : 'an MP3 CD'),
-        'Drive: DVD-RW drive (pretend) (id ' + (b.drive || 'D:') + '), holding a blank disc',
+        'Drive: DVD-RW drive (pretend) (id ' + (b.drive || 'D:') + '), holding a blank disc' + (s.burnMaker ? ', made by ' + s.burnMaker : ''),
+        'Speed for this drive: ' + (b.speed || settings.burn_speed),
         'Settings: speed ' + settings.burn_speed + ', check after burning ' + (settings.verify ? 'on' : 'off') + ', eject ' + (settings.eject ? 'on' : 'off'),
         s.burning.length + ' tracks:'
       ];
@@ -432,6 +467,7 @@
         : ['   | Errno: 5 (Input/output error), write_g1 scsi sendcmd: no error', '   | (it ended with exit code 255)', '== Failed: ' + message]);
       var b = s.burn || {}, written = b.written || 0, number = s.spans.length;
       for (var i = 0; i < s.spans.length; i++) { if (written < s.spans[i].end) { number = i + 1; break; } }
+      if (b.speed) { speedFailed(s.burnMaker, b.speed); }  // next time it starts a step slower
       s.failure = { percent: b.total ? Math.floor(100 * written / b.total) : 0, track_number: number, written: written, total: b.total || 0,
                     speed: b.speed, drive: b.drive, message: message, before_burn: false, after_burn: !!afterBurn };
       s.phase = 'burn_failed'; s.burn = null; s.spans = []; stopBurn = null;
@@ -662,8 +698,8 @@
       erase_and_burn: function () { return refuse('Only a CD-RW can be wiped.'); },
       refresh_drives: function () { emit(); return ok(); },
       retry_burn: function (speed) {
-        if (CHOICES.burn_speed.indexOf(speed) >= 0) { settings.burn_speed = speed; }
         if (s.phase !== 'burn_failed') { return refuse('There’s no failed burn to retry.'); }
+        if (CHOICES.burn_speed.indexOf(speed) >= 0) { chooseSpeed(s.burnMaker, speed); }
         s.failure = null;
         var step = checkDiscAndBegin();
         emit();
@@ -671,6 +707,13 @@
       },
       burn_log: function () {
         return s.burnLog ? ok({ text: s.burnLog }) : refuse('There’s no burn to show details of yet.');
+      },
+      set_drive_speed: function (speed) {
+        if (CHOICES.burn_speed.indexOf(speed) < 0) { return refuse('That isn’t a burn speed.'); }
+        if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
+        chooseSpeed(drives()[0].maker, speed);
+        emit();
+        return ok();
       },
       cancel_burn: function () {
         if (s.phase !== 'burning' || !stopBurn) { return refuse('Nothing is burning.'); }
