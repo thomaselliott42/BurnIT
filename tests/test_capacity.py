@@ -52,5 +52,6 @@ def test_the_blank_disc_in_the_drive_says_how_much_it_holds():
     mini = capacity.summarize([track(1, 1500)], "audio", 80, disc_seconds=21 * 60)
     assert mini["over"] and mini["capacity"] == 1260
     assert not capacity.summarize(tracks, "audio", 80)["from_disc"]
-    mp3 = capacity.summarize(tracks, "mp3", 80, disc_seconds=21 * 60)  # MP3 CDs go by megabytes
-    assert mp3["capacity_mb"] == 700 and not mp3["from_disc"]
+    mp3 = capacity.summarize(tracks, "mp3", 80, disc_seconds=21 * 60)  # MP3 CDs go by megabytes:
+    assert round(mp3["capacity_mb"]) == 185 and mp3["from_disc"]  # 21 minutes of 2048-byte sectors
+    assert mp3["capacity"] == 21 * 60 * 75 * 2048 / capacity.BYTES_PER_SECOND

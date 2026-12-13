@@ -1,5 +1,7 @@
 """Drives the controller through whole journeys with the demo engine running fast."""
 
+import copy
+import dataclasses
 import json
 import threading
 import time
@@ -804,6 +806,165 @@ def test_a_copy_waits_for_a_disc_big_enough(tmp_path):
     settings.set("demo_mini_disc", False)
     assert c.continue_burn()["step"] == "burning"
     assert wait_for(c, done)["done"]["copies"] == 2
+
+
+def test_an_mp3_cd_has_to_fit_the_blank_disc_too(tmp_path):
+    c, settings, _ = make(tmp_path, blank=False, auto_start=False, verify=False)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    c.set_mode("mp3")
+    c._disc.tracks[0].duration = 2 * 3600  # 275 MB at 320 kbps: plenty of room on a 700 MB CD
+    assert c.start_burn()["step"] == "no_disc"
+    settings.set("demo_mini_disc", True)  # an 8 cm mini CD-R goes in: 21 minutes, or 185 MB of files
+    assert c.continue_burn()["step"] == "too_small"
+    snap = c.snapshot()
+    assert snap["phase"] == "idle" and snap["notice"]["text"] == (
+        "The blank disc in the drive holds 185 MB, but these tracks need 275 MB. Remove a few, or put in a bigger disc.")
+    assert snap["capacity"]["over"] and snap["capacity"]["from_disc"]
+
+
+def test_copies_waiting_for_a_disc_wait_on_when_the_burner_is_unplugged(tmp_path):
+    c, _, _ = make(tmp_path, auto_start=False, verify=False)
+    c.set_copies(2)
+    burn_two(c)
+    wait_for(c, waiting_for_copy(2))
+    burner = c._engines.burner
+    plugged_in = burner.drives
+    burner.drives = lambda: []  # a USB burner, unplugged
+    assert c.continue_burn()["step"] == "no_drive"
+    snap = c.snapshot()
+    assert snap["phase"] == "no_disc" and snap["run"]["waiting"]  # still asking for copy 2
+    assert snap["notice"]["text"] == "No CD burner found. Plug one in and try again."
+    assert c.start_burn() == {"ok": False, "message": "Wait for these copies to finish first."}
+    burner.drives = plugged_in
+    burner.close_tray("D:")
+    assert c.continue_burn()["step"] == "burning"
+    assert wait_for(c, done)["done"]["copies"] == 2
+
+
+def rewritable(burner, ejects):
+    """The demo's used discs become CD-RWs. ejects: wiping one pushes it out, as a Mac's drutil
+    does. Returns the burners wiped, in order."""
+    real_drives, real_erase, wiped = burner.drives, burner.erase, []
+
+    def drives():
+        return [dataclasses.replace(d, rewritable=d.media == "used") for d in real_drives()]
+
+    def erase(drive_id, progress, cancel, log=None):
+        wiped.append(drive_id)
+        real_erase(drive_id, progress, cancel, log=log)
+        if ejects:
+            with burner._lock:
+                burner._media[drive_id] = "none"
+
+    burner.drives, burner.erase = drives, erase
+    return wiped
+
+
+def test_a_cd_rw_that_comes_out_once_wiped_keeps_the_copies_asked_for(tmp_path):
+    c, _, _ = make(tmp_path, auto_start=False, verify=False, blank=False)  # a CD-RW with music on it
+    rewritable(c._engines.burner, ejects=True)
+    c.refresh_drives()
+    c.set_copies(3)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    assert c.start_burn()["step"] == "no_disc"
+    assert c.erase_and_burn()["step"] == "burning"
+    snap = wait_for(c, lambda s: s["phase"] == "no_disc" and s["run"] and s["run"]["waiting"])
+    assert snap["notice"]["text"] == "The disc is wiped. Put it back in to burn."
+    assert snap["run"]["copies"] == 3 and snap["run"]["burned"] == 0
+    c._engines.burner.close_tray("D:")  # it goes back in
+    assert c.continue_burn()["step"] == "burning"
+    wait_for(c, waiting_for_copy(2))
+    c.stop_copies()
+    snap = wait_for(c, done)
+    assert (snap["done"]["copies"], snap["done"]["wanted"]) == (1, 3)
+
+
+def test_a_cd_rw_is_wiped_in_the_burner_its_in(tmp_path):
+    # One burner picked: E: has the CD-RW, and D: a music CD. Once wiped, it stays in and burns.
+    c, _, _ = make(tmp_path, auto_start=False, verify=False, blank=False, demo_two_drives=True)
+    burner = c._engines.burner
+    with burner._lock:
+        burner._media["E:"] = "used"
+    wiped = rewritable(burner, ejects=False)  # on Windows and Linux it stays in
+    c.refresh_drives()
+    c.choose_drive("E:")
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    assert c.start_burn()["step"] == "no_disc"
+    assert c.erase_and_burn()["step"] == "burning"
+    wait_for(c, done)
+    assert wiped == ["E:"] and burner.media("E:") == "used"
+
+    # Every burner at once: the CD-RW wiped between copies is the one in D:, not the first burner used.
+    c, _, _ = make(tmp_path / "every", auto_start=False, verify=False, blank=False, demo_two_drives=True)
+    burner = c._engines.burner
+    with burner._lock:
+        burner._media["E:"] = "blank"
+    wiped = rewritable(burner, ejects=False)
+    burner.close_tray = lambda drive_id: None  # the trays are shut by hand
+    c.refresh_drives()
+    c.choose_drive("all")
+    c.set_copies(3)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    assert c.start_burn()["step"] == "no_disc"
+    assert c.continue_burn()["step"] == "burning"  # starts on E:, the one with a blank disc
+    wait_for(c, waiting_for_copy(2))
+    assert c.erase_and_burn()["step"] == "burning"
+    snap = wait_for(c, waiting_for_copy(3))
+    assert wiped == ["D:"] and snap["run"]["burned"] == 2
+    c.stop_copies()
+    wait_for(c, done)
+
+
+def test_a_drive_speed_that_cant_be_saved_never_stops_the_burn(tmp_path, monkeypatch):
+    from burnit import speeds
+
+    def unwritable(path, data):
+        raise PermissionError(13, "Permission denied", str(path))  # open in another program, say
+
+    monkeypatch.setattr(speeds, "write_json", unwritable)
+    c, _, lib = make(tmp_path, verify=False)
+    burn_two(c)
+    assert wait_for(c, done)["done"]["copies"] == 1 and len(lib.summaries()) == 1
+    (tmp_path / "failing").mkdir()
+    c, _, _ = make(tmp_path / "failing", verify=False, demo_fail_burn=True)
+    burn_two(c)
+    snap = wait_for(c, lambda s: s["phase"] == "burn_failed")
+    assert snap["drives"][0]["speed"]["why"] == "failed"  # kept until BurnIT closes, all the same
+
+
+def test_every_burner_that_fails_starts_slower_next_time(tmp_path):
+    c, _, _ = make(tmp_path, demo_two_drives=True, auto_start=False, verify=False, burn_speed="24")
+    c.refresh_drives()
+    c._engines.burner.close_tray("E:")
+    c.choose_drive("all")
+    c.set_copies(2)
+    timed_burns(c, fail_on={"D:", "E:"})
+    burn_two(c)
+    snap = wait_for(c, lambda s: s["phase"] == "burn_failed")
+    assert snap["run"]["round"] == 2
+    assert [(d["speed"]["why"], d["speed"]["speed"]) for d in snap["drives"]] == [("failed", "16")] * 2
+    assert "Next time E: starts at speed 16." in c.burn_log()["text"]
+    c.dismiss()
+
+
+def test_a_burner_that_failed_doesnt_hold_the_burning_screen_back(tmp_path):
+    c, _, _ = make(tmp_path, demo_two_drives=True, auto_start=False, verify=True)
+    c.refresh_drives()
+    c._engines.burner.close_tray("E:")
+    c.choose_drive("all")
+    c.set_copies(2)
+    timed_burns(c, fail_on={"E:"})
+    seen = []
+    c.set_publisher(lambda s: seen.append(copy.deepcopy(s["burn"])) if s["burn"] and s["burn"].get("burners") else None)
+    burn_two(c)
+    wait_for(c, lambda s: s["phase"] == "burn_failed")
+    checking = [b for b in seen if any(x["drive"] == "D:" and x["step"] == "verify" for x in b["burners"])]
+    assert checking and all(b["step"] == "verify" and b["drive"] == "D:" for b in checking)
+    c.dismiss()
 
 
 def test_cancelling_a_burn_goes_back_to_editing(tmp_path):

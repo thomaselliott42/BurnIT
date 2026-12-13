@@ -10,6 +10,7 @@ maker's discs."""
 
 from __future__ import annotations
 
+import logging
 import threading
 from pathlib import Path
 
@@ -19,6 +20,8 @@ STEPS = ("max", "24", "16", "8")  # fastest first
 WHY = ("worked", "failed", "chosen")
 KEEP_DRIVES = 20
 KEEP_MAKERS = 20
+
+log = logging.getLogger(__name__)
 
 
 def _clean(record) -> dict | None:
@@ -107,7 +110,10 @@ class DriveSpeeds:
             while len(self._drives) > KEEP_DRIVES:
                 self._drives.pop(next(iter(self._drives)))
             if self._path:
-                write_json(self._path, {"drives": self._drives})
+                try:
+                    write_json(self._path, {"drives": self._drives})
+                except OSError:  # kept for now all the same; the burn mustn't stop over it
+                    log.exception("couldn't save the drive speeds")
 
 
 def _blank() -> dict:
