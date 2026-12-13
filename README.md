@@ -59,3 +59,9 @@
   disc you're making on the Burn screen stays as it was, and images aren't added to the library.
   BurnIT only reads back music CDs, so an image is checked only on a Mac, where `drutil` checks
   as it burns.
+- **The disc plays like a CD player.** On the Burn screen, a song's play button plays the disc
+  from that song, and on through the songs after it, and the list shows which one is playing
+  (press it again to pause). Clicking the disc plays the song where you clicked. Holding the disc
+  and dragging it scratches back and forth from wherever the music is, not from where your hand
+  landed, so grabbing it by the middle scratches the music too rather than making the empty spin
+  sound. A song that won't fit on the disc still plays on its own.

@@ -93,7 +93,7 @@
     // which sits in a container query, is redrawn: removing a track jumped the page up.
     // Put it back before anything is drawn.
     if (keepY !== null && window.scrollY !== keepY) { window.scrollTo(0, keepY); }
-    B.discMusic.update(discSongs(name), state.settings.disc_music && !ui.playing && !reduceMotion());
+    B.discMusic.update(discSongs(name), state.settings.disc_music && !reduceMotion(), !!ui.playing);
     if (fresh) {
       // Only after the switches and fields are filled in, so nothing animates into place.
       window.scrollTo(0, 0);
@@ -282,17 +282,65 @@
   /* While a track plays, its little progress bar keeps up. Nothing runs when nothing plays. */
   var ticking = false;
   function tick() {
-    if (!ui.playing) { ticking = false; return; }
-    var bar = root.querySelector('[data-play-bar]'), pos = B.listen.position();
+    if (!ui.playing && !ui.discKey) { ticking = false; return; }
+    var bar = root.querySelector('[data-play-bar]'), pos = ui.playing ? B.listen.position() : null;
+    if (!ui.playing && state) {  // the disc's own music: how far into its song
+      var now = B.discMusic.position(), t = now && state.disc.tracks.filter(function (x) { return x.key === now.key; })[0];
+      pos = t ? { at: now.at, of: Number(t.duration) || 0 } : null;
+    }
     if (bar && pos && pos.of) { bar.style.width = Math.min(100, 100 * pos.at / pos.of).toFixed(1) + '%'; }
     requestAnimationFrame(tick);
   }
+  function ticker() { if ((ui.playing || ui.discKey) && !ticking) { ticking = true; requestAnimationFrame(tick); } }
 
   B.listen.onchange(function (id) {
     ui.playing = id;
     render();
-    if (id && !ticking) { ticking = true; requestAnimationFrame(tick); }
+    ticker();
   });
+  // The track list shows which of the disc's songs its music is playing, and can pause it.
+  B.discMusic.onchange(function (key) {
+    ui.discKey = key;
+    render();
+    ticker();
+  });
+
+  /* What's playing now, {key, at}: a single song (B.listen), or the disc's own music. */
+  function nowPlaying() {
+    if (ui.playing) {
+      var t = trackById(ui.playing), p = B.listen.position();
+      return t && p ? { key: t.key, at: p.at } : null;
+    }
+    return B.discMusic.position();
+  }
+
+  /* Play one of the Burn screen's songs. One that's on the disc plays from the disc, like a CD
+     player: from the start of that song, on through the ones after it. The browser preview has
+     no songs to stream, and one that won't fit isn't on the disc: those play on their own. */
+  function playFrom(t) {
+    B.listen.stop();
+    if (B.audio.hasServer() && discSongs('burn').some(function (x) { return x.key === t.key; })) {
+      B.discMusic.jump(t.key, 0);
+      return;
+    }
+    B.listen.toggle(t.id, t.key, t.title, t.duration);
+  }
+
+  /* The Burn screen's disc: the songs on it, in order, with where each starts and ends. */
+  function songsOnDisc() {
+    return state.disc.tracks.filter(function (x) { return x.fits && x.start !== null && x.key; });
+  }
+
+  /* A click on the Burn screen's disc plays the song where it was clicked, from its start. */
+  B.spin.click = function (el, dist) {
+    if (!state || el.getAttribute('data-spin') !== 'capacity' || screenName() !== 'burn') { return; }
+    var r = dist * 100;
+    if (r < B.disc.INNER) { return; }  // the clear middle: no song there
+    var t = B.disc.timeAt(r, state.capacity.capacity), onDisc = songsOnDisc();
+    var found = onDisc.filter(function (x) { return x.start <= t && t < x.end; })[0] ||
+      onDisc.filter(function (x) { return x.end <= t && t < x.end + 2; })[0];  // the gap after a song: that song
+    if (found && B.screens.helpers.audible(state, found)) { playFrom(found); }
+  };
 
   /* ---------- where the music is on each disc, for scratching ---------- */
   function onTrackAt(tracks, t, gap) {
@@ -316,16 +364,20 @@
 
   B.spin.source = function (el, dist) {
     if (!state) { return null; }
+    // Pressed in the clear middle, the music is where it would be at the very start (the
+    // grooves start there). A disc with no music makes the spin sound wherever it's held.
     var kind = el.getAttribute('data-spin'), r = dist * 100, hit = null;
-    if (r < B.disc.INNER) { return null; }  // the clear middle: no music there, just the spin sound
     if (kind === 'capacity') {
       // Only songs that will be on the CD: one that runs past the edge is drawn there, but won't be burned.
-      var t = B.disc.timeAt(r, state.capacity.capacity);
-      var onDisc = state.disc.tracks.filter(function (x) { return x.fits && x.start !== null && x.key; });
+      var onDisc = songsOnDisc();
       if (!onDisc.length) { return null; }
-      // The needle runs on through every song on the disc (see audio.js), so turning it goes
-      // from one to the next: pressed past the last one, it starts at that one's end.
-      var last = onDisc[onDisc.length - 1];
+      // Held, the disc scratches from wherever its music is now, not from where the hand landed
+      // (a click plays the song there instead: see B.spin.click). Before anything has played,
+      // from the start. The needle runs on through every song on the disc (see audio.js), so
+      // turning it goes from one to the next.
+      var last = onDisc[onDisc.length - 1], now = nowPlaying();
+      var playing = now && onDisc.filter(function (x) { return x.key === now.key; })[0];
+      var t = playing ? playing.start + Math.max(0, Math.min(now.at, Number(playing.duration) || 0)) : onDisc[0].start;
       t = Math.max(onDisc[0].start, Math.min(t, last.start + (Number(last.duration) || 0)));
       var line = { t: t, tracks: onDisc.map(function (x) {
         return { key: x.key, id: x.id, title: x.title || '', start: x.start, end: x.end, length: Number(x.duration) || 0,
@@ -429,6 +481,7 @@
   }
 
   function trackById(id) { return state.disc.tracks.filter(function (t) { return t.id === id; })[0]; }
+  B.snapshot = function () { return state; };  // for the tests: what the page is showing
 
   /* Renaming in place: a track on the Burn screen, or a disc in the library. */
   var RENAMES = {
@@ -480,7 +533,10 @@
     },
     play: function (el) {
       var t = trackById(el.getAttribute('data-id'));
-      if (t) { B.listen.toggle(t.id, t.key, t.title, t.duration); }
+      if (!t) { return; }
+      if (ui.playing === t.id) { B.listen.stop(); return; }  // playing it: pause
+      if (ui.discKey && ui.discKey === t.key) { B.discMusic.pause(); return; }
+      playFrom(t);
     },
     chooseFiles: function () {
       return send('choose_files').then(function (r) { if (r.ok && r.added) { B.sound.play('pop'); } });

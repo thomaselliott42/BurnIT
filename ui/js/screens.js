@@ -220,7 +220,8 @@
     var title = t.title || t.url;
     var from = t.source === 'disc' ? 'From the CD' : (t.source === 'file' ? fileName(t, st) : t.url);
     var sub = error ? t.error : (t.status === 'resolving' ? (t.source === 'file' ? fileName(t, st) : 'Reading the link…') : (t.artist || from));
-    var playing = ui.playing === t.id;
+    // Playing on its own, or the disc's music is on this song (see app.js: playFrom).
+    var playing = ui.playing === t.id || (!!ui.discKey && ui.discKey === t.key && !!t.fits);
     var canPlay = audible(st, t);
     var badgeStyle = 'background:' + (error ? '#FFE4E6;color:#B4232F' : B.color(t.color) + (t.status === 'ready' ? '' : ';opacity:.6'));
     var bar = (t.status === 'downloading' || t.status === 'ripping')
@@ -271,7 +272,7 @@
               '<span class="chip big" data-bind="left"></span></div>' +
             '<div data-region="overMsg"></div>' +
             '<p class="muted small">A CD is written from the centre out, so each ring is one track. Outer rings look thinner because every lap out there holds more music. Faint rings aren’t downloaded yet.</p>' +
-            '<p class="muted small tip" data-needle aria-live="off">' + I.disc + 'Press and drag the disc to scratch through the music. Spin it fast to skip through the tracks.</p>' +
+            '<p class="muted small tip" data-needle aria-live="off">' + I.disc + 'Click the disc to play the song there. Hold and drag it to scratch back and forth through what’s playing, or spin it fast to skip ahead.</p>' +
           '</section>' +
           '<section class="card grow" aria-labelledby="urls-h">' +
             '<div class="section-head"><h2 id="urls-h">Music URLs</h2><span class="muted small" data-bind="summary"></span></div>' +

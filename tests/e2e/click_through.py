@@ -202,14 +202,51 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     page.wait_for_function("() => !document.body.innerText.match(/Downloading|Queued|Reading/)", timeout=60000)
     expect(page.locator(".track b").count() == 0, "titles and names are shown as text, not HTML")
 
-    # Listen to a downloaded song, then stop it
-    page.locator("button.badge.play").first.click()
+    # Listen to a downloaded song, then stop it (the disc may be playing one of its songs already)
+    page.locator("button.badge.play:not(.on)").first.click()
     time.sleep(0.5)
     expect(page.locator("button.badge.play.on").count() == 1, "a ready track can be played")
     shot("04-burn-listening")
     page.locator("button.badge.play.on").first.click()
     time.sleep(0.2)
     expect(page.locator("button.badge.play.on").count() == 0, "clicking again stops it")
+
+    # Click the disc on a song's ring: that song plays. Hold it anywhere: it scratches from there
+    def on_disc(index: int, where: float = 0.5) -> dict:
+        return page.evaluate("""([index, where]) => {
+            const st = BurnIT.snapshot(), el = document.querySelector('[data-spin=capacity]');
+            const songs = st.disc.tracks.filter(t => t.fits && t.start !== null && t.key && t.status === 'ready');
+            const t = songs[index], b = el.getBoundingClientRect();
+            const r = BurnIT.disc.radius(t.start + (t.end - t.start) * where, st.capacity.capacity) / 100 * el.offsetWidth / 2;
+            return {x: b.left + b.width / 2 + r, y: b.top + b.height / 2, title: t.title};
+        }""", [index, where])
+
+    def playing_title() -> str:
+        row = page.locator(".track", has=page.locator("button.badge.play.on"))
+        return row.locator(".title").inner_text() if row.count() == 1 else ""
+
+    third = on_disc(2)
+    page.mouse.click(third["x"], third["y"])
+    page.wait_for_function("() => document.querySelectorAll('button.badge.play.on').length === 1", timeout=5000)
+    expect(playing_title() == third["title"], f"clicking the disc plays the song there ({playing_title()!r})")
+    first = on_disc(0)
+    page.mouse.move(first["x"], first["y"])
+    page.mouse.down()
+    time.sleep(0.6)  # held, not clicked
+    tip = page.locator("[data-needle]").inner_text()
+    expect(third["title"] in tip and "Track 3 of" in tip, f"holding the disc scratches from what's playing ({tip})")
+    page.mouse.up()
+    time.sleep(0.3)
+    expect(playing_title() == third["title"], "letting go plays on from there")
+    box = page.locator("[data-spin=capacity]").bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()  # by its very centre
+    time.sleep(0.6)
+    tip = page.locator("[data-needle]").inner_text()
+    expect(third["title"] in tip, f"holding the disc by its centre scratches the music too ({tip})")
+    page.mouse.up()
+    page.locator("button.badge.play.on").first.click()
+    time.sleep(0.2)
 
     # Rename a track
     page.locator(".track [data-action=rename]").first.click()
