@@ -876,7 +876,9 @@ class Controller:
             if self._phase != BURN_FAILED or not run or not run.get("choosing"):
                 return refuse("There’s no copy to skip.")
             run["choice"] = "skip"
-            if run["copy"] < run["copies"]:
+            following = run["copy"] + max(1, run.get("round") or 1)  # the copy after the ones left out
+            if following <= run["copies"]:
+                run["copy"] = following  # so the window asks for that one
                 self._ask_for_next_disc()
             self._chosen.set()
         self._changed()

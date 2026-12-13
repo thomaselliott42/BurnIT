@@ -619,6 +619,20 @@ def test_a_failed_copy_can_be_tried_again_or_skipped(tmp_path):
     assert len(burns) == 4
 
 
+def test_skipping_a_failed_copy_asks_for_the_next_one(tmp_path):
+    c, _, _ = make(tmp_path, auto_start=False, verify=False)
+    scripted_burns(c, ["fail"])
+    c.set_copies(2)
+    burn_two(c)
+    wait_for(c, lambda s: s["phase"] == "burn_failed")
+    assert c.skip_copy()["ok"]
+    snap = c.snapshot()  # at once, not when the burn's thread gets round to it
+    assert snap["phase"] == "no_disc" and (snap["run"]["copy"], snap["run"]["burned"]) == (2, 0)
+    c.continue_burn()
+    snap = wait_for(c, done)
+    assert (snap["done"]["copies"], snap["done"]["wanted"], snap["done"]["skipped"]) == (1, 2, 1)
+
+
 def test_stopping_after_a_failed_copy_or_leaving_the_disc_screen(tmp_path):
     c, _, lib = make(tmp_path, auto_start=False)
     scripted_burns(c, ["fail"])

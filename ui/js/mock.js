@@ -88,8 +88,22 @@
         else if (n.indexOf('.') < 0) { music.push(n + '/01 - ' + n + ' One.mp3', n + '/02 - ' + n + ' Two.mp3'); }  // a folder
         else { skipped.push(n); }
       });
-      music = music.slice(0, 300);
+      // As if each sheet played from the file of its own name beside it (album.cue, album.wav): that one stays out.
+      var inside = images.map(function (n) { return n.replace(/\.cue$/i, '').toLowerCase(); });
+      music = music.filter(function (n) { return inside.indexOf(n.replace(/\.[^./]+$/, '').toLowerCase()) < 0; }).slice(0, 300);
       var added = [], already = 0, fresh = !s.disc.tracks.length;
+      music.forEach(function (name) {
+        var key = 'f-' + (hash(name) % 1000000);
+        if (s.disc.tracks.some(function (t) { return t.key === key; })) { already += 1; return; }
+        var t = makeTrack('');
+        var base = name.split('/').pop();
+        t.source = 'file'; t.key = key; t.path = '/Users/you/Music/' + name;
+        t.title = (base.replace(/\.[^.]+$/, '').replace(/_/g, ' ').replace(/^(?:\d{1,3}\s*[-.)]\s*|0\d\s+)/, '')
+          .split(/\s+/).filter(Boolean).join(' ') || base).slice(0, 120);
+        knownFiles[t.path] = true;
+        s.disc.tracks.push(t);
+        added.push(t.id);
+      });
       images.forEach(function (name) {  // as if each one held these three songs
         ['Opening', 'In Between', 'Closing Time'].forEach(function (title, n) {
           var key = 'f-' + (hash(name) % 1000000) + 't0' + (n + 1);
@@ -105,18 +119,6 @@
       if (fresh && images.length === 1 && added.length && s.disc.name === 'Untitled mix') {
         s.disc.name = images[0].split('/').pop().replace(/\.cue$/i, '').slice(0, 80);  // its TITLE, in Python
       }
-      music.forEach(function (name) {
-        var key = 'f-' + (hash(name) % 1000000);
-        if (s.disc.tracks.some(function (t) { return t.key === key; })) { already += 1; return; }
-        var t = makeTrack('');
-        var base = name.split('/').pop();
-        t.source = 'file'; t.key = key; t.path = '/Users/you/Music/' + name;
-        t.title = (base.replace(/\.[^.]+$/, '').replace(/_/g, ' ').replace(/^(?:\d{1,3}\s*[-.)]\s*|0\d\s+)/, '')
-          .split(/\s+/).filter(Boolean).join(' ') || base).slice(0, 120);
-        knownFiles[t.path] = true;
-        s.disc.tracks.push(t);
-        added.push(t.id);
-      });
       if (added.length) { emit(); readFiles(added); }
       var notes = [];
       if (skipped.length) { notes.push('Skipped ' + skipped.slice(0, 3).join(', ') + (skipped.length > 3 ? ' and ' + (skipped.length - 3) + ' more' : '') + ': only music files can go on a disc.'); }
@@ -173,7 +175,8 @@
       });
     }
 
-    function capacitySeconds(mode) { return mode === 'mp3' ? MP3_BYTES / BYTES_PER_SECOND : settings.disc_minutes * 60; }
+    function capacitySeconds(mode, holds) { return mode === 'mp3' ? mp3Bytes(holds) / BYTES_PER_SECOND : holds || settings.disc_minutes * 60; }
+    function mp3Bytes(holds) { return holds ? holds * 75 * 2048 : MP3_BYTES; }  // as data: 2048 bytes a sector
 
     /* What the blank disc in the burner picked holds, as drives() says (burning on every burner, the
        smallest blank disc among them; null if none is in). */
@@ -183,8 +186,8 @@
     }
 
     function summarize() {
-      var mode = s.disc.mode, holds = mode === 'audio' ? discSeconds() : null;
-      var cap = holds || capacitySeconds(mode), gap = mode === 'audio' ? GAP : 0;
+      var mode = s.disc.mode, holds = discSeconds();
+      var cap = capacitySeconds(mode, holds), gap = mode === 'audio' ? GAP : 0;
       var used = 0, count = 0, slots = {};
       s.disc.tracks.forEach(function (t) {
         if (t.status === 'error' || t.duration <= 0) { return; }
@@ -198,7 +201,7 @@
         slots: slots,
         summary: {
           mode: mode, capacity: cap, from_disc: !!holds, used: used, left: cap - used, over: used > cap + 1e-6 || tooMany, too_many: tooMany,
-          count: count, used_mb: used * BYTES_PER_SECOND / 1048576, capacity_mb: MP3_BYTES / 1048576,
+          count: count, used_mb: used * BYTES_PER_SECOND / 1048576, capacity_mb: mp3Bytes(holds) / 1048576,
           ready: s.disc.tracks.filter(function (t) { return t.status === 'ready'; }).length,
           waiting: s.disc.tracks.filter(busy).length,
           saved: s.disc.tracks.filter(function (t) { return t.status === 'saved'; }).length,
@@ -412,8 +415,10 @@
       }
       if (!s.image && lay.over && lay.from_disc) {  // the music won't fit the disc that went in: say so, as overfilling does
         if (!resume) { s.phase = 'idle'; }
-        notify('The blank disc in the drive holds ' + B.fmt(drive.capacity) + ', but these tracks need ' + B.fmt(lay.used) +
-               '. Remove a few, put in a longer disc, or switch to MP3 CD.', 'error');
+        notify(lay.mode === 'mp3'
+          ? 'The blank disc in the drive holds ' + megabytes(mp3Bytes(drive.capacity)) + ', but these tracks need ' + megabytes(lay.used_mb * 1048576) + '. Remove a few, or put in a bigger disc.'
+          : 'The blank disc in the drive holds ' + B.fmt(drive.capacity) + ', but these tracks need ' + B.fmt(lay.used) +
+            '. Remove a few, put in a longer disc, or switch to MP3 CD.', 'error');
         return 'too_small';
       }
       s.phase = 'burning';
