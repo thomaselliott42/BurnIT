@@ -1209,6 +1209,16 @@ def test_a_disc_saves_as_a_cue_and_bin_image(tmp_path):
     assert 4 * 75 <= len(data) // SECTOR - at[(2, "01")] <= 4.2 * 75  # and the second track to the end
     assert not c._exporting
 
+    # Another program's .bin with the name picked, which the save dialog didn't ask about, stays.
+    (out / "Game.bin").write_bytes(b"precious")
+    assert c.export_image(str(out / "Game.cue"))["message"] == \
+        "There’s already a file called “Game.bin” there. Pick another name."
+    assert (out / "Game.bin").read_bytes() == b"precious"
+    assert c.export_image(str(out / "Our mix.cue"))["ok"]  # its own: the dialog asked about replacing it
+    assert "already being saved" in c.export_image(str(out / "Again.cue"))["message"]  # one at a time
+    wait_for(c, lambda s: not c._saving_image, timeout=30)
+    assert sorted(p.name for p in out.iterdir()) == ["Game.bin", "Our mix.bin", "Our mix.cue"]  # no .part left
+
 
 def test_a_disc_image_is_for_audio_cds_with_tracks_ready(tmp_path):
     c, _, _ = make(tmp_path)
@@ -1380,6 +1390,7 @@ def test_the_done_screen_saves_its_cover_and_prints_a_case_insert(tmp_path, monk
     api._attach(Window())
     assert api.save_cover(cover) == {"ok": True}
     assert (tmp_path / "out" / "front.png").read_bytes() == png_bytes()  # .png added
+    assert "already a file called “front.png”" in api.save_cover(cover)["message"]  # which the dialog didn't ask about
     assert c.save_cover(str(tmp_path / "x.png"), "data:image/png;base64,R0lGODlh")["message"] == \
         "The cover didn’t come through. Try once more."
     assert not c.save_cover("relative.png", cover)["ok"]

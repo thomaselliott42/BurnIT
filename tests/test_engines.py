@@ -871,3 +871,15 @@ def test_picking_music_out_of_a_drop(tmp_path):
     import os
     os.utime(tmp_path / "one.WAV", ns=(1, 1))
     assert file_key(tmp_path / "one.WAV") != key  # a changed file is copied in again
+
+
+def test_the_demo_reads_a_burned_disc_image_as_a_data_disc(tmp_path):
+    from burnit.engines.demo import demo_engines
+    from burnit.settings import Settings
+
+    engines = demo_engines(Settings(tmp_path / "s.json"), FFMPEG, pace=0.01)
+    engines.burner.close_tray("D:")
+    engines.burner.burn("D:", [BurnItem("image", 60, tmp_path / "x.iso")], "iso", "16", False, False, "x.iso",
+                        lambda f: None, threading.Event())
+    with pytest.raises(EngineError, match="no music"):
+        engines.reader.read("D:")

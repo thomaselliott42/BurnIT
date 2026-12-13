@@ -171,7 +171,11 @@ def read_cue(cue: Path) -> CueSheet:
     title = performer = ""
     named: list[tuple[str, str]] = []  # (file name, type), as the sheet gives them
     tracks: list[CueTrack] = []
-    in_file: list[int] = []  # which of the named files each track is in
+    # Which of the named files each track's music is in: the one in effect at its INDEX 01. A sheet
+    # ripped as a file per track, with each gap on the end of the file before (EAC's "noncompliant"
+    # layout), names a track in one file and starts its music in the next.
+    in_file: list[int] = []
+    gap_in: list[int] = []  # ...and the file its INDEX 00 is in
     file_index = -1
     for line in text.splitlines():
         words = cue_words(line)
@@ -186,6 +190,7 @@ def read_cue(cue: Path) -> CueSheet:
                 raise ValueError(f"“{cue.name}” names a track before the file it’s in.")
             tracks.append(CueTrack(number=int(args[0]), kind=args[1].upper(), file_type=named[file_index][1]))
             in_file.append(file_index)
+            gap_in.append(file_index)
         elif command in ("TITLE", "PERFORMER") and args:
             value = " ".join(" ".join(args).split())[:120]
             target = tracks[-1] if tracks else None
@@ -205,20 +210,31 @@ def read_cue(cue: Path) -> CueSheet:
                 raise ValueError(f"“{cue.name}” has an index BurnIT can’t read: {line.strip()[:60]}") from None
             if number == 0:
                 tracks[-1].index0 = at
+                gap_in[-1] = file_index
             elif number == 1:
                 tracks[-1].index1 = at
+                in_file[-1] = file_index
+                tracks[-1].file_type = named[file_index][1]
     if not tracks:
         raise ValueError(f"There are no tracks in “{cue.name}”.")
     files = [find_beside(cue, name, len(named) == 1) for name, _kind in named]
-    for t, index in zip(tracks, in_file):
+    for t, index, gap in zip(tracks, in_file, gap_in):
         t.file = files[index]
         if t.index1 is None:
             raise ValueError(f"Track {t.number} in “{cue.name}” doesn’t say where it starts.")
+        if gap != index:
+            t.index0 = None  # its gap is on the end of the file before: that track runs to its end
     for t, after in zip(tracks, tracks[1:] + [None]):
-        if after is not None and after.file == t.file:
-            t.end = after.index0 if after.index0 is not None else after.index1
-            if t.file_type in RAW_TYPES and after.index0 is not None and not silent(t.file, after.index0, after.index1):
-                t.end = after.index1  # music in the gap (a live album, say): it stays, on the end of this track
+        if after is None or after.file != t.file:
+            continue
+        if after.index0 is None:
+            t.end = after.index1
+            continue
+        quiet = (silent(t.file, after.index0, after.index1) if t.file_type in RAW_TYPES
+                 else silent_wav(t.file, after.index0, after.index1))
+        # Music in the gap (a live album, say), or a gap that can't be checked without decoding
+        # it: it stays, on the end of this track, so nothing is lost.
+        t.end = after.index0 if quiet else after.index1
     return CueSheet(cue, title, performer, tracks)
 
 
@@ -232,6 +248,22 @@ def silent(path: Path, start: int, end: int) -> bool:
             return not any(f.read((end - start) * SECTOR))
     except OSError:
         return True
+
+
+def silent_wav(path: Path, start: int, end: int) -> bool | None:
+    """Whether a stretch of a plain (PCM) WAV file is all silence; None for any other kind of
+    file (FLAC, MP3...), which would have to be decoded to tell."""
+    if end <= start:
+        return True
+    try:
+        with wave.open(str(path), "rb") as w:
+            per_sector = w.getframerate() / SECTORS_PER_SECOND
+            w.setpos(min(w.getnframes(), int(start * per_sector)))
+            data = w.readframes(int((end - start) * per_sector))
+            quiet = 128 if w.getsampwidth() == 1 else 0  # 8-bit WAV is unsigned: silence is 128
+    except (wave.Error, OSError, EOFError):
+        return None
+    return all(b == quiet for b in data) if quiet else not any(data)
 
 
 def track_seconds(track: CueTrack, file_seconds: float | None = None) -> float:

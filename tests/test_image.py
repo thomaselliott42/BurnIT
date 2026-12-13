@@ -209,3 +209,42 @@ def test_data_tracks_are_kept_apart_and_windows_text_is_read(tmp_path):
     assert sheet.audio()[0].title == "Café"
     assert sheet.tracks[0].kind == "MODE1/2352"
     assert isinstance(sheet.tracks[0], CueTrack)
+
+
+def pcm_wav(path, *parts):
+    """A CD-quality WAV: (seconds, sample value) stretches, 0 being silence."""
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        for seconds, value in parts:
+            w.writeframes(value.to_bytes(2, "little", signed=True) * int(seconds * 44100 * 2))
+    return path
+
+
+def test_a_file_per_track_with_the_gaps_on_the_file_before_plays_each_song(tmp_path):
+    for n in (1, 2, 3):
+        (tmp_path / f"0{n}.flac").write_bytes(b"fLaC")
+    (tmp_path / "a.cue").write_text(
+        'FILE "01.flac" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n'
+        '  TRACK 02 AUDIO\n    INDEX 00 04:00:00\n'
+        'FILE "02.flac" WAVE\n    INDEX 01 00:00:00\n'
+        '  TRACK 03 AUDIO\n    INDEX 00 03:00:00\n'
+        'FILE "03.flac" WAVE\n    INDEX 01 00:00:00\n')  # how EAC rips "with gaps (noncompliant)"
+    sheet = read_cue(tmp_path / "a.cue")
+    assert [(t.file.name, t.index0, t.index1, t.end) for t in sheet.tracks] == [
+        ("01.flac", None, 0, None), ("02.flac", None, 0, None), ("03.flac", None, 0, None)]
+    assert [f.name for f in sheet.files()] == ["01.flac", "02.flac", "03.flac"]
+
+
+def test_a_gap_in_a_music_file_is_dropped_only_when_its_silent(tmp_path):
+    pcm_wav(tmp_path / "quiet.wav", (4, 900), (2, 0), (3, 900))
+    pcm_wav(tmp_path / "live.wav", (4, 900), (2, 300), (3, 900))
+    (tmp_path / "album.flac").write_bytes(b"fLaC")
+    for name in ("quiet.wav", "live.wav", "album.flac"):
+        (tmp_path / "a.cue").write_text(f'FILE "{name}" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n'
+                                        'TRACK 02 AUDIO\nINDEX 00 00:04:00\nINDEX 01 00:06:00\n')
+        one = read_cue(tmp_path / "a.cue").tracks[0]
+        # A silent gap goes (every CD gets its own); applause, or a gap in a FLAC that would have
+        # to be decoded to check, stays on the end of the track before.
+        assert one.end == {"quiet.wav": 300, "live.wav": 450, "album.flac": 450}[name], name

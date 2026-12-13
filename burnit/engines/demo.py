@@ -268,6 +268,8 @@ class DemoReader:
             raise EngineError("disc", "There’s no disc in the drive.")
         if media == "blank":
             raise EngineError("disc", "That disc is blank, so there’s nothing on it to edit.")
+        if self._burner.last_mode == "iso":  # a disc image went on last: a data disc
+            raise EngineError("disc", "There’s no music on this disc that BurnIT can read.")
         if self._burner.last_burn:
             return [DiscTrack(n, item.duration, f"Track {n}") for n, item in enumerate(self._burner.last_burn, 1)]
         return [DiscTrack(n, float(SAMPLES[i][2]), f"Track {n}") for n, i in enumerate((4, 7, 1, 12, 9), 1)]

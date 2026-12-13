@@ -264,6 +264,7 @@ class Controller:
         self._reading = False
         self._rip_lock = threading.Lock()
         self._exporting: list[set[str]] = []  # the audio each folder being saved is made from
+        self._saving_image = False  # a disc image is being saved: one at a time, as each takes a minute or two
         self._key_locks: dict[str, threading.Lock] = {}  # one download of each song at a time
         self._rip_tracks: dict[int, DiscTrack] = {}  # the CD being edited: track number -> what was read
         self._rip_drive = ""
@@ -1058,7 +1059,16 @@ class Controller:
             return refuse("That folder isn’t there any more.")
         # The .cue names the .bin in quotes, so the names stay plain (no quotes, colons or slashes).
         stem = file_name(path.stem if path.suffix.lower() in (".cue", ".bin") else path.name, 120)
-        self._background(self._run_image, tracks, name, path.parent / f"{stem}.cue")
+        cue, bin_path = path.parent / f"{stem}.cue", path.parent / f"{stem}.bin"
+        # The save dialog only asked about replacing the .cue: a .bin of that name that isn't
+        # its own (another program's image, say) isn't replaced without asking.
+        if bin_path.exists() and not cue.exists():
+            return refuse(f"There’s already a file called “{bin_path.name}” there. Pick another name.")
+        with self._lock:
+            if self._saving_image:
+                return refuse("A disc image is already being saved. Wait for it to finish first.")
+            self._saving_image = True
+        self._background(self._run_image, tracks, name, cue)
         self._notify("Saving the disc image. This takes a minute or two.")
         return ok()
 
@@ -1087,11 +1097,12 @@ class Controller:
         finally:
             with self._lock:
                 self._exporting.remove(keys)
+                self._saving_image = False
 
     def _save_image(self, tracks: list[Track], name: str, cue: Path) -> None:
         """One .bin of raw CD audio, the tracks 2 seconds apart, and the .cue that lists them."""
         bin_path = cue.with_suffix(".bin")
-        part = bin_path.with_name(bin_path.name + ".part")
+        part = bin_path.with_name(f"{bin_path.name}.{uuid.uuid4().hex[:8]}.part")
         layout: list[image.ImageTrack] = []
         try:
             # Each track is converted on its own first, outside BurnIT's work folder (which Clear cache empties).
@@ -1145,8 +1156,10 @@ class Controller:
         target = Path(chosen or "")
         if not chosen or not target.is_absolute():
             return refuse("Pick where to save the cover.")
-        if target.suffix.lower() != ".png":
+        if target.suffix.lower() != ".png":  # the save dialog asked about the name without it
             target = target.with_name(target.name + ".png")
+            if target.exists():
+                return refuse(f"There’s already a file called “{target.name}” there. Pick another name.")
         try:
             target.write_bytes(png)
         except OSError as e:
