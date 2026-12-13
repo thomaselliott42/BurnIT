@@ -54,6 +54,7 @@ class Drive:
     media: str               # blank | none | used
     rewritable: bool = False  # a CD-RW that could be wiped
     maker: str = ""          # who made the blank disc in it, where the system says (wodim -atip does)
+    capacity: float | None = None  # seconds of audio the blank disc in it holds, read from the disc
 
 
 @dataclass

@@ -159,8 +159,12 @@ def parse_isoinfo(text: str) -> dict[str, int]:
 
 
 def parse_atip(text: str) -> dict:
-    """The parts of `wodim -atip` BurnIT uses: whether the disc can be wiped, and who made it."""
+    """The parts of `wodim -atip` BurnIT uses: whether the disc can be wiped, who made it, and
+    how much it holds (where its lead-out starts, in sectors: 75 to a second)."""
     info: dict = {"erasable": bool(re.search(r"^\s*Is erasable", text, re.M | re.I))}
+    m = re.search(r"ATIP start of lead out:\s*(\d+)", text)
+    if m and int(m.group(1)) > 0:
+        info["seconds"] = int(m.group(1)) / 75
     m = re.search(r"^\s*Manufacturer:\s*(.+?)\s*$", text, re.M)
     if m and m.group(1).lower() not in ("unknown", "unknown manufacturer"):
         info["maker"] = m.group(1)[:60]
@@ -202,7 +206,8 @@ class LinuxBurner:
             info = self._disc_info(dev, media)
             found.append(Drive(id=dev, name=f"{drive_name(dev)} ({Path(dev).name})", media=media,
                                rewritable=media == "used" and info.get("erasable", False),
-                               maker=info.get("maker", "") if media == "blank" else ""))
+                               maker=info.get("maker", "") if media == "blank" else "",
+                               capacity=info.get("seconds") if media == "blank" else None))
         return found
 
     def _disc_info(self, dev: str, media: str) -> dict:

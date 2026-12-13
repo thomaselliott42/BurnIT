@@ -43,9 +43,10 @@ def parse_list(text: str) -> list[tuple[str, str]]:
 
 
 def parse_status(text: str) -> dict:
-    """`drutil status` -> {"media": blank|used|none|wrong, "rewritable": bool, "device": "/dev/disk4", "type": "CD-R"}"""
+    """`drutil status` -> {"media": blank|used|none|wrong, "rewritable": bool, "device": "/dev/disk4", "type": "CD-R",
+    "seconds": how much audio the free space holds (blocks, 75 to a second), or None}"""
     low = text.lower()
-    info = {"media": "none", "rewritable": False, "device": "", "type": ""}
+    info = {"media": "none", "rewritable": False, "device": "", "type": "", "seconds": None}
     if "no media" in low or "media is busy" in low:
         return info
     m = re.search(r"Type:\s*(\S+)", text)
@@ -59,6 +60,8 @@ def parse_status(text: str) -> dict:
     if not info["type"].upper().startswith("CD"):
         info["media"] = "wrong"  # a DVD or Blu-ray: can't be an audio CD
         return info
+    m = re.search(r"Space Free:.*?blocks:\s*(\d+)", text)
+    info["seconds"] = int(m.group(1)) / 75 if m and int(m.group(1)) > 0 else None
     info["rewritable"] = "erasable" in writability or info["type"].upper() == "CD-RW"
     info["media"] = "blank" if "blank" in writability else "used"
     return info
@@ -129,7 +132,8 @@ class MacBurner:
                 status = parse_status(run([drutil(), "-drive", index, "status"]).stdout)
             except Exception:
                 status = {"media": "none", "rewritable": False}
-            found.append(Drive(id=index, name=name, media=status["media"], rewritable=status["rewritable"]))
+            found.append(Drive(id=index, name=name, media=status["media"], rewritable=status["rewritable"],
+                               capacity=status.get("seconds") if status["media"] == "blank" else None))
         return found
 
     def status(self, drive_id: str) -> dict:

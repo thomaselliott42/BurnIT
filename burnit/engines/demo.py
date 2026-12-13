@@ -139,8 +139,12 @@ class DemoBurner:
         if self._settings.get("demo_no_disc") and not inserted:
             media = "none"
         # Blank discs say who made them, as wodim -atip does on Linux, so speeds are kept per maker.
+        # A blank disc says how much it holds, as a real one does: an 80-minute CD-R holds a
+        # couple of seconds less than 80 minutes. The demo can pretend it's an 8 cm mini (21 minutes).
+        blank = media == "blank"
+        holds = (21 * 60 if self._settings.get("demo_mini_disc") else 359847 / 75) if blank else None
         return [Drive(id="D:", name="DVD-RW drive (pretend)", media=media, rewritable=False,
-                      maker="Pretend Media" if media == "blank" else "")]
+                      maker="Pretend Media" if blank else "", capacity=holds)]
 
     def media(self) -> str:
         return self.drives()[0].media

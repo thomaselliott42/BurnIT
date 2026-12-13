@@ -25,7 +25,7 @@
     var settings = {
       default_mode: 'audio', disc_minutes: 80, burn_speed: '16', level_volume: true, verify: true, eject: true,
       auto_start: true, auto_update: true, keep_audio: true, sounds: true, burn_preview: true, spin_sound: true, disc_music: true, animations: true,
-      accent: '#2D4BFF', setup_done: false, demo_no_disc: false, demo_fail_burn: false, demo_fail_check: false
+      accent: '#2D4BFF', setup_done: false, demo_no_disc: false, demo_fail_burn: false, demo_fail_check: false, demo_mini_disc: false
     };
     var listeners = [];
     var ids = 1, colorSeq = 0, noticeIds = 1;
@@ -154,8 +154,12 @@
 
     function capacitySeconds(mode) { return mode === 'mp3' ? MP3_BYTES / BYTES_PER_SECOND : settings.disc_minutes * 60; }
 
+    /* What the blank disc in the drive holds, as drives() says (null if none is in). */
+    function discSeconds() { var d = drives()[0]; return d.media === 'blank' ? d.capacity : null; }
+
     function summarize() {
-      var mode = s.disc.mode, cap = capacitySeconds(mode), gap = mode === 'audio' ? GAP : 0;
+      var mode = s.disc.mode, holds = mode === 'audio' ? discSeconds() : null;
+      var cap = holds || capacitySeconds(mode), gap = mode === 'audio' ? GAP : 0;
       var used = 0, count = 0, slots = {};
       s.disc.tracks.forEach(function (t) {
         if (t.status === 'error' || t.duration <= 0) { return; }
@@ -168,7 +172,7 @@
       return {
         slots: slots,
         summary: {
-          mode: mode, capacity: cap, used: used, left: cap - used, over: used > cap + 1e-6 || tooMany, too_many: tooMany,
+          mode: mode, capacity: cap, from_disc: !!holds, used: used, left: cap - used, over: used > cap + 1e-6 || tooMany, too_many: tooMany,
           count: count, used_mb: used * BYTES_PER_SECOND / 1048576, capacity_mb: MP3_BYTES / 1048576,
           ready: s.disc.tracks.filter(function (t) { return t.status === 'ready'; }).length,
           waiting: s.disc.tracks.filter(busy).length,
@@ -182,7 +186,9 @@
       var media = s.media;
       if (settings.demo_no_disc && !s.inserted) { media = 'none'; }
       var maker = media === 'blank' ? 'Pretend Media' : '';
-      return [{ id: 'D:', name: 'DVD-RW drive (pretend)', media: media, rewritable: false, maker: maker, speed: advice(maker) }];
+      // A blank disc says how much it holds: an 80-minute CD-R a little under 80 minutes, or a mini 21.
+      var holds = media === 'blank' ? (settings.demo_mini_disc ? 21 * 60 : 359847 / 75) : null;
+      return [{ id: 'D:', name: 'DVD-RW drive (pretend)', media: media, rewritable: false, maker: maker, capacity: holds, speed: advice(maker) }];
     }
 
     /* The speed that suits the drive, as speeds.py keeps it (here, for this visit only). */
@@ -350,6 +356,13 @@
       var drive = drives()[0];
       if (drive.media !== 'blank') { s.phase = 'no_disc'; return 'no_disc'; }
       var resume = s.run && s.run.waiting;  // the next copy's blank disc
+      var lay = summarize().summary;
+      if (lay.over && lay.from_disc) {  // the music won't fit the disc that went in: say so, as overfilling does
+        if (!resume) { s.phase = 'idle'; }
+        notify('The blank disc in the drive holds ' + B.fmt(drive.capacity) + ', but these tracks need ' + B.fmt(lay.used) +
+               '. Remove a few, put in a longer disc, or switch to MP3 CD.', 'error');
+        return 'too_small';
+      }
       s.phase = 'burning';
       s.burnMaker = drive.maker;
       s.burn = { step: resume ? 'burn' : 'download', drive: drive.id, speed: drive.speed.speed, written: 0, total: resume ? s.run.total : 0,

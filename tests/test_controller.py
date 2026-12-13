@@ -615,6 +615,49 @@ def test_the_done_screen_can_burn_more(tmp_path):
     assert snap["done"]["copies"] == 2 and len(lib.summaries()) == 2
 
 
+def test_the_capacity_comes_from_the_blank_disc_in_the_drive(tmp_path):
+    c, settings, _ = make(tmp_path, blank=False)
+    assert c.snapshot()["capacity"]["capacity"] == 80 * 60  # a music CD is in: the setting it is
+    c._engines.burner.close_tray("D:")  # a blank one goes in
+    c._refresh_drives()
+    cap = c.snapshot()["capacity"]
+    assert cap["capacity"] == 359847 / 75 and cap["from_disc"]  # a real 80-minute disc: 79:57.96
+    settings.set("disc_minutes", 74)
+    assert c.snapshot()["capacity"]["capacity"] == 359847 / 75  # what the disc says wins
+
+
+def test_music_too_long_for_the_disc_that_goes_in_is_stopped_before_burning(tmp_path):
+    c, settings, lib = make(tmp_path, blank=False, auto_start=False)
+    for code in ("one", "two", "three", "four", "five", "six"):
+        c.add_link(YT + code)
+    wait_for(c, all_ready)
+    assert c.snapshot()["capacity"]["used"] > 21 * 60
+    assert c.start_burn()["step"] == "no_disc"
+    settings.set("demo_mini_disc", True)  # an 8 cm mini CD-R goes in: 21 minutes
+    assert c.continue_burn()["step"] == "too_small"
+    snap = c.snapshot()
+    assert snap["phase"] == "idle" and snap["notice"]["tone"] == "error"
+    assert snap["notice"]["text"].startswith("The blank disc in the drive holds 21:00, but these tracks need ")
+    assert snap["capacity"]["over"] and snap["capacity"]["from_disc"]
+    assert not c.start_burn()["ok"]  # too long, as with a disc that's overfilled
+    assert lib.is_empty()
+
+
+def test_a_copy_waits_for_a_disc_big_enough(tmp_path):
+    c, settings, _ = make(tmp_path, auto_start=False)
+    c.set_copies(2)
+    burn_two(c)
+    wait_for(c, waiting_for_copy(2))
+    settings.set("demo_mini_disc", True)  # the next blank disc is an 8 cm mini, too small for these
+    c._disc.tracks[0].duration = 30 * 60
+    assert c.continue_burn()["step"] == "too_small"
+    snap = c.snapshot()
+    assert snap["phase"] == "no_disc" and snap["run"]["waiting"] and "holds 21:00" in snap["notice"]["text"]
+    settings.set("demo_mini_disc", False)
+    assert c.continue_burn()["step"] == "burning"
+    assert wait_for(c, done)["done"]["copies"] == 2
+
+
 def test_cancelling_a_burn_goes_back_to_editing(tmp_path):
     c, _, lib = make(tmp_path)
     c.add_link(YT + "one")

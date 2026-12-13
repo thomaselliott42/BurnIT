@@ -426,9 +426,11 @@ Manufacturer: Taiyo Yuden Company Limited
 
 
 def test_reading_who_made_a_blank_disc():
-    assert linux.parse_atip(ATIP_BLANK) == {"erasable": False, "maker": "Taiyo Yuden Company Limited"}
+    assert linux.parse_atip(ATIP_BLANK) == {"erasable": False, "maker": "Taiyo Yuden Company Limited",
+                                            "seconds": 359847 / 75}  # 79:57.96, a little under 80 minutes
     rw = ATIP_BLANK.replace("Is not erasable", "Is erasable").replace("Taiyo Yuden Company Limited", "Unknown")
-    assert linux.parse_atip(rw) == {"erasable": True}
+    rw = rw.replace("359847 (79:59/72)", "449849 (99:59/74)")  # a 100-minute disc
+    assert linux.parse_atip(rw) == {"erasable": True, "seconds": 449849 / 75}
     assert linux.parse_atip("wodim: No disk / Wrong disk!") == {"erasable": False}
 
 
@@ -449,6 +451,7 @@ def test_linux_asks_wodim_about_each_disc_once(tmp_path, monkeypatch):
     for _ in range(3):
         drive = burner.drives()[0]
     assert drive.maker == "Taiyo Yuden Company Limited" and drive.name == "HL-DT-ST DVDRAM (sr0)"
+    assert drive.capacity == 359847 / 75
     assert calls.read_text().count("atip") == 1  # it spins the disc up, so once per disc
     state["media"] = "none"
     assert burner.drives()[0].maker == ""
@@ -477,7 +480,7 @@ STATUS_RW = STATUS_BLANK.replace("CD-R ", "CD-RW").replace("appendable, blank, o
 def test_drutil_listing_and_status():
     assert macos.parse_list(DRUTIL_LIST) == [("1", "HL-DT-ST DVDRW GX40N")]
     assert macos.parse_status(STATUS_BLANK) == {"media": "blank", "rewritable": False, "device": "/dev/disk4",
-                                                "type": "CD-R"}
+                                                "type": "CD-R", "seconds": 359847 / 75}
     used = macos.parse_status(STATUS_RW)
     assert used["media"] == "used" and used["rewritable"]
     assert macos.parse_status(" Vendor Product\n No Media Inserted\n")["media"] == "none"
@@ -668,6 +671,21 @@ def test_a_mac_checks_while_it_burns_so_the_reader_doesnt():
 
 
 # ---------------------------------------------------------------------- Windows reading (the parts that aren't COM)
+
+def test_windows_reads_how_much_a_blank_disc_holds(monkeypatch):
+    class Format:
+        CurrentPhysicalMediaType = win.CDR
+        MediaHeuristicallyBlank = True
+        FreeSectorsOnMedia = 404850  # a 90-minute CD-R
+
+        def IsRecorderSupported(self, rec):
+            return True
+
+    monkeypatch.setattr(win, "dispatch", lambda name: Format())
+    assert win.media_of(object()) == ("blank", False, 5398.0)
+    Format.MediaHeuristicallyBlank = False
+    assert win.media_of(object()) == ("used", False, None)
+
 
 def test_windows_table_of_contents():
     toc = win.CDROM_TOC()

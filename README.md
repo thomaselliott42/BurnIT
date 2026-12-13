@@ -25,3 +25,8 @@
   with *Start as soon as a disc goes in* on, it carries straight on. The Burning screen says
   which copy it's on. If a copy fails, you choose whether to try it again, skip it or stop, and
   cancelling stops the copies that haven't started. The computer stays awake for the whole run.
+- **The blank disc's real size.** Once a blank disc is in the drive, BurnIT reads how much it
+  holds (from `wodim -atip` on Linux, `drutil status` on macOS and IMAPI2 on Windows), so 90-
+  and 99-minute discs show their real size. The 74/80-minute setting is only used until then.
+  If the music won't fit on the disc that went in, BurnIT says so before burning, as it does
+  when the disc is overfilled.

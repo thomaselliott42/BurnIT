@@ -72,24 +72,32 @@ def find_recorder(drive_id: str):
     raise EngineError("burn", f"The burner {drive_id} isn’t connected any more.")
 
 
-def media_of(rec) -> tuple[str, bool]:
+def media_of(rec) -> tuple[str, bool, float | None]:
+    """(blank | used | none | wrong, whether it's a CD-RW, how many seconds of audio a blank one holds)."""
     fmt = dispatch("IMAPI2.MsftDiscFormat2Data")
     try:
         if not fmt.IsRecorderSupported(rec):
-            return "none", False
+            return "none", False, None
         fmt.Recorder = rec
         kind = fmt.CurrentPhysicalMediaType
     except Exception:  # no disc, a disc still spinning up, or one IMAPI2 can't use
-        return "none", False
+        return "none", False, None
     if kind == CDROM:
-        return "used", False  # a pressed CD from a shop: one to read with Edit a disc, never to burn
+        return "used", False, None  # a pressed CD from a shop: one to read with Edit a disc, never to burn
     if kind not in (CDR, CDRW):
-        return ("wrong", False) if kind else ("none", False)
+        return ("wrong", False, None) if kind else ("none", False, None)
     try:
         blank = bool(fmt.MediaHeuristicallyBlank)
     except Exception:
         blank = False
-    return ("blank" if blank else "used"), kind == CDRW
+    seconds = None
+    if blank:
+        try:
+            free = int(fmt.FreeSectorsOnMedia)  # 75 sectors are a second of audio
+            seconds = free / 75 if free > 0 else None
+        except Exception:
+            seconds = None
+    return ("blank" if blank else "used"), kind == CDRW, seconds
 
 
 # What IMAPI2 says it's doing (IMAPI_FORMAT2_TAO_WRITE_ACTION, IMAPI_FORMAT2_DATA_WRITE_ACTION).
@@ -207,9 +215,9 @@ class WindowsBurner:
             with com():
                 found = []
                 for letter, rec in recorders():
-                    media, rewritable = media_of(rec)
+                    media, rewritable, seconds = media_of(rec)
                     name = f"{letter} {str(rec.VendorId).strip()} {str(rec.ProductId).strip()}".strip()
-                    found.append(Drive(id=letter, name=name, media=media, rewritable=rewritable))
+                    found.append(Drive(id=letter, name=name, media=media, rewritable=rewritable, capacity=seconds))
                 return found
         except Exception:
             return []

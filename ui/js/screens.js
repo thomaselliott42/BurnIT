@@ -68,10 +68,12 @@
     var by = audio ? fmt(c.used - c.capacity) : B.mb(c.used_mb - c.capacity_mb);
     return {
       used: audio ? fmt(c.used) : B.mb(c.used_mb),
-      cap: audio ? 'of ' + fmt(c.capacity) + ' on an audio CD' : 'of ' + B.mb(c.capacity_mb) + ' on an MP3 CD',
+      cap: audio ? 'of ' + fmt(c.capacity) + (c.from_disc ? ' on the blank disc in the drive' : ' on an audio CD') : 'of ' + B.mb(c.capacity_mb) + ' on an MP3 CD',
       left: c.over ? (c.too_many ? 'Over 99 tracks' : 'Over by ' + by) : (audio ? fmt(c.left) + ' left' : B.mb(c.capacity_mb - c.used_mb) + ' left'),
       tone: c.over ? 'bad' : 'info',
-      overMsg: c.too_many ? 'Audio CDs hold 99 tracks at most. Remove a few, or switch to MP3 CD.' : 'Too long by ' + by + '. Remove a track or switch to MP3 CD.',
+      overMsg: c.too_many ? 'Audio CDs hold 99 tracks at most. Remove a few, or switch to MP3 CD.'
+        : c.from_disc ? 'Too long by ' + by + ' for the blank disc in the drive. Remove a track, put in a longer disc, or switch to MP3 CD.'
+        : 'Too long by ' + by + '. Remove a track or switch to MP3 CD.',
       summary: B.plural(c.count, 'track') + ' · ' + (audio ? fmt(c.used) + ' with 2 s gaps' : B.mb(c.used_mb) + ' at 320 kbps')
     };
   }
@@ -90,6 +92,12 @@
   function audible(st, t) { return t.status === 'ready' && (t.has_audio || !st.media); }
 
   function drive(st) { return st.drives[0] || null; }
+
+  /* Minutes on an audio CD: what the blank disc in the drive holds, or before one is in, the setting. */
+  function discMinutes(st) {
+    var d = drive(st);
+    return d && d.media === 'blank' && d.capacity ? Math.round(d.capacity / 60) : st.settings.disc_minutes;
+  }
 
   /* ------------------------------------------------------------------ Library */
 
@@ -145,7 +153,7 @@
       driveChip: function (st) {
         var d = drive(st);
         if (!d) { return { text: 'No CD burner found' }; }
-        if (d.media === 'blank') { return { text: 'Blank CD-R ready · ' + st.settings.disc_minutes + ' min' }; }
+        if (d.media === 'blank') { return { text: 'Blank CD-R ready · ' + discMinutes(st) + ' min' }; }
         if (d.media === 'used') { return { text: 'There’s a CD in drive ' + d.id }; }
         if (d.media === 'wrong') { return { text: 'The disc in ' + d.id + ' isn’t a CD' }; }
         return { text: 'No disc in drive ' + d.id };
@@ -253,7 +261,7 @@
     binds: {
       pageTitle: function (st) { return { text: st.disc.origin ? 'Edit disc' : 'Burn new CD' }; },
       pasteKey: function (st) { return { text: st.platform === 'darwin' ? '⌘V' : 'Ctrl+V' }; },
-      modeAudio: function (st) { return { text: 'Audio CD · ' + st.settings.disc_minutes + ' min', attrs: { 'aria-pressed': String(st.disc.mode === 'audio') } }; },
+      modeAudio: function (st) { return { text: 'Audio CD · ' + discMinutes(st) + ' min', attrs: { 'aria-pressed': String(st.disc.mode === 'audio') } }; },
       modeMp3: function (st) { return { attrs: { 'aria-pressed': String(st.disc.mode === 'mp3') } }; },
       discName: function (st) { return { value: st.disc.name }; },
       capDisc: function (st) { return { toggle: { over: st.capacity.over } }; },
@@ -575,6 +583,7 @@
             switchRow('demo_no_disc', 'Pretend there’s no disc', 'The next burn asks for a blank CD-R first') +
             switchRow('demo_fail_burn', 'Make burns fail', 'Burns stop at 43%, to show the failure screen') +
             switchRow('demo_fail_check', 'Make checks fail', 'With “Check the disc” on, track 2 won’t read back') +
+            switchRow('demo_mini_disc', 'Blank discs are 8 cm minis', 'They hold 21 minutes, to show music that won’t fit the disc that goes in') +
           '</div></section>';
       return '<div class="page">' +
         '<div class="title-block"><button class="link-back" data-action="go" data-to="library">' + I.left + 'Library</button><h1>Settings</h1></div>' +
@@ -583,7 +592,8 @@
             '<div class="field"><span class="label" id="lbl-type">Default disc type</span><div class="seg sunk" role="group" aria-labelledby="lbl-type" style="align-self:flex-start">' +
               seg('default_mode', 'audio', 'Audio CD') + seg('default_mode', 'mp3', 'MP3 CD') + '</div></div>' +
             '<div class="field"><span class="label" id="lbl-len">Blank discs</span><div class="seg sunk" role="group" aria-labelledby="lbl-len" style="align-self:flex-start">' +
-              seg('disc_minutes', 80, '80 min') + seg('disc_minutes', 74, '74 min') + '</div></div>' +
+              seg('disc_minutes', 80, '80 min') + seg('disc_minutes', 74, '74 min') + '</div>' +
+              '<span class="muted small">Until a blank disc is in the drive. Then BurnIT reads how much that disc really holds.</span></div>' +
             '<div class="field"><label class="label" for="speed">Burn speed</label>' +
               '<select id="speed" class="select" data-setting="burn_speed" data-bind="val_burn_speed">' +
                 '<option value="max">Fastest the drive allows</option><option value="24">24×</option><option value="16">16×</option><option value="8">8×</option>' +

@@ -1347,6 +1347,7 @@ class Controller:
         self._watching = True
 
         def watch() -> None:
+            turned_down = False  # the blank disc in is too small: wait for a different one
             try:
                 while not self._closing.wait(3):
                     with self._lock:
@@ -1358,12 +1359,13 @@ class Controller:
                             return
                         changed = [asdict(d) for d in drives] != [asdict(d) for d in self._drives]
                         self._drives = drives
-                        go = bool(drives) and drives[0].media == "blank" and self._settings.get("auto_start")
-                        if go:
-                            self._disc_in(drives[0])
+                        go = (bool(drives) and drives[0].media == "blank" and self._settings.get("auto_start")
+                              and (changed or not turned_down))
+                        started = go and self._disc_in(drives[0]) == "burning"
+                        turned_down = go and not started
                     if go or changed:
                         self._changed()
-                    if go:
+                    if started:
                         return
             finally:
                 self._watching = False
@@ -1497,8 +1499,8 @@ class Controller:
             if work is not None:
                 shutil.rmtree(work, ignore_errors=True)
             with self._lock:
-                if self._run is run:  # a new run may have begun already (after a wiped disc came out)
-                    self._run, self._copies = None, 1
+                if self._run is run:  # still this one's: no outcome ended it (and no new run began)
+                    self._end_run()
                     if self._phase == NO_DISC and run.get("waiting"):  # stopped while asking for a disc
                         self._phase = IDLE
             self._changed()
@@ -1598,6 +1600,10 @@ class Controller:
                 self._watch_for_disc()
         return ("reinsert",)
 
+    def _end_run(self) -> None:
+        """Call with the lock held, as a run's outcome is shown: the next burn is one copy again."""
+        self._run, self._copies = None, 1
+
     def _wait_for_disc(self) -> bool:
         """Between copies, with the window asking for the next blank disc (_ask_for_next_disc):
         wait for it. False if the copies were stopped."""
@@ -1616,8 +1622,15 @@ class Controller:
 
     def _disc_in(self, drive, erase: bool = False) -> str:
         """Call with the lock held. A blank disc (or a CD-RW to wipe) is in: start burning onto it,
-        or carry on with the next copy if a run of copies is waiting for one."""
+        or carry on with the next copy if a run of copies is waiting for one. If the music won't
+        fit on it, say so instead, as overfilling the disc does."""
         run = self._run
+        too_small = "" if erase else self._too_small(drive)
+        if too_small:
+            self._notice = {"id": next(self._notice_ids), "tone": "error", "text": too_small}
+            if run is None or not run.get("waiting"):
+                self._phase, self._burn = IDLE, None  # back to the tracks, which show it's too long
+            return "too_small"
         if run is None or not run.get("waiting"):
             return self._begin(drive, erase=erase)
         run.update(waiting=False, wipe=erase)
@@ -1726,6 +1739,7 @@ class Controller:
                     self._phase = IDLE
                 self._burn, self._failure, self._burning_spans = None, None, []
                 self._notice = {"id": next(self._notice_ids), "tone": "info", "text": "Stopped. No copies were burned."}
+                self._end_run()
             self._refresh_drives()
             self._changed()
             return
@@ -1857,6 +1871,7 @@ class Controller:
                 "copies": copies, "wanted": wanted, "skipped": skipped,
             }
             self._failure = None
+            self._end_run()
             if quiet:
                 self._done = None
                 self._notice = {"id": next(self._notice_ids), "tone": "info",
@@ -2011,7 +2026,24 @@ class Controller:
         return next((t for t in self._disc.tracks if t.id == track_id), None)
 
     def _summary(self) -> dict:
-        return capacity.summarize(self._disc.tracks, self._disc.mode, self._settings.get("disc_minutes"))
+        return capacity.summarize(self._disc.tracks, self._disc.mode, self._settings.get("disc_minutes"),
+                                  self._disc_seconds())
+
+    def _disc_seconds(self, drive=None) -> float | None:
+        """Call with the lock held. What the blank disc in the drive holds, if it said."""
+        drive = drive or (self._drives[0] if self._drives else None)
+        return drive.capacity if drive is not None and drive.media == "blank" and drive.capacity else None
+
+    def _too_small(self, drive) -> str:
+        """Call with the lock held. Why these tracks won't fit the blank disc that went in, or ""."""
+        holds = self._disc_seconds(drive)
+        if holds is None or self._disc.mode != "audio":
+            return ""
+        fit = capacity.summarize(self._disc.tracks, "audio", self._settings.get("disc_minutes"), holds)
+        if not fit["over"] or fit["too_many"]:
+            return ""
+        return (f"The blank disc in the drive holds {fmt_length(holds)}, but these tracks need "
+                f"{fmt_length(fit['used'])}. Remove a few, put in a longer disc, or switch to MP3 CD.")
 
     def _why_not_burnable(self, ready: list[Track], mode: str) -> tuple[str, str] | None:
         """Call with the lock held, once every track is in. None if the burn can go ahead, else
@@ -2020,10 +2052,14 @@ class Controller:
             if any(t.status == ERROR for t in self._disc.tracks):
                 return DOWNLOAD_PROBLEMS, ""  # everything left failed: show what went wrong
             return IDLE, "There’s nothing left to burn, so the disc wasn’t touched."
-        fit = capacity.summarize(ready, mode, self._settings.get("disc_minutes"))
+        fit = capacity.summarize(ready, mode, self._settings.get("disc_minutes"), self._disc_seconds())
         if fit["too_many"]:
             return IDLE, ("Now that every link has been read, that’s more than 99 tracks, the most an audio CD "
                           "holds, so nothing was burned. Remove a few, or switch to MP3 CD.")
+        if fit["over"] and fit["from_disc"]:
+            return IDLE, (f"Now that every link has been read, these tracks need {fmt_length(fit['used'])}, and the "
+                          f"blank disc in the drive holds {fmt_length(fit['capacity'])}, so nothing was burned. "
+                          "Remove a few, put in a longer disc, or switch to MP3 CD.")
         if fit["over"]:
             return IDLE, ("Now that every link has been read, these tracks don’t fit on one disc, so nothing was "
                           "burned. Remove a few" + (", or switch to MP3 CD." if mode == "audio" else "."))
