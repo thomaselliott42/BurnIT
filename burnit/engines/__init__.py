@@ -92,6 +92,10 @@ class Downloader(Protocol):
         """Download a track into the cache at dest, whose extension becomes the format it is kept in
         (see Ffmpeg.store). Returns its loudness, if measured."""
 
+    def artwork(self, info: TrackInfo, dest: Path) -> bool:
+        """The song's picture (a YouTube video's thumbnail) as a square JPEG at dest (see
+        Ffmpeg.square_picture). False if it hasn't got one, or it couldn't be fetched."""
+
 
 class Burner(Protocol):
     audio_format: str  # what each audio track should be converted to: wav | aiff | raw

@@ -20,6 +20,7 @@ FILE_TYPES = ("Music files and disc images (" + ";".join(f"*{ext}" for ext in so
 IMAGE_TYPES = ("Disc image (*.cue)",)
 ISO_TYPES = ("Disc image (*.iso)",)
 COVER_TYPES = ("PNG image (*.png)",)
+PICTURE_TYPES = ("Pictures (*.jpg;*.jpeg;*.png;*.webp;*.gif;*.bmp)", "All files (*.*)")
 COVER_OF = ("done", "disc")  # a cover for the Done screen's disc, or for the one being made on the Burn screen
 NO_SUCH_DISC = {"ok": False, "message": "BurnIT doesn’t know which disc that cover is for."}
 
@@ -194,6 +195,23 @@ class Api:
         if which not in COVER_OF:
             return NO_SUCH_DISC
         return self._controller.print_insert(png if isinstance(png, str) else "", which)
+
+    def choose_cover(self, which: Any = "disc") -> dict:
+        """A picture of the person's own as a disc's cover (as save_cover's which), picked in the
+        system's own file picker. The page never names a path itself."""
+        if which not in COVER_OF:
+            return NO_SUCH_DISC
+        check = self._controller.cover_check(which)
+        if not check["ok"]:
+            return check
+        picked, answer = self._pick_one(file_types=PICTURE_TYPES)
+        return self._controller.set_cover(picked, which) if picked else answer
+
+    def remove_cover(self, which: Any = "disc") -> dict:
+        """Back to the cover made from the songs' pictures."""
+        if which not in COVER_OF:
+            return NO_SUCH_DISC
+        return self._controller.remove_cover(which)
 
     def save_disc(self) -> dict:
         """Keep the disc being made in the library, to burn later."""

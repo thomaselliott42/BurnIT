@@ -101,3 +101,23 @@ def test_songs_come_in_their_own_format_or_one_the_window_can_play(server):
 
     cache.remove("song2")  # the copies go with it
     assert not list(cache.play.glob("song2.*")) and get(base)[0] == 404
+
+
+def test_pictures_need_the_secret_token_too(server, tmp_path):
+    art = server.cache.art("song1")
+    art.parent.mkdir(parents=True, exist_ok=True)
+    art.write_bytes(b"\xff\xd8\xff a song's picture")
+    status, headers, body = get(server.url + server.media_base + "/art/song1")
+    assert status == 200 and headers["Content-Type"] == "image/jpeg" and body.endswith(b"picture")
+    assert get(server.url + "/media/wrongtoken/art/song1")[0] == 404
+    assert get(server.url + server.media_base + "/art/nosuchsong")[0] == 404
+    assert get(server.url + server.media_base + "/art/..%2Fsong1")[0] == 404
+
+    cover = tmp_path / "covers" / "disc1.jpg"
+    cover.parent.mkdir()
+    cover.write_bytes(b"\xff\xd8\xff a disc's own cover")
+    assert get(server.url + server.media_base + "/cover/disc1")[0] == 404  # until the controller says where they are
+    server.covers = lambda disc_id: cover if disc_id == "disc1" else None
+    assert get(server.url + server.media_base + "/cover/disc1")[2].endswith(b"cover")
+    assert get(server.url + server.media_base + "/cover/disc2")[0] == 404
+    assert get(server.url + "/media/wrongtoken/cover/disc1")[0] == 404

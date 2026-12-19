@@ -60,4 +60,5 @@ def create(data: Path | None = None, demo: bool = False, pace: float = 1.0, ui_d
     server.start()
     controller = Controller(engines, settings, library, cache, ffmpeg, data_dir=data, media_base=server.media_base,
                             keep_awake=None if demo else KeepAwake())  # the demo burns nothing
+    server.covers = controller.cover_path
     return App(controller, server, settings, library, cache, engines, data)

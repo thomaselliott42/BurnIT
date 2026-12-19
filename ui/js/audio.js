@@ -87,7 +87,13 @@
     track: function (key, plain) {
       return B.audio.url('track', key, '?can=' + (plain ? 'wav' : playable()));
     },
-    hasServer: function () { return !!cfg.media; }
+    hasServer: function () { return !!cfg.media; },
+    /* A song's picture ('art', by its key) or a disc's own cover ('cover', by its id and which
+       one it is). The browser preview makes its own (see mock.js). */
+    picture: function (kind, key, version) {
+      if (cfg.media) { return B.audio.url(kind, key, version ? '?v=' + encodeURIComponent(version) : ''); }
+      return B.previewPicture ? B.previewPicture(kind, key, version) : '';
+    }
   };
 
   var canPlay = null;
@@ -687,10 +693,11 @@
      to song, and spinning faster than the music can play skims ahead through them, the way
      a CD player's fast-forward does: short bits of each place it passes. */
 
-  // How loud a held disc plays. The songs during a burn use 0.7. Noise sounds louder than
-  // music at the same level, so the spin sound sits lower.
-  var SCRATCH_MUSIC_LEVEL = 0.5;
-  var SPIN_NOISE_LEVEL = 0.25;
+  // How loud a held disc plays. The songs during a burn use 0.7. The music, sped up or slowed
+  // down, is what you want to hear: the spin sound sits well under it, as noise sounds louder
+  // than music at the same level.
+  var SCRATCH_MUSIC_LEVEL = 0.8;
+  var SPIN_NOISE_LEVEL = 0.15;
 
   // Music comes in stretches: a little behind the needle, for turning backwards, and more
   // ahead. As the needle nears either end of a stretch the next is fetched, so a long spin
@@ -925,7 +932,7 @@
         s.rate += (s.target - s.rate) * 0.003;
         s.gain += (s.gainTarget - s.gain) * 0.002;
         var a = Math.abs(s.rate);
-        var g = s.gain * Math.min(1, a * (s.noise ? 0.8 : 1.6)) / (1 + 0.3 * Math.max(0, a - 1));
+        var g = s.gain * (s.noise ? Math.min(1, a * 0.8) / (1 + 0.3 * Math.max(0, a - 1)) : Math.min(1, a * 3) / (1 + 0.1 * Math.max(0, a - 1)));
         var i0 = Math.floor(s.pos), f = s.pos - i0, i1 = i0 + 1;
         if (s.loop) { i0 = ((i0 % s.len) + s.len) % s.len; i1 = (i0 + 1) % s.len; }
         var ok = i0 >= 0 && i1 < s.len;

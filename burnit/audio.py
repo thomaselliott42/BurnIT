@@ -124,9 +124,10 @@ class Ffmpeg:
         return self.probe(path)["duration"]
 
     def probe(self, path: Path) -> dict:
-        """What ffmpeg says about a file: {"duration", "title", "artist", "audio", "codec"}
-        (audio: it has sound; codec: its first sound's, such as "opus" or "mp3")."""
-        empty = {"duration": 0.0, "title": "", "artist": "", "audio": False, "codec": ""}
+        """What ffmpeg says about a file: {"duration", "title", "artist", "audio", "codec", "picture"}
+        (audio: it has sound; codec: its first sound's, such as "opus" or "mp3"; picture: which of
+        its pictures is the song's own artwork, or -1)."""
+        empty = {"duration": 0.0, "title": "", "artist": "", "audio": False, "codec": "", "picture": -1}
         if not self.exe:
             return empty
         try:
@@ -136,6 +137,25 @@ class Ffmpeg:
         except (OSError, subprocess.SubprocessError):
             return empty
         return parse_probe(result.stderr)
+
+    def square_picture(self, src: Path, dest: Path, size: int, stream: int = 0, letterboxed: bool = False) -> None:
+        """A picture (or a song file's artwork: its stream-th picture) cut square from the middle,
+        size pixels across, as a JPEG at dest. letterboxed: a 4:3 picture is a 16:9 one with black
+        bars above and below (as YouTube's smaller thumbnails are), and they're cut off first."""
+        trim = "crop=iw:'if(between(ih/iw,0.74,0.76),iw*9/16,ih)'," if letterboxed else ""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.stem + ".part.jpg")
+        try:
+            self.run(["-y", "-i", str(src), "-map", f"0:v:{int(stream)}", "-frames:v", "1",
+                      "-vf", f"{trim}crop='min(iw,ih)':'min(iw,ih)',scale={int(size)}:{int(size)}",
+                      "-pix_fmt", "yuvj420p", "-update", "1", "-f", "image2", str(tmp)], timeout=60)
+            os.replace(tmp, dest)
+        except (EngineError, OSError, subprocess.SubprocessError) as e:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise EngineError("file", "That isn’t a picture BurnIT can read.") from e
 
     # ------------------------------------------------------------------ conversions
 
@@ -331,8 +351,10 @@ def parse_probe(text: str) -> dict:
         tags = {**_tags(block, 6), **{k: v for k, v in tags.items() if v}}
     artist = tags.get("artist") or tags.get("album_artist") or tags.get("album artist") or ""
     sound = re.search(r"^\s+Stream #\d+:\d+.*?: Audio: ([a-z0-9_]+)", text, re.M)
+    pictures = re.findall(r"^\s+Stream #\d+:\d+.*?: Video: .*$", text, re.M)
+    artwork = next((i for i, line in enumerate(pictures) if line.rstrip().endswith("(attached pic)")), -1)
     return {"duration": parse_duration(text), "title": tags.get("title", ""), "artist": artist,
-            "audio": bool(sound), "codec": sound.group(1) if sound else ""}
+            "audio": bool(sound), "codec": sound.group(1) if sound else "", "picture": artwork}
 
 
 def parse_ebur128(text: str) -> dict | None:

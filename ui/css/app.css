@@ -184,6 +184,7 @@ p { margin: 0; }
 [data-grab].grabbed { cursor: grabbing; }
 .collage .q { position: relative; overflow: hidden; }
 .collage .s { position: absolute; }
+.collage .q.whole { grid-column: 1 / -1; grid-row: 1 / -1; }
 .collage .sheen { position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(from 30deg, rgba(255,255,255,0) 0deg, rgba(255,255,255,.32) 35deg, rgba(255,255,255,0) 80deg, rgba(255,255,255,0) 200deg, rgba(255,255,255,.26) 235deg, rgba(255,255,255,0) 280deg); }
 .collage .hub { position: absolute; inset: 34%; border-radius: 50%; background: radial-gradient(circle closest-side, var(--hole, #fff) 0 42%, #D7DBE7 43% 64%, rgba(255,255,255,.6) 65% 100%); box-shadow: 0 0 0 1px rgba(22,24,39,.15); }
 
@@ -240,7 +241,9 @@ button.badge.on { box-shadow: 0 0 0 3px var(--spark); }
 .burn-bar .field { flex: 1 1 220px; }
 .burn-bar .field.copies { flex: 0 0 88px; }
 .later { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 16px; border-top: 1px solid var(--line-soft); }
-.later > span { flex: 1 1 100%; }
+.later > span { flex: 1 1 calc(100% - 56px); }
+.later > .later-cover { flex: 0 0 44px; width: 44px; }
+.later > .later-cover .collage { box-shadow: 0 0 0 1px var(--chrome); }
 .later:empty, [data-region="savedShelf"]:empty { display: none; }
 .copy-of { font-weight: 700; color: var(--accent); }
 .drive-speed { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 36px; }

@@ -622,17 +622,23 @@
     // Not burning it yet: the Burn screen's disc, kept for later, or its cover and case insert
     saveForLater: function () { return send('save_disc'); },
     saveDiscCover: function () { return sendCover('save_cover', 'disc'); },
-    printDiscInsert: function () { return sendCover('print_insert', 'disc'); }
+    printDiscInsert: function () { return sendCover('print_insert', 'disc'); },
+    // A picture of the person's own as the cover, picked in Python's file picker, or back to the songs'
+    chooseCover: function () { return send('choose_cover', ['done']); },
+    removeCover: function () { return send('remove_cover', ['done']); },
+    chooseDiscCover: function () { return send('choose_cover', ['disc']); },
+    removeDiscCover: function () { return send('remove_cover', ['disc']); }
   };
 
   /* A disc's cover, drawn as a PNG, for Python to save or print on a case insert: the Done
-     screen's disc ('done'), or the one being made ('disc'), from its first four tracks' colours.
-     With no disc to draw, Python says why. */
+     screen's disc ('done'), or the one being made ('disc'), as the collage shows it (see
+     B.disc.pictures). With no disc to draw, Python says why. */
   function sendCover(command, which) {
     var kept = state.disc.tracks.filter(function (t) { return t.status !== 'error'; });
-    var art = which === 'done' ? state.done
-      : kept.length ? { id: state.disc.id, colors: kept.slice(0, 4).map(function (t) { return t.color; }) } : null;
-    return send(command, [art ? B.disc.coverImage(art.colors, art.id, COVER_PIXELS) : '', which]);
+    var d = which === 'done' ? state.done : kept.length ? Object.assign({}, state.disc, {
+      colors: kept.slice(0, 4).map(function (t) { return t.color; }) }) : null;
+    var png = d ? B.disc.coverImage(d.colors, d.id, COVER_PIXELS, B.disc.pictures(d)) : Promise.resolve('');
+    return png.then(function (data) { return send(command, [data, which]); });
   }
 
   var QUIET = { play: 1, rename: 1, remove: 1, continueBurn: 1, renameLibrary: 1, removeLibraryYes: 1 };  // these make their own sounds

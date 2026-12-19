@@ -79,6 +79,9 @@ a minute.
   your library under **Saved for later**, and clicking it there picks up where you left off. The
   Burn and Done screens can also save the disc's cover as a picture, and print a case insert with
   the cover and tracklist for a jewel case.
+- **Real covers.** A disc's cover is made from its songs' pictures: a YouTube video's thumbnail, or
+  a music file's own artwork (or a cover.jpg or folder.jpg beside it). With four or more, it shows
+  four. Click **Use your own cover** on the Burn or Done screen to pick a picture instead.
 - **Edit a disc.** BurnIT reads the CD in your drive and copies its songs onto your computer. If
   BurnIT burnt that disc, the song names come back too. Remove, reorder or add songs, then burn
   the new version onto a blank CD-R. A used CD-RW can be wiped and reused.
@@ -180,10 +183,10 @@ ui/ (HTML, CSS, JS)  ──commands──▶  burnit/api.py ─▶ burnit/contro
 | `main.py`, `burnit/app.py` | Start the window and put the parts together |
 | `burnit/controller.py` | The app's brain: tracks, downloads, copying discs, burns, screens |
 | `burnit/api.py` | The short list of commands the page may call, each checking its input |
-| `burnit/server.py` | The page, and audio for listening, burn previews and scratching |
+| `burnit/server.py` | The page, audio for listening, burn previews and scratching, and the pictures for covers |
 | `burnit/audio.py` | ffmpeg: FLAC cache, loudness levelling, CD audio, MP3s, clips |
 | `burnit/library.py` | Your previously burnt discs, kept so you can burn them again, and discs saved for later |
-| `burnit/cache.py` | The downloaded audio kept on this computer |
+| `burnit/cache.py` | The downloaded audio kept on this computer, and the songs' pictures |
 | `burnit/capacity.py` | Works out what fits on a disc |
 | `burnit/drops.py` | Which dropped files the system really dropped, so the page can't make up a path |
 | `burnit/procs.py` | Starting helper programs, and stopping them along with everything they started |

@@ -6,6 +6,7 @@ import html
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -273,7 +274,7 @@ def test_every_burn_leaves_a_log_of_what_the_drive_said(tmp_path):
     wait_for(c, lambda s: s["phase"] == "burn_failed")
     logs = list((tmp_path / "logs").glob("burn-*.log"))
     assert len(logs) == 1
-    text = logs[0].read_text()
+    text = logs[0].read_text(encoding="utf-8")
     assert c.burn_log() == {"ok": True, "text": text}
     for expected in ("DVD-RW drive (pretend)", "holding a blank disc", "an audio CD", "Settings: speed 16",
                      "2 tracks:", *titles, "== Converting the audio", "== Burning at speed 16",
@@ -489,7 +490,7 @@ def test_each_drive_remembers_the_speed_that_works_for_it(tmp_path):
     assert settings.get("burn_speed") == "max"  # still where drives with no record start
 
     # Remembered between runs, in the data folder.
-    saved = json.loads((tmp_path / "drive-speeds.json").read_text())
+    saved = json.loads((tmp_path / "drive-speeds.json").read_text(encoding="utf-8"))
     record = saved["drives"]["DVD-RW drive (pretend)"]
     assert record["good"] == "16" and record["bad"] == ["max", "24"]
     assert record["makers"]["Pretend Media"]["speed"] == "16"
@@ -1485,7 +1486,7 @@ def test_a_disc_image_is_burned_as_it_is(tmp_path):
     assert d["tracks"][0]["artist"] == "Disc image · 176 MB"
     assert d["unchecked"] == "BurnIT can only check music CDs."
     assert lib.summaries() == []  # not music: it isn't kept in the library
-    assert "Disc image: " + str(iso) in c.burn_log()["text"]
+    assert "Disc image: " + str(iso).replace(str(Path.home()), "~") in c.burn_log()["text"]  # home is "~" in logs
     assert [t["key"] for t in snap["disc"]["tracks"]] == ["keep"]  # the disc being made is left alone
 
     assert c.burn_more(1) == {"ok": True, "step": "no_disc"}  # the same image again, on a new disc
@@ -1878,3 +1879,141 @@ def test_the_publisher_sends_only_the_latest_state():
     time.sleep(0.2)
     assert sent[-1] == {"n": 49}
     assert len(sent) <= 3
+
+
+def picture(path, size="800x500", color="orange"):
+    FFMPEG.run(["-y", "-f", "lavfi", "-i", f"color=c={color}:s={size}", "-frames:v", "1", str(path)])
+    return path
+
+
+@needs_ffmpeg
+def test_songs_bring_their_pictures_for_the_cover(tmp_path):
+    from test_engines import picture_size
+
+    c, _, lib = make(tmp_path, auto_start=False, verify=False, keep_audio=False)
+    c.add_link(YT + "one")  # a YouTube song: its thumbnail (the demo makes one up)
+    snap = wait_for(c, lambda s: all_ready(s) and s["disc"]["tracks"][0]["art"])
+    youtube = snap["disc"]["tracks"][0]["key"]
+    assert picture_size(FFMPEG, c._cache.art(youtube)) == (720, 720)
+
+    # Music files: their own artwork, else a picture of the album's cover beside them, else none
+    (tmp_path / "tagged").mkdir()
+    tagged = tmp_path / "tagged" / "song.mp3"
+    FFMPEG.run(["-y", "-f", "lavfi", "-i", "sine=duration=2", "-i", str(picture(tmp_path / "art.png")), "-map", "0:a",
+                "-map", "1:v", "-c:v", "mjpeg", "-disposition:v", "attached_pic", "-id3v2_version", "3", str(tagged)])
+    (tmp_path / "album").mkdir()
+    FFMPEG.synth(tmp_path / "album" / "song.flac", "album song", 2)
+    picture(tmp_path / "album" / "Folder.JPG", color="blue")
+    (tmp_path / "plain").mkdir()
+    FFMPEG.synth(tmp_path / "plain" / "song.flac", "plain song", 2)
+    c.add_files([str(tagged), str(tmp_path / "album" / "song.flac"), str(tmp_path / "plain" / "song.flac")])
+    snap = wait_for(c, lambda s: len(s["disc"]["tracks"]) == 4 and all_ready(s) and not c._art_busy
+                    and [t["art"] for t in s["disc"]["tracks"]] == [True, True, True, False])
+    keys = [t["key"] for t in snap["disc"]["tracks"]]
+    assert snap["disc"]["art"] == keys[:3]  # the cover: the songs with a picture
+
+    # Burned, the songs' audio goes, but the library keeps their pictures for the disc's cover
+    assert c.start_burn()["step"] == "burning"
+    snap = wait_for(c, done)
+    assert snap["done"]["art"] == keys[:3] and snap["library"][0]["art"] == keys[:3]
+    assert not c._cache.has(youtube) and c._cache.art(youtube).is_file()
+    stray = c._cache.art("strayvideo1")
+    stray.write_bytes(b"a song no disc has any more")
+    c.dismiss()
+    c.new_disc()
+    assert c.clear_cache()["ok"]
+    assert not stray.exists() and all(c._cache.art(k).is_file() for k in keys[:3])
+    again, _, _ = make(tmp_path)  # and BurnIT knows them when it next starts
+    assert again.snapshot()["library"][0]["art"] == keys[:3]
+
+
+@needs_ffmpeg
+def test_a_disc_can_have_a_cover_of_your_own(tmp_path):
+    from test_engines import picture_size
+
+    c, _, lib = make(tmp_path, auto_start=False, verify=False)
+    api = Api(c)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    assert api.choose_cover("nonsense") == {"ok": False, "message": "BurnIT doesn’t know which disc that cover is for."}
+    assert api.choose_cover("done")["message"] == "There’s no finished disc to give a cover."
+    assert not api.choose_cover("disc")["ok"]  # no window, so no file picker
+
+    class Window:
+        picked = None
+
+        def create_file_dialog(self, kind, allow_multiple, file_types):
+            assert file_types[0].startswith("Pictures (") and "*.png" in file_types[0]
+            return self.picked
+
+    window = Window()
+    api._attach(window)
+    assert api.choose_cover("disc") == {"ok": False, "message": ""}  # the picker was closed
+    (tmp_path / "notes.txt").write_text("not a picture")
+    window.picked = (str(tmp_path / "notes.txt"),)
+    assert api.choose_cover("disc")["message"] == "BurnIT couldn’t read “notes.txt” as a picture. Try a JPEG or PNG."
+    window.picked = (str(picture(tmp_path / "holiday.png")),)
+    assert api.choose_cover("disc") == {"ok": True}
+    snap = c.snapshot()
+    disc_id, first = snap["disc"]["id"], snap["disc"]["cover"]
+    assert first and picture_size(FFMPEG, c.cover_path(disc_id)) == (1200, 1200)  # cut square
+    assert snap["notice"]["text"] == "Your picture is the disc’s cover now."
+    assert api.choose_cover("disc")["ok"] and c.snapshot()["disc"]["cover"] != first  # so the window shows the new one
+
+    # Saved for later, it keeps its cover, and has it when it's opened again
+    assert c.save_disc()["ok"]
+    assert lib.summaries()[0]["cover"] == c.snapshot()["disc"]["cover"]
+    c.new_disc()
+    assert c.snapshot()["disc"]["cover"] == ""
+    assert c.open_disc(disc_id)["ok"] and c.snapshot()["disc"]["cover"] == lib.summaries()[0]["cover"]
+
+    # Burned, the Done screen has it. Burned again, that's another disc on the shelf, with a copy of it
+    assert c.start_burn()["step"] == "burning"
+    snap = wait_for(c, done)
+    assert (snap["done"]["id"], snap["done"]["cover"]) == (disc_id, snap["disc"]["cover"])
+    c.dismiss()
+
+    # Changed while it's being made again, the disc burned keeps its cover
+    burned, kept = lib.get(disc_id)["cover"], c.cover_path(disc_id).read_bytes()
+    window.picked = (str(picture(tmp_path / "beach.png", color="blue")),)
+    assert api.choose_cover("disc")["ok"]
+    assert c.snapshot()["disc"]["id"] != disc_id  # a disc of its own now
+    assert lib.get(disc_id)["cover"] == burned and c.cover_path(disc_id).read_bytes() == kept
+    assert c.start_burn()["step"] == "no_disc"
+    c.continue_burn()
+    second = wait_for(c, done)["done"]
+    assert second["id"] != disc_id and second["cover"] and c.cover_path(second["id"]) is not None
+    assert api.remove_cover("done") == {"ok": True}  # back to the songs' pictures
+    assert c.cover_path(second["id"]) is None and "cover" not in lib.get(second["id"])
+    assert c.snapshot()["notice"]["text"] == "The cover is made from the songs’ pictures again."
+    assert c.cover_path(disc_id) is not None  # the first one keeps its own
+
+    # A disc taken out of the library takes its cover with it, and a cover of no disc goes at the next start
+    c.new_disc()
+    assert c.remove_library_disc(disc_id)["ok"] and c.cover_path(disc_id) is None
+    stray = tmp_path / "covers" / "abcdef1234.jpg"
+    stray.write_bytes(b"the cover of a disc that was never kept")
+    make(tmp_path)
+    assert not stray.exists()
+
+
+def test_the_window_is_never_left_showing_an_older_state(tmp_path):
+    c, _, _ = make(tmp_path)
+    sent = []
+    c.set_publisher(sent.append)
+    real, taken = c.snapshot, threading.Event()
+
+    def slow():  # one thread's snapshot, taken first but slow to send
+        snap = real()
+        if threading.current_thread().name == "slow":
+            taken.set()
+            time.sleep(0.3)
+        return snap
+
+    c.snapshot = slow
+    first = threading.Thread(target=c._changed, name="slow")
+    first.start()
+    taken.wait(5)
+    c.rename_disc("Newer")  # taken after it
+    first.join()
+    assert sent[-1]["disc"]["name"] == "Newer"

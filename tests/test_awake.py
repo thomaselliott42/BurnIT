@@ -41,7 +41,8 @@ def test_linux_uses_systemd_inhibit_when_there_is_one(monkeypatch):
 def test_start_and_stop_run_the_helper_once(monkeypatch):
     FakeProcess.started = []
     monkeypatch.setattr(subprocess, "Popen", FakeProcess)
-    monkeypatch.setattr(awake.os, "killpg", lambda pid, sig: FakeProcess.started[-1].terminate())
+    # Windows has no killpg (and never gets this far with darwin's helper): stand one in anyway
+    monkeypatch.setattr(awake.os, "killpg", lambda pid, sig: FakeProcess.started[-1].terminate(), raising=False)
     keep = KeepAwake("darwin")
     keep.start()
     keep.start()  # already holding: no second helper

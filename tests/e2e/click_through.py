@@ -36,6 +36,7 @@ from urllib.request import url2pathname  # noqa: E402
 import burnit.controller  # noqa: E402
 from burnit.api import Api  # noqa: E402
 from burnit.app import create  # noqa: E402
+from burnit.audio import Ffmpeg  # noqa: E402
 from burnit.publisher import StatePublisher  # noqa: E402
 
 
@@ -180,6 +181,10 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     page.click("[data-nav=library]")
     page.click("[data-action=newDisc]")
     wait_text("Music URLs")
+    try:  # the screen changes at once, and the empty disc follows from Python
+        page.wait_for_function("() => !document.querySelector('.track')", timeout=5000)
+    except Exception:
+        pass
     expect(page.locator(".track").count() == 0, "starting a new disc clears the list")
 
     # Fill a disc: a normal link, one that fails once, a private video, a playlist, a blocked one
@@ -412,6 +417,10 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     badge = page.inner_text(".hero-text .chip")
     expect("verified" in badge.lower(), f"the done screen says the disc was checked ({badge})")
     drag_disc("[data-spin=done]")
+    pictures = page.evaluate("() => [...document.querySelectorAll('[data-spin=done] .collage .q')]"
+                             ".map(q => getComputedStyle(q).backgroundImage)")
+    expect(pictures and all(p.startswith("url(") for p in pictures),
+           f"the Done screen's cover is made from the songs' pictures ({[p[:40] for p in pictures]})")
 
     # Save the cover, and print a case insert with it
     page.click("[data-action=saveCover]")
@@ -660,11 +669,19 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     page.fill("#disc-name", "For the car")
     page.press("#disc-name", "Enter")
     page.wait_for_function("() => BurnIT.snapshot().disc.name === 'For the car'", timeout=5000)
+    page.click("[data-action=chooseDiscCover]")  # the picker's fourth pick is a picture
+    page.wait_for_function("() => document.getElementById('toast').innerText.includes('Your picture is the disc’s cover now')",
+                           timeout=5000)
+    own = page.evaluate("() => getComputedStyle(document.querySelector('[data-region=later] .q.whole')).backgroundImage")
+    expect(("/cover/" if python else "data:image") in own, f"the Burn screen shows your own cover ({own[:60]})")
     page.click("[data-action=saveDiscCover]")
     said = "For the car cover.png" if python else "the cover would be saved"
     page.wait_for_function("(said) => document.getElementById('toast').innerText.includes(said)", arg=said, timeout=5000)
     if python:
         expect((saved / "For the car cover.png").read_bytes().startswith(b"\x89PNG"), "the cover is saved before the disc is burned")
+        middle = Ffmpeg().output(["-i", str(saved / "For the car cover.png"), "-vf", "crop=4:4:598:598", "-f", "rawvideo",
+                                  "-pix_fmt", "rgb24", "-"])
+        expect(middle[0] > 200 and 120 < middle[1] < 200 and middle[2] < 60, f"the saved cover is your picture ({list(middle[:3])})")
     page.click("[data-action=printDiscInsert]")
     page.wait_for_function("() => document.getElementById('toast').innerText.includes('insert')", timeout=5000)
     if python:
@@ -678,8 +695,14 @@ def click_through(page, shot, problems: list[str], python: bool, saved: Path | N
     shot("20-library-saved-for-later")
     expect("For the car" in page.inner_text("[data-region=savedShelf]"), "the disc waits on the shelf, not burned yet")
     expect(page.locator("[data-region=shelf] .disc-card").count() == burned, "it isn't with the discs burned")
+    expect(page.locator("[data-region=savedShelf] .disc-card .q.whole").count() == 1, "it has your cover on the shelf")
+    if python:  # the burned disc it was opened from keeps its own
+        expect("/cover/" not in page.inner_html("[data-region=shelf]"), "the discs burned keep their covers")
     page.click("[data-region=savedShelf] .disc-card")
     page.wait_for_function("() => (document.getElementById('disc-name') || {}).value === 'For the car'", timeout=10000)
+    page.click("[data-action=removeDiscCover]")  # and back to the songs' pictures
+    page.wait_for_function("() => document.getElementById('toast').innerText.includes('songs’ pictures again')", timeout=5000)
+    expect(page.locator("[data-action=removeDiscCover]").count() == 0, "your cover is gone")
 
     accent = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
     expect(accent.lower() == "#d6246e", f"the accent colour applies (got {accent})")
@@ -732,7 +755,9 @@ def main() -> int:
                 f.seek(16 * 2048 + 1)
                 f.write(b"CD001")
                 f.truncate(5 * 60 * 75 * 2048)
-            Shim(app, [picked, [cue], [iso]], saved)
+            cover = Path(tmp) / "picked" / "Holiday.png"  # a picture for your own cover
+            app.controller._ffmpeg.run(["-y", "-f", "lavfi", "-i", "color=c=orange:s=900x600", "-frames:v", "1", str(cover)])
+            Shim(app, [picked, [cue], [iso], [cover]], saved)
         url = app.server.url + "/index.html" + ("#app" if python else "")
         shots = Path(args.shots) if args.shots else None
         if shots:

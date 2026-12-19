@@ -17,11 +17,16 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from ..audio import Ffmpeg
+from ..cache import ART_SIZE
 from ..procs import group_kwargs, run_tool, stop_tree
 from . import Cancelled, EngineError, TrackInfo
 from .alternatives import Candidate, choose, queries
+from .tools import fetch
 
 PROGRESS = "BURNIT"
+VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+# A video's thumbnails, best first: 1280×720 (not every video has one), then 480×360 (16:9 in black bars).
+THUMBNAILS = ("https://i.ytimg.com/vi/{id}/maxresdefault.jpg", "https://i.ytimg.com/vi/{id}/hqdefault.jpg")
 MAX_PLAYLIST = 300  # songs taken from one playlist link
 UNAVAILABLE_TITLES = {"[private video]", "[deleted video]", "[unavailable video]"}
 
@@ -213,6 +218,27 @@ class YtDlp:
             source = max(files, key=lambda p: p.stat().st_size)
             length = info.duration or self._ffmpeg.duration(source)
             return self._ffmpeg.store(source, dest, length, lambda f: progress(0.9 + 0.1 * f), cancel)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def artwork(self, info: TrackInfo, dest: Path) -> bool:
+        """The video's thumbnail, cut square from the middle: a song uploaded with its album's
+        cover shows that, and a music video a frame of it."""
+        vid = video_id(info.url)
+        if not VIDEO_ID.match(vid):
+            return False
+        self._work.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(dir=self._work, prefix=f"art-{vid}-"))
+        try:
+            for i, url in enumerate(THUMBNAILS):
+                got = work / f"thumbnail{i}.jpg"
+                try:
+                    fetch(url.format(id=vid), got, timeout=20)
+                    self._ffmpeg.square_picture(got, dest, ART_SIZE, letterboxed=True)
+                    return True
+                except EngineError:
+                    continue
+            return False
         finally:
             shutil.rmtree(work, ignore_errors=True)
 

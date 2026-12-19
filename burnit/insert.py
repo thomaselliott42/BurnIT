@@ -13,7 +13,7 @@ import base64
 import html
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-COVER_LIMIT = 8 << 20  # bytes: a 1200-pixel cover of flat colours is far smaller
+COVER_LIMIT = 8 << 20  # bytes: a 1200-pixel cover is smaller, even one made of photos
 
 
 def cover_png(data: str) -> bytes | None:

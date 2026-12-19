@@ -34,7 +34,7 @@ from . import APP_NAME, __version__, capacity, cdtext, image, insert
 from .audio import Ffmpeg, gain_for
 from .awake import NoKeepAwake
 from .burnlog import BurnLog, describe_drive
-from .cache import AudioCache
+from .cache import ART_SIZE, AudioCache, valid_key
 from .engines import BurnItem, Cancelled, DiscTrack, Drive, EngineError, Engines, TrackInfo
 from .engines.ytdlp import safe_key, video_id
 from .models import (BUSY, DOWNLOADING, ERROR, PALETTE_SIZE, QUEUED, READY, RESOLVING, RIPPING, SAVED, Disc,
@@ -114,6 +114,10 @@ MUSIC_FILES = frozenset({
     ".mp3", ".m4a", ".m4b", ".aac", ".flac", ".wav", ".wave", ".aif", ".aiff", ".aifc", ".ogg", ".oga",
     ".opus", ".wma", ".ape", ".wv", ".mka", ".caf", ".alac", ".webm", ".mp4", ".m4v", ".mov", ".mkv",
 })
+COVER_SIZE = 1200  # a disc's own cover, across: as big as the window draws a cover to save or print
+# Pictures of an album's cover that sit with its music, by name (cover.jpg, folder.png...), best first
+FOLDER_ART = ("cover", "folder", "front", "album", "albumart")
+PICTURES = (".jpg", ".jpeg", ".png")
 CUE_SHEETS = frozenset({".cue"})  # disc images: their tracks are added, cut from the .bin they name
 MAX_FILES = 300  # in one go: far more than a disc holds
 MAX_LOOKED_AT = 20000  # files and folders looked through for them, so a drop of a whole drive stops soon
@@ -241,6 +245,10 @@ class Controller:
         self._disc = Disc(mode=settings.get("default_mode"))
         self._colors = itertools.count()
         self._audio_keys = cache.keys()
+        self._art_keys = cache.art_keys()  # the songs with a picture (see cache.py)
+        self._art_busy: set[str] = set()  # pictures being fetched
+        self._covers = (data_dir or cache.folder) / "covers"  # discs' own covers, <disc id>.jpg (see set_cover)
+        self._tidy_covers()
         self._burn: dict | None = None
         self._done: dict | None = None
         self._failure: dict | None = None
@@ -346,11 +354,14 @@ class Controller:
                 item["end"] = slot["end"] if slot else None
                 item["has_audio"] = t.key in self._audio_keys
                 item["can_open"] = looks_like_youtube(t.url)
+                item["art"] = t.key in self._art_keys
                 tracks.append(item)
             library = self._library.summaries()
             for entry in library:
                 for t in entry["tracks"]:
                     t["has_audio"] = t["key"] in self._audio_keys
+                entry["art"] = self._art_of(t["key"] for t in entry["tracks"])
+            done = self._done and {**self._done, "art": self._art_of(t.get("key") for t in self._done["tracks"])}
             burn = dict(self._burn) if self._burn else None
             if burn is not None:
                 burn.update(self._current_track(burn.get("written", 0.0)))
@@ -361,10 +372,11 @@ class Controller:
                 "platform": sys.platform,
                 "phase": self._phase,
                 "disc": {"id": self._disc.id, "name": self._disc.name, "mode": self._disc.mode, "tracks": tracks,
-                         "origin": self._disc.origin},
+                         "origin": self._disc.origin, "cover": self._disc.cover,
+                         "art": self._art_of(t.key for t in self._disc.tracks if t.status != ERROR)},
                 "capacity": summary,
                 "burn": burn,
-                "done": self._done,
+                "done": done,
                 "failure": self._failure,
                 "image": {k: self._image[k] for k in ("name", "bytes", "seconds")}
                 if self._image and self._phase != IDLE else None,
@@ -384,6 +396,17 @@ class Controller:
                 "reading_disc": self._reading,
                 "notice": self._notice,
             }
+
+    def _art_of(self, keys) -> list[str]:
+        """Call with the lock held. The songs whose pictures make a disc's cover: the first four
+        that have one (the window shows the first alone when there are fewer)."""
+        found: list[str] = []
+        for key in keys:
+            if key and key in self._art_keys and key not in found:
+                found.append(key)
+                if len(found) == 4:
+                    break
+        return found
 
     def _current_track(self, written: float) -> dict:
         for index, (tid, key, start, end) in enumerate(self._burning_spans):
@@ -668,7 +691,9 @@ class Controller:
             if self._phase == BURNING:
                 return refuse("Wait for this burn to finish first.")
             disc = Disc(name=str(entry.get("name") or "Untitled mix"), mode=entry.get("mode", "audio"),
-                        id=str(entry.get("id") or disc_id))
+                        id=str(entry.get("id") or disc_id), cover=str(entry.get("cover") or ""))
+            if disc.cover and not self._has_cover(disc.id):
+                disc.cover = ""
             for item in entry.get("tracks", []):
                 url = str(item.get("url") or "")
                 key = str(item.get("key") or "") or (safe_key(video_id(url)) if url else "")
@@ -701,9 +726,13 @@ class Controller:
             self._disc = disc
             self._phase, self._done, self._failure = IDLE, None, None
             unread = [t.id for t in disc.tracks if t.status == RESOLVING]
+            # Songs saved before BurnIT kept their pictures get them now
+            pictures = [self._art_job(t) for t in disc.tracks if t.status in (READY, SAVED) and t.key not in self._art_keys]
         self._changed()
         for track_id in unread:  # only links whose length was never known need a quick look
             self._background(self._resolve, track_id, False)
+        if pictures:
+            self._background(lambda: [self._find_art(*job) for job in pictures])
         return ok()
 
     def save_disc(self) -> dict:
@@ -718,12 +747,13 @@ class Controller:
                 return refuse("Add some tracks first.")
             tracks = [library_track(t) for t in kept]
             left_out = len(disc.tracks) - len(kept)
-            name, mode, disc_id = disc.name, disc.mode, disc.id
+            name, mode, disc_id, cover = disc.name, disc.mode, disc.id, disc.cover
             total = capacity.summarize(kept, mode, self._settings.get("disc_minutes"))["used"]
         entry_id = self._keep_as(disc_id)
         again = entry_id == disc_id and self._library.get(disc_id) is not None
         try:
-            self._library.put(entry_id, name, mode, tracks, total, burned=False)
+            cover = self._carry_cover(disc_id, entry_id, cover)
+            self._library.put(entry_id, name, mode, tracks, total, burned=False, cover=cover)
         except OSError as e:
             return refuse(f"Couldn’t save the disc to your library: {e.strerror or e}.")
         with self._lock:
@@ -754,6 +784,10 @@ class Controller:
         entry = self._library.get(disc_id)
         if entry is None or not self._library.remove(disc_id):
             return refuse("That disc isn’t in your library any more.")
+        with self._lock:
+            in_use = disc_id in (self._disc.id, (self._done or {}).get("id"))
+        if not in_use:
+            self._delete_cover(disc_id)
         self._notify(f"Removed “{entry.get('name') or 'Untitled mix'}” from your library.")
         return ok()
 
@@ -1261,6 +1295,132 @@ class Controller:
                      "then cut along the dotted lines.")
         return ok()
 
+    # ------------------------------------------------------------------ a disc's own cover
+
+    def _cover_of(self, which: str) -> tuple[str, str]:
+        """Call with the lock held. The id of the disc to give a cover of the person's own: the Done
+        screen's ("done"; a disc image has none) or the one being made ("disc"). Else ("", why not)."""
+        if which == "disc":
+            return self._disc.id, ""
+        done = self._done
+        if done and done.get("mode") != "iso" and done.get("id"):
+            return str(done["id"]), ""
+        return "", "There’s no finished disc to give a cover."
+
+    def cover_check(self, which: str = "disc") -> dict:
+        """Whether there's a disc to give a cover, before the file picker opens."""
+        with self._lock:
+            disc_id, why = self._cover_of(which)
+        return ok() if disc_id else refuse(why)
+
+    def set_cover(self, chosen: str, which: str = "disc") -> dict:
+        """A picture the person picked in the system's own file picker, as the disc's cover in
+        place of its songs' pictures. It's cut square from the middle."""
+        with self._lock:
+            disc_id, why = self._cover_of(which)
+        if not disc_id:
+            return refuse(why)
+        if which == "disc":
+            disc_id = self._own_id(disc_id)
+        dest = self._cover_file(disc_id)
+        if dest is None:
+            return refuse("BurnIT doesn’t know which disc that cover is for.")
+        if not is_file(chosen):
+            return refuse(missing_file(chosen))
+        try:
+            self._ffmpeg.square_picture(Path(chosen), dest, COVER_SIZE)
+        except EngineError:
+            return refuse(f"BurnIT couldn’t read “{Path(chosen).name}” as a picture. Try a JPEG or PNG.")
+        self._show_cover(disc_id, uuid.uuid4().hex[:8])
+        self._notify("Your picture is the disc’s cover now.")
+        return ok()
+
+    def remove_cover(self, which: str = "disc") -> dict:
+        """Back to the cover made from the songs' pictures."""
+        with self._lock:
+            disc_id, why = self._cover_of(which)
+        if not disc_id:
+            return refuse(why)
+        if which == "disc":
+            disc_id = self._own_id(disc_id)
+        self._show_cover(disc_id, "")
+        self._delete_cover(disc_id)
+        self._notify("The cover is made from the songs’ pictures again.")
+        return ok()
+
+    def _own_id(self, disc_id: str) -> str:
+        """A disc opened from a burned one shares its id, and so its cover, until it's saved or
+        burned as a disc of its own (see _keep_as). Its cover changing makes it one now, so the
+        burned disc keeps its cover. Returns the disc's id."""
+        own = self._keep_as(disc_id)
+        if own != disc_id:
+            with self._lock:
+                if self._disc.id != disc_id:
+                    return disc_id  # another disc meanwhile: leave it
+                self._disc.id = own
+        return own
+
+    def _show_cover(self, disc_id: str, cover: str) -> None:
+        """The disc with this id has this cover now (as Disc.cover): the one being made, the Done
+        screen's (the same disc, once burned) and the library's."""
+        with self._lock:
+            if self._disc.id == disc_id:
+                self._disc.cover = cover
+            if self._done and self._done.get("id") == disc_id:
+                self._done = {**self._done, "cover": cover}
+        try:
+            self._library.set_cover(disc_id, cover)
+        except OSError:
+            log.exception("couldn't keep the cover in the library")
+        self._changed()
+
+    def _cover_file(self, disc_id: str) -> Path | None:
+        return self._covers / f"{disc_id}.jpg" if valid_key(disc_id) else None
+
+    def _has_cover(self, disc_id: str) -> bool:
+        path = self._cover_file(disc_id)
+        return path is not None and path.is_file()
+
+    def cover_path(self, disc_id: str) -> Path | None:
+        """A disc's own cover, for the window (see server.py), if it has one."""
+        return self._cover_file(disc_id) if self._has_cover(disc_id) else None
+
+    def _carry_cover(self, from_id: str, to_id: str, cover: str) -> str:
+        """A disc kept under another id (see _keep_as) takes a copy of its cover. Returns its cover."""
+        if not cover or from_id == to_id:
+            return cover
+        source, dest = self._cover_file(from_id), self._cover_file(to_id)
+        try:
+            if source is None or dest is None:
+                return ""
+            shutil.copyfile(source, dest)
+        except OSError:
+            return ""
+        return cover
+
+    def _delete_cover(self, disc_id: str) -> None:
+        path = self._cover_file(disc_id)
+        if path is not None:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    def _tidy_covers(self) -> None:
+        """Covers of discs that aren't in the library: the disc being made when BurnIT last closed,
+        or a half-written one."""
+        try:
+            found = list(self._covers.iterdir())
+        except OSError:
+            return
+        kept = self._library.ids()
+        for path in found:
+            if path.suffix == ".jpg" and path.stem not in kept:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
     # ------------------------------------------------------------------ setup, engine, settings
 
     def finish_setup(self) -> dict:
@@ -1315,8 +1475,9 @@ class Controller:
                 return refuse("Wait for the songs that are downloading or copying to finish first.")
             keep = {t.key for t in self._disc.tracks if t.key}.union(*self._exporting)
             # Still holding the lock, so no download or copy can start while the files go.
-            freed = self._cache.clear(keep)
+            freed = self._cache.clear(keep, self._library.keys())  # the library's discs keep their songs' pictures
             self._audio_keys = self._cache.keys()
+            self._art_keys = self._cache.art_keys()
         self._notify(f"Cleared {freed / 1048576:.0f} MB of downloaded audio. This disc’s tracks were kept.")
         return ok()
 
@@ -1423,7 +1584,9 @@ class Controller:
                     return
                 if track.key and track.key in self._audio_keys:  # already downloaded once
                     track.status, track.progress = READY, 1.0
+                    picture = self._art_job(track)
                     self._changed()
+                    self._background(self._find_art, *picture)
                     return
                 track.status, track.progress = DOWNLOADING, 0.0
                 info = TrackInfo(track.url, track.title, track.artist, track.duration,
@@ -1485,6 +1648,7 @@ class Controller:
                 # the disc goes by the copy's real length.
                 track.duration = real or track.duration
         self._changed()
+        self._background(self._find_art, info.key, info, local, number)
 
     def _read_files(self, track_ids: list[str]) -> None:
         """Read each new file's tags (its song name, artist and length), then start copying it in."""
@@ -1579,6 +1743,62 @@ class Controller:
             if not self._ffmpeg.available:
                 raise
             raise EngineError("file", f"Couldn’t read the music in “{src.name}”. It may be damaged.") from e
+
+    @staticmethod
+    def _art_job(track: Track) -> tuple:
+        """Call with the lock held. What _find_art needs for this track."""
+        info = TrackInfo(track.url, track.title, track.artist, track.duration, track.key)
+        return track.key, info, Path(track.path) if track.source == "file" else None, track.disc_track
+
+    def _find_art(self, key: str, info: TrackInfo | None, local: Path | None, number: int = 0) -> None:
+        """A song's picture, if it hasn't one yet: a YouTube video's thumbnail, or a music file's
+        own artwork (else a picture of the album's cover in its folder). A copy off a CD has none.
+        Never holds anything up: without one, the disc's cover is drawn from colours instead."""
+        if not valid_key(key) or not self._ffmpeg.available:
+            return
+        with self._lock:
+            if key in self._art_keys or key in self._art_busy:
+                return
+            self._art_busy.add(key)
+        got = False
+        try:
+            dest = self._cache.art(key)
+            if local is not None:
+                got = self._file_art(local, number, dest)
+            elif info is not None and looks_like_youtube(info.url):
+                got = self._engines.downloader.artwork(info, dest)
+        except Exception:
+            log.exception("finding a song's picture failed")
+        with self._lock:
+            self._art_busy.discard(key)
+            if got:
+                self._art_keys.add(key)
+        if got:
+            self._changed()
+
+    def _file_art(self, src: Path, number: int, dest: Path) -> bool:
+        """A music file's own artwork, or else a picture of the album's cover beside it (also for
+        a disc image's tracks): cover.jpg, folder.jpg, front.png and the like."""
+        if not is_cue(str(src)):
+            picture = self._ffmpeg.probe(src).get("picture", -1)
+            if picture >= 0:
+                try:
+                    self._ffmpeg.square_picture(src, dest, ART_SIZE, stream=picture)
+                    return True
+                except EngineError:
+                    pass
+        try:
+            beside = [p for p in src.parent.iterdir()
+                      if p.suffix.lower() in PICTURES and p.stem.lower() in FOLDER_ART and p.is_file()]
+        except OSError:
+            return False
+        for p in sorted(beside, key=lambda p: (FOLDER_ART.index(p.stem.lower()), p.name)):
+            try:
+                self._ffmpeg.square_picture(p, dest, ART_SIZE)
+                return True
+            except EngineError:
+                continue
+        return False
 
     def _cached(self, key: str, meta: dict | None, duration: float) -> None:
         """Note a newly cached track: its loudness and length go next to the audio."""
@@ -2297,13 +2517,13 @@ class Controller:
                 self._finish_cancel(ruined)
                 return
             self._note("== Stopped: no copies were burned")
+            self._refresh_drives()
             with self._lock:
                 if self._phase in (BURNING, NO_DISC, BURN_FAILED):
                     self._phase = IDLE
                 self._burn, self._failure, self._burning_spans, self._image = None, None, [], None
                 self._set_notice("Stopped. No copies were burned.")
                 self._end_run()
-            self._refresh_drives()
             self._changed()
             return
         speed = results[-1][0]
@@ -2394,7 +2614,7 @@ class Controller:
         with self._lock:
             written = [t for t in self._disc.tracks if t.id in set(self._burning_ids)]
             tracks = [library_track(t) for t in written]
-            disc, name, mode = self._disc, self._disc.name, self._disc.mode
+            disc, name, mode, cover = self._disc, self._disc.name, self._disc.mode, self._disc.cover
             run = self._run or {}
             total = run.get("total") or (self._burn["total"] if self._burn else 0.0)
             started = run.get("started") or (self._burn or {}).get("started") or time.monotonic()
@@ -2402,12 +2622,15 @@ class Controller:
             job = run.get("image")
         if job is not None:  # a disc image isn't music: it doesn't go in the library
             entry_id, saved, name, mode, total = uuid.uuid4().hex[:10], True, job["name"], "iso", job["seconds"]
+            cover = ""
             tracks = [{"title": job["name"], "artist": f"Disc image · {image.megabytes(job['bytes'])}",
                        "duration": job["seconds"], "color": 0}]
             written = []
         else:
             try:  # one saved for later becomes the disc burned
-                entry_id = self._library.put(self._keep_as(disc.id), name, mode, tracks, total, burned=True)["id"]
+                entry_id = self._keep_as(disc.id)
+                cover = self._carry_cover(disc.id, entry_id, cover)
+                entry_id = self._library.put(entry_id, name, mode, tracks, total, burned=True, cover=cover)["id"]
                 saved = True
                 with self._lock:
                     if self._disc is disc:
@@ -2415,7 +2638,7 @@ class Controller:
             except Exception:  # a full disk, say: the CD is fine, so say so and keep the audio for another go
                 log.exception("saving the disc to the library failed")
                 self._note("Couldn’t save the disc to the library: " + traceback.format_exc().strip().splitlines()[-1])
-                entry_id, saved = uuid.uuid4().hex[:10], False
+                entry_id, saved, cover = uuid.uuid4().hex[:10], False, ""
         if saved and job is None and not self._settings.get("keep_audio"):
             # Downloads can come back, and so can files still on this computer. Copies of a CD,
             # or of a file that's gone (a USB stick taken out, say), can't.
@@ -2429,6 +2652,7 @@ class Controller:
                 for t in written:
                     if t.key not in kept and t.status == READY:
                         t.status = SAVED
+        self._refresh_drives()  # the disc just burned isn't blank any more, by the time it says so
         with self._lock:
             if not saved:
                 self._set_notice("The disc is fine, but BurnIT couldn’t save it to your library. "
@@ -2436,7 +2660,7 @@ class Controller:
             self._done = {
                 "id": entry_id, "name": name, "mode": mode, "count": len(tracks),
                 "total": total, "took": took, "speed": speed, "tracks": tracks,
-                "colors": [t["color"] for t in tracks[:4]],
+                "colors": [t["color"] for t in tracks[:4]], "cover": cover,
                 "checked": checked,  # the disc was read back after burning, and it was fine
                 "unchecked": unchecked,  # why it wasn't, when the setting asked for it
                 "copies": copies, "wanted": wanted, "skipped": skipped,
@@ -2450,7 +2674,6 @@ class Controller:
             else:
                 self._phase = DONE
             self._burn, self._burning_spans = None, []
-        self._refresh_drives()
         self._changed()
 
     def _note(self, text: str) -> None:
@@ -2461,10 +2684,10 @@ class Controller:
 
     def _finish_cancel(self, ruined: bool) -> None:
         self._note(f"== Cancelled{' (the disc can’t be used now)' if ruined else ' (the disc wasn’t touched)'}")
+        self._refresh_drives()
         with self._lock:
             self._phase, self._burn, self._image = IDLE, None, None
             self._burning_spans = []
-        self._refresh_drives()
         if ruined:
             self._notify("Burn stopped. That CD-R can’t be used now, so grab a fresh one.")
         else:
@@ -2478,6 +2701,7 @@ class Controller:
         with self._lock:
             several = slot is not None and len((self._burn or {}).get("burners") or []) > 1
         self._note(f"== Failed{when}{' in ' + slot['drive'] if several else ''}: {error.message}")
+        self._refresh_drives()  # the ruined disc isn't blank any more, by the time the window says so
         with self._lock:
             b = slot or self._burn or {}
             if slot:
@@ -2504,7 +2728,6 @@ class Controller:
             }
             self._phase, self._burn = BURN_FAILED, None
             self._burning_spans = []
-        self._refresh_drives()
         self._changed()
 
     def _slow_down(self, on: tuple[str, str], b: dict, which: str) -> None:
@@ -2667,7 +2890,11 @@ class Controller:
         return thread
 
     def _changed(self) -> None:
-        self._publish(self.snapshot())
+        # Under the lock, so the snapshot taken last is the one sent last: else one thread's
+        # older snapshot could be sent after another's newer one, and the window would show it.
+        # (The publisher never calls back in here, so this can't deadlock.)
+        with self._lock:
+            self._publish(self.snapshot())
 
     def _notify(self, text: str, tone: str = "info") -> None:
         with self._lock:

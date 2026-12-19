@@ -802,7 +802,13 @@ def test_reading_a_music_files_tags():
       title           : Stream title
 """
     assert parse_probe(text) == {"duration": 201.5, "title": "Song Title", "artist": "The Band", "audio": True,
-                                 "codec": "aac"}
+                                 "codec": "aac", "picture": -1}
+    with_art = parse_probe(text + "  Stream #0:1[0x0]: Video: mjpeg (Baseline), yuvj444p(pc), 500x500, 90k tbn (attached pic)\n")
+    assert with_art["picture"] == 0  # the song's own artwork: the first picture
+    video = text + "  Stream #0:1: Video: h264 (High), yuv420p, 1920x1080, 25 fps\n"
+    assert parse_probe(video)["picture"] == -1  # a music video's frames aren't artwork
+    both = video + "  Stream #0:2: Video: png, rgb24(pc), 600x600, 90k tbn (attached pic)\n"
+    assert parse_probe(both)["picture"] == 1
     untagged = parse_probe(text.replace("    title           : Song Title\n", ""))
     assert untagged["title"] == ""  # never a chapter's or a stream's
     assert not parse_probe("/x/notes.txt: Invalid data found when processing input")["audio"]
@@ -883,3 +889,41 @@ def test_the_demo_reads_a_burned_disc_image_as_a_data_disc(tmp_path):
                         lambda f: None, threading.Event())
     with pytest.raises(EngineError, match="no music"):
         engines.reader.read("D:")
+
+
+@pytest.mark.skipif(not Ffmpeg().available, reason="ffmpeg isn't available")
+def test_a_youtube_songs_picture_is_its_thumbnail_cut_square(tmp_path, monkeypatch):
+    from burnit.engines import ytdlp
+
+    ffmpeg = Ffmpeg()
+    asked = []
+
+    def fetch(url, dest, timeout=60):
+        asked.append(url)
+        if "maxresdefault" in url:  # an older video has no HD thumbnail
+            raise EngineError("network", "404")
+        # 480x360: a 16:9 picture (red) in black bars
+        ffmpeg.run(["-y", "-f", "lavfi", "-i", "color=c=black:s=480x360", "-vf",
+                    "drawbox=x=0:y=45:w=480:h=270:color=red:t=fill", "-frames:v", "1", "-f", "image2", str(dest)])
+
+    monkeypatch.setattr(ytdlp, "fetch", fetch)
+    engine = ytdlp.YtDlp(tools=None, ffmpeg=ffmpeg, work_dir=tmp_path / "work")
+    dest = tmp_path / "art" / "abcdefghijk.jpg"
+    assert engine.artwork(TrackInfo("https://www.youtube.com/watch?v=abcdefghijk", "Song", "", 200), dest)
+    assert asked == ["https://i.ytimg.com/vi/abcdefghijk/maxresdefault.jpg", "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg"]
+    corner = ffmpeg.output(["-i", str(dest), "-vf", "crop=8:8:0:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    assert corner[0] > 120 and corner[1] < 40  # red to the corner: the black bars are cut off
+    assert picture_size(ffmpeg, dest) == (720, 720)
+    assert not list((tmp_path / "work").iterdir())  # nothing left behind
+    asked.clear()
+    assert not engine.artwork(TrackInfo("https://www.youtube.com/watch?v=../../x", "Song", "", 200), dest)
+    assert asked == []  # not a video id: never asked for
+
+
+def picture_size(ffmpeg, path):
+    import re
+    import subprocess
+
+    text = subprocess.run([ffmpeg.exe, "-hide_banner", "-i", str(path)], capture_output=True, text=True).stderr
+    width, height = re.search(r"Video: .*?, (\d+)x(\d+)", text).groups()
+    return int(width), int(height)
