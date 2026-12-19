@@ -32,12 +32,14 @@ class Library:
             write_json(self._path, self._entries)
         return entry
 
-    def put(self, disc_id: str, name: str, mode: str, tracks: list[dict], total: float, burned: bool) -> dict:
+    def put(self, disc_id: str, name: str, mode: str, tracks: list[dict], total: float, burned: bool,
+            cover: str = "") -> dict:
         """Keep a disc under this id, first on the shelf: burned just now, or saved to burn later.
-        One kept under the same id before (saved for later, say) is replaced."""
+        One kept under the same id before (saved for later, say) is replaced. cover: as Disc.cover."""
         now = datetime.now().isoformat(timespec="seconds")
         entry = {"id": disc_id, "name": name, "mode": mode, "burned_at": now if burned else "",
-                 **({} if burned else {"saved_at": now}), "total": round(total, 1), "tracks": tracks}
+                 **({} if burned else {"saved_at": now}), "total": round(total, 1), "tracks": tracks,
+                 **({"cover": cover} if cover else {})}
         with self._lock:
             entries = [entry] + [e for e in self._entries if e.get("id") != disc_id]
             write_json(self._path, entries)
@@ -56,6 +58,23 @@ class Library:
             entry["name"] = name
             write_json(self._path, self._entries)
         return True
+
+    def set_cover(self, disc_id: str, cover: str) -> bool:
+        """A disc's own cover picked, or ("") taken off again (see Disc.cover)."""
+        with self._lock:
+            entry = next((e for e in self._entries if e.get("id") == disc_id), None)
+            if entry is None:
+                return False
+            if cover:
+                entry["cover"] = cover
+            else:
+                entry.pop("cover", None)
+            write_json(self._path, self._entries)
+        return True
+
+    def ids(self) -> set[str]:
+        with self._lock:
+            return {str(e.get("id")) for e in self._entries}
 
     def remove(self, disc_id: str) -> bool:
         """Forget a disc. Its downloaded audio stays, as other discs may use it too."""
@@ -89,6 +108,7 @@ class Library:
                     "total": e.get("total", 0),
                     "count": len(e.get("tracks", [])),
                     "colors": [t.get("color", i) for i, t in enumerate(e.get("tracks", [])[:4])],
+                    "cover": str(e.get("cover") or ""),
                     # enough to spin the disc and hear it: which audio, how long, what colour
                     "tracks": [{"key": str(t.get("key") or ""), "duration": float(t.get("duration") or 0),
                                 "color": t.get("color", i)} for i, t in enumerate(e.get("tracks", []))],

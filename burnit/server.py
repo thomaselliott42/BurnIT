@@ -7,6 +7,8 @@ open in a normal browser can't guess its way to your downloads.
 Songs are kept in the format they came in (see Ffmpeg.store). The page says which formats
 its window can play (?can=webm,m4a,mp3,flac); one it can't is played from a FLAC or WAV
 copy made the first time it's asked for, in the cache's play folder.
+
+Pictures for the covers are there too: a song's (/art/<key>) and a disc's own (/cover/<disc id>).
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import os
 import secrets
 import threading
 from pathlib import Path
+from typing import Callable
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
@@ -52,6 +55,8 @@ class AppServer:
         self._httpd = None
         self._copying: dict[str, threading.Lock] = {}
         self._copying_lock = threading.Lock()
+        # A disc's own cover, by its id, if it has one: the controller's cover_path, once it's made.
+        self.covers: Callable[[str], Path | None] = lambda disc_id: None
         self.app = self._routes()
 
     def _routes(self) -> bottle.Bottle:
@@ -106,6 +111,18 @@ class AppServer:
             bottle.response.set_header("X-Start", f"{at:.3f}")  # where it starts: earlier than asked near the end
             return data
 
+        @app.get("/media/<token>/art/<key>")
+        def art(token: str, key: str):
+            self._check(token)
+            if not valid_key(key):
+                bottle.abort(404, "not found")
+            return self._picture(self.cache.art(key))
+
+        @app.get("/media/<token>/cover/<disc_id>")
+        def cover(token: str, disc_id: str):
+            self._check(token)
+            return self._picture(self.covers(disc_id) if valid_key(disc_id) else None)
+
         @app.get("/<path:path>")
         def files(path: str):
             mimetype = TYPES.get(Path(path).suffix.lower()) or mimetypes.guess_type(path)[0] or "application/octet-stream"
@@ -116,8 +133,21 @@ class AppServer:
 
         return app
 
+    def _check(self, token: str) -> None:
+        if not secrets.compare_digest(token, self.token):
+            bottle.abort(404, "not found")
+
+    @staticmethod
+    def _picture(path: Path | None):
+        if path is None or not path.is_file():
+            bottle.abort(404, "no picture")
+        response = bottle.static_file(path.name, root=str(path.parent), mimetype="image/jpeg")
+        response.set_header("Cache-Control", "no-cache")  # a song's picture can arrive later, or be fetched again
+        return response
+
     def _source(self, token: str, key: str) -> Path:
-        if not secrets.compare_digest(token, self.token) or not valid_key(key):
+        self._check(token)
+        if not valid_key(key):
             bottle.abort(404, "not found")
         src = self.cache.path(key)
         if not src.is_file():

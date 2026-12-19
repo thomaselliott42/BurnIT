@@ -158,7 +158,7 @@
   function shelfCard(st, ui, e) {
     var id = esc(e.id), name = esc(e.name);
     var fill = Math.min(100, Math.round(100 * e.total / capacityFor(e.mode, st)));
-    var spinner = '<span class="spinner" data-spin="shelf" data-grab data-id="' + id + '">' + B.disc.collage(e.colors, e.id) + '</span>';
+    var spinner = '<span class="spinner" data-spin="shelf" data-grab data-id="' + id + '">' + B.disc.collage(e.colors, e.id, B.disc.pictures(e)) + '</span>';
     var when = e.burned_at ? B.date(e.burned_at) : 'saved ' + B.date(e.saved_at);  // not burned yet: saved for later
     var meta = '<span class="muted small">' + esc(B.plural(e.count, 'track') + ' · ' + fmt(e.total) + ' · ' + when) + '</span>';
     var bar = '<span class="fill-bar" aria-hidden="true"><span style="width:' + fill + '%"></span></span>';
@@ -353,8 +353,13 @@
       later: function (st) {
         if (!st.disc.tracks.some(function (t) { return t.status !== 'error'; })) { return ''; }
         var saved = st.library.some(function (e) { return e.id === st.disc.id && !e.burned_at; });
-        return '<span class="muted small">' + (saved ? 'It’s saved in your library for later.' : 'Not burning it yet?') + '</span>' +
+        var kept = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
+        var cover = B.disc.collage(kept.slice(0, 4).map(function (t) { return t.color; }), st.disc.id, B.disc.pictures(st.disc));
+        return '<span class="later-cover" title="' + (st.disc.cover ? 'Your own cover' : 'The cover, from the songs’ pictures') + '">' + cover + '</span>' +
+          '<span class="muted small">' + (saved ? 'It’s saved in your library for later.' : 'Not burning it yet?') + '</span>' +
           '<button class="btn-ghost btn-small" data-action="saveForLater">' + I.download + (saved ? 'Save changes' : 'Save for later') + '</button>' +
+          '<button class="btn-ghost btn-small" data-action="chooseDiscCover">' + I.folder + (st.disc.cover ? 'Change the cover' : 'Use your own cover') + '</button>' +
+          (st.disc.cover ? '<button class="btn-ghost btn-small" data-action="removeDiscCover">Use the songs’ covers</button>' : '') +
           '<button class="btn-ghost btn-small" data-action="saveDiscCover">' + I.image + 'Save the cover</button>' +
           '<button class="btn-ghost btn-small" data-action="printDiscInsert">' + I.printer + 'Print a case insert</button>';
       },
@@ -561,10 +566,17 @@
   };
 
   /* ------------------------------------------------------------------ Burn complete */
-  function actionRow(tone, icon, title, sub, action, label) {
+  function actionRow(tone, icon, title, sub, action, label, more) {
     return '<div class="action-row"><span class="tile ' + tone + '" aria-hidden="true">' + icon + '</span>' +
       '<span class="t2"><span class="row-title" style="font-size:15px">' + title + '</span><span class="muted small">' + sub + '</span></span>' +
-      '<button class="btn-ghost btn-small" data-action="' + action + '">' + label + '</button></div>';
+      (more || '') + '<button class="btn-ghost btn-small" data-action="' + action + '">' + label + '</button></div>';
+  }
+
+  /* What the Done screen's cover is made of, in words. */
+  function coverWords(d) {
+    var art = (d.art || []).length;
+    return d.cover ? 'your own cover.' : art >= 4 ? 'this cover, made from four of its songs’ pictures.'
+      : art ? 'this cover, its first song’s picture.' : 'this cover, made from ' + (d.count >= 4 ? 'the first four tracks.' : 'its tracks.');
   }
 
   S.done = {
@@ -581,11 +593,11 @@
       var copies = (d.wanted || 1) < 2 ? '' : (d.copies === d.wanted ? d.copies + ' copies' : d.copies + ' of ' + d.wanted + ' copies' + (d.skipped ? ' (' + d.skipped + ' skipped)' : '')) + ' of ';
       var stats = iso ? capital(copies + 'the disc image, burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) + '.')
         : copies + B.plural(d.count, 'track') + ', ' + fmt(d.total) + ', burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) +
-        '. It’s saved in your library with this cover, made from ' + (d.count >= 4 ? 'the first four tracks.' : 'its tracks.');
+        '. It’s saved in your library with ' + coverWords(d);
       return '<div class="page">' +
         '<section class="card hero" style="gap:48px">' +
           '<div class="hero-art">' + stars() +
-            '<div class="pop" style="width:300px;height:300px"><div class="spinner" style="width:100%;height:100%" data-spin="done"' + (iso ? '' : ' data-grab') + '>' + B.disc.collage(d.colors, d.id) + '</div></div></div>' +
+            '<div class="pop" style="width:300px;height:300px"><div class="spinner" style="width:100%;height:100%" data-spin="done"' + (iso ? '' : ' data-grab') + '>' + B.disc.collage(d.colors, d.id, B.disc.pictures(d)) + '</div></div></div>' +
           '<div class="hero-text" style="gap:16px">' +
             '<p class="chip caps ok">' + I.check + badges + '</p>' +
             '<h1 class="h1-xl" style="font-size:48px">' + esc(d.name) + ' is ready</h1>' +
@@ -606,7 +618,10 @@
             (iso ? '' : '<tfoot><tr><td><br></td><th scope="row">Total' + (d.mode === 'audio' ? ', with 2-second gaps' : '') + '</th><td class="num">' + fmt(d.total) + '</td></tr></tfoot>') + '</table>' +
           '</section>' +
           (iso ? '' : '<section class="card side" aria-labelledby="extras-h"><h2 id="extras-h">Make it official</h2><div>' +
-            actionRow('pink', I.image, 'Save the cover', 'The collage as a picture, to print or share', 'saveCover', 'Save') +
+            actionRow('plain', I.folder, d.cover ? 'Your own cover' : 'Use your own cover',
+              d.cover ? 'Pick another, or remove it' : 'A picture of yours instead', 'chooseCover',
+              d.cover ? 'Change' : 'Choose', d.cover ? '<button class="btn-ghost btn-small" data-action="removeCover">Remove</button>' : '') +
+            actionRow('pink', I.image, 'Save the cover', 'The cover as a picture, to print or share', 'saveCover', 'Save') +
             actionRow('info', I.printer, 'Print a case insert', 'The cover and tracklist, to cut out for a jewel case', 'printInsert', 'Print') +
             actionRow('ok', I.copy, 'Copy the tracklist', 'Paste it into a message or a post', 'copyTracklist', 'Copy') +
           '</div></section>') +

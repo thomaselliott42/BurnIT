@@ -15,6 +15,7 @@ minis, and a second burner (empty to start with) to burn copies on both at once.
 
 from __future__ import annotations
 
+import tempfile
 import threading
 import time
 import zlib
@@ -22,6 +23,7 @@ from pathlib import Path
 
 from .. import cdtext
 from ..audio import Ffmpeg
+from ..cache import ART_SIZE
 from . import BurnItem, Cancelled, DiscTrack, Drive, EngineError, Engines, TrackInfo
 from .ytdlp import is_playlist_link, safe_key, video_id
 
@@ -42,6 +44,8 @@ SAMPLES = [
     ("Sunday Satellite", "Willa Grey", 279),
     ("Tidal Postcard", "Coastline Arcade", 250),
 ]
+
+ART_COLORS = ["23265E", "FF7A59", "F6E7C8", "7ED6C1", "B74BFF", "5C7A99", "FFC857", "2B1E5C", "E84A5F", "3BB273"]
 
 TOOLS = [
     ("yt-dlp", "yt-dlp", "Downloads the audio from YouTube links"),
@@ -117,6 +121,27 @@ class DemoDownloader:
             meta = None
         progress(1.0)
         return meta
+
+    def artwork(self, info: TrackInfo, dest: Path) -> bool:
+        """A made-up cover: a square of one colour on another, picked by the song's name."""
+        if not self._ffmpeg.available:
+            return False
+        h = zlib.crc32(info.title.encode("utf-8"))
+        n = len(ART_COLORS)
+        back = h % n
+        front = (back + 1 + (h >> 8) % (n - 1)) % n  # never the same as the back
+        back, front = f"0x{ART_COLORS[back]}", f"0x{ART_COLORS[front]}"
+        side = 240 + (h >> 16) % 240
+        with tempfile.TemporaryDirectory(prefix="burnit-art-") as tmp:
+            made = Path(tmp) / "art.png"
+            try:
+                self._ffmpeg.run(["-y", "-f", "lavfi", "-i", f"color=c={back}:s=720x720",
+                                  "-vf", f"drawbox=x={(720 - side) // 2}:y={(720 - side) // 3}:w={side}:h={side}"
+                                         f":color={front}:t=fill", "-frames:v", "1", str(made)], timeout=60)
+                self._ffmpeg.square_picture(made, dest, ART_SIZE)
+            except EngineError:
+                return False
+        return True
 
 
 class DemoBurner:

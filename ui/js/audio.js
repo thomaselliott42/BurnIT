@@ -87,7 +87,13 @@
     track: function (key, plain) {
       return B.audio.url('track', key, '?can=' + (plain ? 'wav' : playable()));
     },
-    hasServer: function () { return !!cfg.media; }
+    hasServer: function () { return !!cfg.media; },
+    /* A song's picture ('art', by its key) or a disc's own cover ('cover', by its id and which
+       one it is). The browser preview makes its own (see mock.js). */
+    picture: function (kind, key, version) {
+      if (cfg.media) { return B.audio.url(kind, key, version ? '?v=' + encodeURIComponent(version) : ''); }
+      return B.previewPicture ? B.previewPicture(kind, key, version) : '';
+    }
   };
 
   var canPlay = null;

@@ -56,3 +56,6 @@ class Disc:
     # Its id in the library once it's saved there or burned (a disc opened from the library takes
     # that one's), and the seed its cover's collage is drawn from.
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+    # A picture of the person's own as its cover, in place of its songs' pictures: which one
+    # (it changes with each picked, so the window shows the new one), or "" for none.
+    cover: str = ""

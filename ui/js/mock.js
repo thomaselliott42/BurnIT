@@ -32,6 +32,7 @@
     var listeners = [];
     var ids = 1, colorSeq = 0, noticeIds = 1;
     var audioKeys = {};  // what's "downloaded" in this session
+    var artKeys = {};  // the songs with a picture: YouTube ones once downloaded, or opened from the library
     var s = {
       phase: 'setup', burn: null, done: null, failure: null, notice: null, setupComplete: false, toolsBusy: false,
       media: 'used', inserted: false, burning: [], spans: [], skipFailed: false, attempts: {}, reading: false, lastBurn: null,
@@ -69,6 +70,40 @@
       try { var u = new URL(url); return u.searchParams.has('list') && !u.searchParams.has('v') && !/youtu\.be$/i.test(u.hostname); }
       catch (e) { return false; }
     }
+    /* The first four songs with a picture, as Python's Controller._art_of. */
+    function artOf(tracks) {
+      var found = [];
+      tracks.forEach(function (t) { if (t.key && artKeys[t.key] && found.length < 4 && found.indexOf(t.key) < 0) { found.push(t.key); } });
+      return found;
+    }
+    function giveArt(tracks) {
+      tracks.forEach(function (t) { if (t.key && (t.source || 'youtube') === 'youtube') { artKeys[t.key] = true; } });
+    }
+
+    /* The preview has no server for pictures: a song's is a square of one colour on another, as the
+       Python demo's (see DemoDownloader.artwork), and "your own" cover a sunset. */
+    var drawn = {};
+    B.previewPicture = function (kind, key, version) {
+      var name = kind + ':' + key + ':' + (version || '');
+      if (drawn[name]) { return drawn[name]; }
+      var canvas = document.createElement('canvas'), g = canvas.getContext('2d'), h = hash(name);
+      canvas.width = canvas.height = 240;
+      if (kind === 'cover') {
+        var sky = g.createLinearGradient(0, 0, 0, 240);
+        sky.addColorStop(0, '#2B1E5C'); sky.addColorStop(0.6, '#E84A5F'); sky.addColorStop(1, '#FFC857');
+        g.fillStyle = sky; g.fillRect(0, 0, 240, 240);
+        g.fillStyle = '#FFF3D6'; g.beginPath(); g.arc(120, 150, 46, 0, 2 * Math.PI); g.fill();
+        g.fillStyle = '#161827'; g.fillRect(0, 176, 240, 64);
+      } else {
+        var colors = ['#23265E', '#FF7A59', '#F6E7C8', '#7ED6C1', '#B74BFF', '#5C7A99', '#FFC857', '#2B1E5C', '#E84A5F', '#3BB273'];
+        var back = h % colors.length, front = (back + 1 + (h >>> 8) % (colors.length - 1)) % colors.length, side = 80 + (h >>> 16) % 80;
+        g.fillStyle = colors[back]; g.fillRect(0, 0, 240, 240);
+        g.fillStyle = colors[front]; g.fillRect((240 - side) / 2, (240 - side) / 3, side, side);
+      }
+      drawn[name] = canvas.toDataURL('image/jpeg', 0.9);
+      return drawn[name];
+    };
+
     function makeTrack(url) {
       var v = videoId(url);
       return { id: 'm' + (ids++), url: url, title: url, artist: '', duration: 0, status: 'resolving', progress: 0,
@@ -283,17 +318,19 @@
           tracks: s.disc.tracks.map(function (t) {
             var slot = lay.slots[t.id];
             return Object.assign({}, t, { fits: slot ? slot.fits : true, start: slot ? slot.start : null, end: slot ? slot.end : null,
-              has_audio: !!audioKeys[t.key], can_open: isYouTube(t.url) });
-          })
+              has_audio: !!audioKeys[t.key], can_open: isYouTube(t.url), art: !!artKeys[t.key] });
+          }),
+          cover: s.disc.cover || '', art: artOf(s.disc.tracks.filter(function (t) { return t.status !== 'error'; }))
         },
-        capacity: lay.summary, burn: s.burn ? Object.assign({}, s.burn, current()) : null, done: s.done, failure: s.failure, drives: drives(),
+        capacity: lay.summary, burn: s.burn ? Object.assign({}, s.burn, current()) : null,
+        done: s.done && Object.assign({}, s.done, { art: artOf(s.done.tracks) }), failure: s.failure, drives: drives(),
         image: s.image && s.phase !== 'idle' ? s.image : null,
         drive_choice: everyBurner() ? 'all' : burners()[0].id,
         copies: s.copies, run: s.run ? { copies: s.run.copies, copy: s.run.copy, round: s.run.round || 1, burned: s.run.burned,
                                          waiting: s.run.waiting, choosing: s.run.choosing } : null,
         library: library.map(function (e) {
           return { id: e.id, name: e.name, mode: e.mode, burned_at: e.burned_at, saved_at: e.saved_at || '', total: e.total, count: e.tracks.length,
-                   colors: e.tracks.slice(0, 4).map(function (t) { return t.color; }),
+                   colors: e.tracks.slice(0, 4).map(function (t) { return t.color; }), cover: e.cover || '', art: artOf(e.tracks),
                    tracks: e.tracks.map(function (t) { return { key: t.key, duration: t.duration, color: t.color, has_audio: !!audioKeys[t.key] }; }) };
         }),
         settings: settings, cd_text: { able: true, why: '' }, tools: s.tools, setup_complete: s.setupComplete, notice: s.notice, media: '', reading_disc: s.reading,
@@ -354,7 +391,7 @@
     }
     function download(id) {
       var t = find(id);
-      if (audioKeys[t.key]) { t.status = 'ready'; t.progress = 1; active -= 1; emit(); pump(); return; }
+      if (audioKeys[t.key]) { t.status = 'ready'; t.progress = 1; giveArt([t]); active -= 1; emit(); pump(); return; }
       t.status = 'downloading'; t.progress = 0;
       var attempt = (s.attempts[t.url] || 0) + 1;
       s.attempts[t.url] = attempt;
@@ -369,7 +406,7 @@
           stop(); fail(id, 'network', 'The connection dropped halfway through the download.'); return;
         }
         cur.progress = step / 20;
-        if (step >= 20) { cur.status = 'ready'; cur.progress = 1; audioKeys[cur.key] = true; stop(); }
+        if (step >= 20) { cur.status = 'ready'; cur.progress = 1; audioKeys[cur.key] = true; giveArt([cur]); stop(); }
         emit();
       }, 90);
     }
@@ -456,12 +493,23 @@
     function keep(id, tracks, total, burned) {
       var now = new Date().toISOString();
       var entry = { id: id, name: s.disc.name, mode: s.disc.mode, burned_at: burned ? now : '', saved_at: burned ? '' : now,
-                    total: total, tracks: tracks };
+                    total: total, tracks: tracks, cover: s.disc.cover || '' };
       library = [entry].concat(library.filter(function (e) { return e.id !== id; }));
       return entry;
     }
     function libraryTrack(t) {
       return { url: t.url, title: t.title, artist: t.artist, duration: t.duration, color: t.color, key: t.key, source: t.source, path: t.path || '' };
+    }
+
+    /* The id of the disc to give a cover of your own, as controller.py's _cover_of, or ''. */
+    function coverOf(which) {
+      if (which === 'disc') { s.disc.id = keepAs(s.disc.id); return s.disc.id; }  // opened from a burned disc: one of its own now
+      return which === 'done' && s.done && s.done.mode !== 'iso' ? s.done.id : '';
+    }
+    function showCover(id, cover) {
+      if (s.disc.id === id) { s.disc.cover = cover; }
+      if (s.done && s.done.id === id) { s.done.cover = cover; }
+      library.forEach(function (e) { if (e.id === id) { e.cover = cover; } });
     }
 
     /* Why there's no cover or insert for that disc (as controller.py's _cover_disc), or ''. */
@@ -490,6 +538,7 @@
         s.disc.id = entry.id;
         s.lastBurn = tracks;
         s.done = Object.assign({ id: entry.id, name: s.disc.name, mode: s.disc.mode, count: tracks.length, total: r.total, tracks: tracks,
+                                 cover: s.disc.cover || '',
                                  colors: tracks.slice(0, 4).map(function (t) { return t.color; }),
                                  checked: results.every(function (x) { return x.checked; }) }, run);
       }
@@ -803,7 +852,7 @@
         var entry = library.filter(function (e) { return e.id === id; })[0];
         if (!entry) { return refuse('That disc isn’t in your library any more.'); }
         if (s.phase === 'burning') { return refuse('Wait for this burn to finish first.'); }
-        s.disc = { id: entry.id, name: entry.name, mode: entry.mode, tracks: [], origin: null };
+        s.disc = { id: entry.id, name: entry.name, mode: entry.mode, tracks: [], origin: null, cover: entry.cover || '' };
         entry.tracks.forEach(function (item) {
           if (s.disc.tracks.some(function (t) { return t.url === item.url && item.url; })) { return; }
           var t = makeTrack(item.url);
@@ -819,6 +868,8 @@
         });
         s.phase = 'idle'; s.done = null; s.failure = null;
         emit();
+        var opened = s.disc;
+        setTimeout(function () { giveArt(opened.tracks); emit(); }, 600);  // songs saved before pictures were kept get theirs
         return ok();
       },
       edit_disc: function () {
@@ -964,6 +1015,20 @@
         if (!ready) { return refuse('No tracks are ready to save yet.'); }
         if (ready > MAX_TRACKS) { return refuse('A disc image holds at most ' + MAX_TRACKS + ' tracks. Remove ' + (ready - MAX_TRACKS) + ' to save one.'); }
         notify('Preview: a disc image of ' + B.plural(ready, 'track') + ' (a .cue and a .bin) would be saved where you pick.');
+        return ok();
+      },
+      choose_cover: function (which) {
+        var id = coverOf(which);
+        if (!id) { return refuse(which === 'done' ? 'There’s no finished disc to give a cover.' : 'BurnIT doesn’t know which disc that cover is for.'); }
+        showCover(id, 'v' + Date.now().toString(16));
+        notify('Your picture is the disc’s cover now. (Preview: the real app opens your file picker for it.)');
+        return ok();
+      },
+      remove_cover: function (which) {
+        var id = coverOf(which);
+        if (!id) { return refuse(which === 'done' ? 'There’s no finished disc to give a cover.' : 'BurnIT doesn’t know which disc that cover is for.'); }
+        showCover(id, '');
+        notify('The cover is made from the songs’ pictures again.');
         return ok();
       },
       save_cover: function (png, which) {

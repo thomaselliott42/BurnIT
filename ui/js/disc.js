@@ -59,9 +59,10 @@
     });
   }
 
-  /* A cover: four quadrants of simple shapes in the first four tracks' colours. Each shape is
-     [left, top, width, height] in % of its quadrant, and round (a circle), arch (round at the
-     top) or plain. The collage draws them with CSS; coverImage paints the same on a canvas. */
+  /* A cover: a picture of the person's own, or its songs' pictures (see pictures), or else four
+     quadrants of simple shapes in the first four tracks' colours. Each shape is [left, top, width,
+     height] in % of its quadrant, and round (a circle), arch (round at the top) or plain. The
+     collage draws them with CSS; coverImage paints the same on a canvas. */
   var SHAPES = [
     [20, 48, 60, 60, 'round'],
     [0, 62, 100, 16, ''],
@@ -95,8 +96,23 @@
       (s[4] === 'round' ? ';border-radius:50%' : s[4] === 'arch' ? ';border-radius:999px 999px 0 0' : '');
   }
 
-  function collage(colors, seed) {
-    var html = quarters(colors, seed).map(function (q) {
+  /* The pictures a disc's cover is made of (their URLs): its own cover, else its songs' pictures,
+     four of them or the first alone when fewer have one, else none. item: the disc being made, a
+     library entry or the Done screen's disc, with its id, cover (see Disc.cover) and art (the keys
+     of the songs with a picture, as Controller._art_of gives them). */
+  function pictures(item) {
+    if (!item) { return []; }
+    if (item.cover) { return [B.audio.picture('cover', item.id, item.cover)].filter(Boolean); }
+    var art = (item.art || []).map(function (key) { return B.audio.picture('art', key); }).filter(Boolean);
+    return art.length >= 4 ? art.slice(0, 4) : art.slice(0, 1);
+  }
+
+  function collage(colors, seed, pics) {
+    pics = pics || [];
+    var html = pics.length ? pics.map(function (url) {
+      return '<div class="q' + (pics.length === 1 ? ' whole' : '') + '" style="background:#161827 url(\'' + B.esc(url) +
+        '\') center / cover no-repeat"></div>';
+    }).join('') : quarters(colors, seed).map(function (q) {
       return '<div class="q" style="background:' + q.ground + '">' +
         '<div class="s" style="' + shapeCss(q.shape) + ';background:' + q.color + '"></div></div>';
     }).join('');
@@ -104,12 +120,41 @@
       '<div class="sheen"></div><div class="hub"></div></div>';
   }
 
-  /* The cover as a square PNG (a data: URL), size pixels across: the collage's four quadrants,
-     without the disc's hole and shine, to save or print on a case insert. */
-  function coverImage(colors, seed, size) {
-    var canvas = document.createElement('canvas'), q = size / 2;
-    canvas.width = canvas.height = size;
-    var g = canvas.getContext('2d');
+  /* The cover as a square PNG (a promise of a data: URL), size pixels across: as the collage,
+     without the disc's hole and shine, to save or print on a case insert. A picture that won't
+     load leaves the shapes instead. */
+  function coverImage(colors, seed, size, pics) {
+    return Promise.all((pics || []).map(loadPicture)).then(function (imgs) {
+      var canvas = document.createElement('canvas');
+      canvas.width = canvas.height = size;
+      var g = canvas.getContext('2d');
+      if (imgs.length && imgs.every(Boolean)) {
+        var n = imgs.length === 1 ? 1 : 2, cell = size / n;
+        imgs.forEach(function (img, i) { drawSquare(g, img, (i % n) * cell, Math.floor(i / n) * cell, cell); });
+      } else {
+        drawShapes(g, colors, seed, size);
+      }
+      return canvas.toDataURL('image/png');
+    });
+  }
+
+  function loadPicture(url) {
+    return new Promise(function (resolve) {
+      var img = new Image();
+      img.onload = function () { resolve(img); };
+      img.onerror = function () { resolve(null); };
+      img.src = url;
+    });
+  }
+
+  /* A picture cut square from its middle, as CSS's background-size: cover does. */
+  function drawSquare(g, img, x, y, side) {
+    var w = img.naturalWidth, h = img.naturalHeight, s = Math.min(w, h);
+    g.drawImage(img, (w - s) / 2, (h - s) / 2, s, s, x, y, side, side);
+  }
+
+  function drawShapes(g, colors, seed, size) {
+    var q = size / 2;
     quarters(colors, seed).forEach(function (part, i) {
       var x0 = (i % 2) * q, y0 = Math.floor(i / 2) * q, s = part.shape;
       var x = x0 + s[0] / 100 * q, y = y0 + s[1] / 100 * q, w = s[2] / 100 * q, h = s[3] / 100 * q;
@@ -138,7 +183,6 @@
       g.fill();
       g.restore();
     });
-    return canvas.toDataURL('image/png');
   }
 
   /* The other way round: how far into the disc's music a point at radius r% is. */
@@ -147,7 +191,7 @@
     return Math.max(0, Math.min(1, share)) * capacity;
   }
 
-  B.disc = { radius: radius, grooves: grooves, laserLeft: laserLeft, segmentsFor: segmentsFor, collage: collage,
+  B.disc = { radius: radius, grooves: grooves, laserLeft: laserLeft, segmentsFor: segmentsFor, collage: collage, pictures: pictures,
     coverImage: coverImage,
     timeAt: timeAt, INNER: INNER, OUTER: OUTER };
 })(window.BurnIT);
