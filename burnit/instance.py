@@ -7,6 +7,7 @@ file in the data folder, so it goes by itself when BurnIT quits or crashes.
 
 from __future__ import annotations
 
+import errno
 import sys
 from pathlib import Path
 
@@ -35,9 +36,11 @@ class InstanceLock:
                 import fcntl
 
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as e:
             f.close()
-            return False
+            # Held by another BurnIT. Any other error is a folder that can't be locked at all (on
+            # some network drives): run anyway rather than never open.
+            return sys.platform != "win32" and e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
         self._file = f
         return True
 

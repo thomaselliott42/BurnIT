@@ -724,8 +724,9 @@
   // is on the disc, loading, jumped (when the player was last moved to catch up), spin: how fast
   // the disc has been turning lately (seconds of music a second), moved: when it last turned}.
   // pos: where the player is in its song, as it last said. noise: the spin sound is on.
+  // loud: 1 while held, then how loud a let-go disc still is as it coasts (see coast).
   var scratch = { node: null, ready: null, token: 0, active: false, level: 0, win: null, pressed: null, needle: null,
-    loads: 0, loadId: -1, line: null, pos: null, noise: false };
+    loads: 0, loadId: -1, line: null, pos: null, noise: false, loud: 1 };
 
   function spinNoise() { return cfg.sounds && cfg.spinSound; }
 
@@ -865,7 +866,7 @@
       line.jumped = performance.now();
       send(node, got.buf, { type: 'load', key: x.key, start: got.start, pos: pos });
       scratch.level = SCRATCH_MUSIC_LEVEL;
-      node.port.postMessage({ type: 'gain', value: scratch.level });
+      sendLevel(node);
       sync();
     }, function () {
       line.loading = false;
@@ -982,12 +983,18 @@
     node.port.postMessage(msg, channels.map(function (a) { return a.buffer; }));
   }
 
+  /* The held disc's level, as loud as a coasting disc still is: a sound that loads while it
+     slows (the next song, or the spin sound) comes in at that, not at full level. */
+  function sendLevel(node) {
+    node.port.postMessage({ type: 'gain', value: scratch.level * scratch.loud });
+  }
+
   function playNoise(node) {
     scratch.win = null;
     scratch.noise = true;
     send(node, crackle(), { type: 'load', start: 0, pos: 0, loop: true, noise: true });
     scratch.level = SPIN_NOISE_LEVEL;
-    node.port.postMessage({ type: 'gain', value: scratch.level });
+    sendLevel(node);
   }
 
   B.scratch = {
@@ -998,6 +1005,7 @@
       var token = ++scratch.token;
       scratch.active = true;
       scratch.level = 0;  // silent until the sound has loaded
+      scratch.loud = 1;  // held: full level (see coast)
       scratch.line = source && source.line ? { tracks: source.line.tracks, t: source.line.t, loading: false, jumped: 0,
         spin: 0, moved: 0 } : null;
       scratch.pos = null;
@@ -1027,7 +1035,7 @@
           w.asked = -1e9;
           scratch.pos = at;
           scratch.level = SCRATCH_MUSIC_LEVEL;
-          node.port.postMessage({ type: 'gain', value: scratch.level });
+          sendLevel(node);
           sync();
           return;
         }
@@ -1044,7 +1052,7 @@
           scratch.pos = at;
           send(node, buf, { type: 'load', key: source.key, start: got.start, pos: at });
           scratch.level = SCRATCH_MUSIC_LEVEL;
-          node.port.postMessage({ type: 'gain', value: scratch.level });
+          sendLevel(node);
           sync();  // the needle may have moved on while it loaded
         }, function () {
           if (scratch.line) { scratch.line.loading = false; }
@@ -1099,7 +1107,8 @@
     coast: function (value, loudness) {
       if (!scratch.node || !scratch.active) { return; }
       scratch.node.port.postMessage({ type: 'rate', value: Math.max(-PLAY_MAX, Math.min(PLAY_MAX, value)) });
-      scratch.node.port.postMessage({ type: 'gain', value: Math.max(0, Math.min(1, loudness)) * scratch.level });
+      scratch.loud = Math.max(0, Math.min(1, loudness));
+      sendLevel(scratch.node);
     },
     /* for the tests: whether a disc's sound is on */
     busy: function () { return scratch.active; }

@@ -8,6 +8,7 @@ believed if the system gave it to pywebview, and then only once.
 
 from __future__ import annotations
 
+import logging
 import urllib.parse
 
 
@@ -41,11 +42,15 @@ class NativeDrops(list):
 
 
 def install() -> NativeDrops:
-    """Put a NativeDrops where pywebview keeps its dropped paths."""
-    from webview.dom import _dnd_state
-
+    """Put a NativeDrops where pywebview keeps its dropped paths. That's inside pywebview, so a
+    version that keeps them elsewhere only stops drops: each one then says to use Add files."""
     drops = NativeDrops()
-    _dnd_state["paths"] = drops
+    try:
+        from webview.dom import _dnd_state
+
+        _dnd_state["paths"] = drops
+    except Exception:
+        logging.getLogger(__name__).warning("Couldn't take over pywebview's dropped files", exc_info=True)
     return drops
 
 

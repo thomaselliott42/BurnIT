@@ -121,3 +121,4 @@ def test_pictures_need_the_secret_token_too(server, tmp_path):
     assert get(server.url + server.media_base + "/cover/disc1")[2].endswith(b"cover")
     assert get(server.url + server.media_base + "/cover/disc2")[0] == 404
     assert get(server.url + "/media/wrongtoken/cover/disc1")[0] == 404
+    assert get(server.url + "/media/%C3%A9t%C3%A9/cover/disc1")[0] == 404  # not a 500

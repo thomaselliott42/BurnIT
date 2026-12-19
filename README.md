@@ -52,7 +52,7 @@ a minute.
 
 ## What it does
 
-![Burning a new CD: seven songs fill the disc, with 39 minutes still free](docs/burn.png)
+![Burning a new CD: seven songs take up 38 minutes of the disc, with 41 minutes still free](docs/burn.png)
 
 - **Burn a new CD.** Paste a YouTube link or a playlist link, press Ctrl+V (⌘V on a Mac) anywhere,
   or drop a link on the window. Songs already on your computer work too: click **Add files**, or
@@ -116,7 +116,7 @@ is burned, and demo discs and settings are kept apart from real ones.
 | System | Burning uses | Reading a disc for "Edit a disc" uses |
 |---|---|---|
 | Windows 10/11 | Windows' own burning service (IMAPI2) | the drive directly |
-| macOS 11+ | `drutil`, built into macOS | the AIFF files macOS shows for an audio CD |
+| macOS 12+ | `drutil`, built into macOS | the AIFF files macOS shows for an audio CD |
 | Linux | `wodim` or `cdrecord` | `cdparanoia` |
 
 MP3 CDs on Linux also need `genisoimage`. Settings › Download engine and burning shows anything
@@ -188,6 +188,11 @@ ui/ (HTML, CSS, JS)  ──commands──▶  burnit/api.py ─▶ burnit/contro
 | `burnit/library.py` | Your previously burnt discs, kept so you can burn them again, and discs saved for later |
 | `burnit/cache.py` | The downloaded audio kept on this computer, and the songs' pictures |
 | `burnit/capacity.py` | Works out what fits on a disc |
+| `burnit/image.py` | Disc images: saving CUE/BIN, reading .cue files, checking an .iso |
+| `burnit/insert.py` | The printable case insert |
+| `burnit/cdtext.py` | Song names written onto audio CDs |
+| `burnit/speeds.py` | The burn speed each burner remembers |
+| `burnit/burnlog.py` | A record of each burn, for Copy details |
 | `burnit/drops.py` | Which dropped files the system really dropped, so the page can't make up a path |
 | `burnit/procs.py` | Starting helper programs, and stopping them along with everything they started |
 | `burnit/awake.py` | Keeping the computer awake while a disc burns |
@@ -199,10 +204,13 @@ ui/ (HTML, CSS, JS)  ──commands──▶  burnit/api.py ─▶ burnit/contro
 | `burnit/engines/demo.py` | The pretend engine behind `--demo` |
 | `ui/js/audio.js`, `spin.js` | Sound effects, previews, listening, and turnable discs |
 | `ui/js/screens.js`, `app.js` | The screens, and turning clicks into commands |
+| `ui/js/disc.js` | Drawing discs, their rings and their covers |
+| `ui/js/mock.js` | The pretend backend for opening the screens in a browser |
 | `BurnIT.spec`, `packaging/` | The PyInstaller recipe and the app icon |
 
-Downloads are kept as FLAC, which is lossless. Their loudness is measured on the way in, so "Even
-out volume" is a single clean gain change at burn time, with no squashing. Turning off "Keep
+Downloads are kept as they came, so nothing is converted twice, and songs copied off a CD are kept
+as FLAC, which is lossless. Their loudness is measured on the way in, so "Even out volume" is a
+single clean gain change at burn time, with no squashing. Turning off "Keep
 downloaded audio" deletes downloads after a burn. Songs copied off a CD are always kept, because
 they can't be downloaded again.
 

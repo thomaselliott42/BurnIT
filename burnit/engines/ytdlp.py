@@ -134,10 +134,17 @@ class YtDlp:
             cmd += ["--ffmpeg-location", self._ffmpeg.exe]
         return cmd + list(args)
 
-    @staticmethod
-    def _env() -> dict:
+    def _env(self) -> dict:
         env = dict(os.environ)
         env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", NO_COLOR="1")
+        # yt-dlp unpacks itself into a temporary folder each time it starts, and one that's
+        # stopped can't tidy it away (on Windows): so it's one of ours, cleared at each start.
+        tmp = self._work / "tmp"
+        try:
+            tmp.mkdir(parents=True, exist_ok=True)
+            env.update(TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp))
+        except OSError:
+            pass
         return env
 
     def _json(self, *args: str, timeout: float = 180) -> dict:
@@ -234,7 +241,7 @@ class YtDlp:
                 got = work / f"thumbnail{i}.jpg"
                 try:
                     fetch(url.format(id=vid), got, timeout=20)
-                    self._ffmpeg.square_picture(got, dest, ART_SIZE, letterboxed=True)
+                    self._ffmpeg.square_picture(got, dest, ART_SIZE, letterboxed=True, whole=True)
                     return True
                 except EngineError:
                     continue

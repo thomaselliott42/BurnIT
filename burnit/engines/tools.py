@@ -14,7 +14,8 @@ SHA-256 sums published alongside them.
 from __future__ import annotations
 
 import hashlib
-import os
+import http.client
+import logging
 import platform
 import re
 import shutil
@@ -29,8 +30,12 @@ from pathlib import Path
 from typing import Callable
 
 from .. import __version__
-from ..audio import Ffmpeg, hidden_window
+from ..audio import Ffmpeg
+from ..procs import run_tool
+from ..storage import replace
 from . import EngineError
+
+log = logging.getLogger(__name__)
 
 YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
 DENO_RELEASES = "https://github.com/denoland/deno/releases/latest/download/"
@@ -101,12 +106,16 @@ def fetch(url: str, dest: Path, progress: Callable[[float], None] | None = None,
                 done += len(chunk)
                 if progress and total:
                     progress(min(1.0, done / total))
-        os.replace(tmp, dest)
-    except OSError as e:
+            if total and done < total:  # the connection closed early, without saying so
+                raise EngineError("network", f"The download of {dest.name} was cut short. Try again.")
+        replace(tmp, dest)
+    except (OSError, http.client.HTTPException, ValueError, EngineError) as e:
         try:
             tmp.unlink()
         except OSError:
             pass
+        if isinstance(e, EngineError):
+            raise
         raise EngineError("network", f"Couldn't download {dest.name}: {getattr(e, 'reason', e)}") from e
 
 
@@ -115,7 +124,7 @@ def fetch_text(url: str, timeout: float = 30) -> str:
     try:
         with urllib.request.urlopen(req, context=ssl_context(), timeout=timeout) as r:
             return r.read().decode("utf-8", "replace")
-    except OSError as e:
+    except (OSError, http.client.HTTPException, ValueError) as e:
         raise EngineError("network", f"Couldn't reach {url.split('/')[2]}: {getattr(e, 'reason', e)}") from e
 
 
@@ -145,8 +154,7 @@ def expected_sum(sums: str, name: str) -> str | None:
 def run_version(cmd: list[str]) -> str:
     """First line of a tool's --version output, or "" if it won't run."""
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
-                             **hidden_window())
+        out = run_tool(cmd, timeout=60)  # stops all of it: yt-dlp is a launcher and the real program
     except (OSError, subprocess.SubprocessError):
         return ""
     text = (out.stdout or out.stderr or "").strip()
@@ -259,10 +267,13 @@ class ToolManager:
                 get(progress, "downloading")
                 with self._lock:
                     self._errors.pop(tid, None)
-            except EngineError as e:
+            except Exception as e:  # never a setup screen left waiting: anything unforeseen shows as a failure
+                if not isinstance(e, EngineError):
+                    log.exception("setting up %s failed", tid)
+                message = e.message if isinstance(e, EngineError) else f"Couldn’t set up {tid} ({e}). Try again."
                 with self._lock:
-                    self._errors[tid] = e.message
-                failures.append(e.message)
+                    self._errors[tid] = message
+                failures.append(message)
             finally:
                 self._set(tid, None)
                 progress(self.status())
@@ -279,8 +290,7 @@ class ToolManager:
         self._set("yt-dlp", "updating", 0.3)
         progress(self.status())
         try:
-            out = subprocess.run([str(self.ytdlp), "-U"], capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", timeout=300, **hidden_window())
+            out = run_tool([str(self.ytdlp), "-U"], timeout=300)
             if out.returncode != 0:  # self-update can be refused (e.g. permissions): fetch it fresh
                 self._get_ytdlp(progress, "updating")
         except (OSError, subprocess.SubprocessError):
@@ -318,7 +328,7 @@ class ToolManager:
             tmp.unlink(missing_ok=True)
             raise EngineError("setup", "The yt-dlp download didn't match its published checksum, so it wasn't used.")
         make_executable(tmp)
-        os.replace(tmp, self.ytdlp)
+        replace(tmp, self.ytdlp)
 
     def _get_deno(self, progress, status: str) -> None:
         asset = deno_asset()
@@ -346,7 +356,7 @@ class ToolManager:
                 with z.open(member) as src, open(tmp, "wb") as dst:
                     shutil.copyfileobj(src, dst)
             make_executable(tmp)
-            os.replace(tmp, self.deno)
+            replace(tmp, self.deno)
         except zipfile.BadZipFile as e:
             raise EngineError("setup", "The Deno download was damaged. Try again.") from e
         finally:

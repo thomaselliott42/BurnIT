@@ -2017,3 +2017,165 @@ def test_the_window_is_never_left_showing_an_older_state(tmp_path):
     c.rename_disc("Newer")  # taken after it
     first.join()
     assert sent[-1]["disc"]["name"] == "Newer"
+
+
+def test_copies_asked_for_outlast_a_stop_for_download_problems(tmp_path):
+    c, _, _ = make(tmp_path, auto_start=True, verify=False)
+    c.add_link(YT + "aaa")
+    wait_for(c, all_ready)
+    release = hold(c._engines.downloader, "download")
+    c.add_link(YT + "flakybbb")  # its first download fails
+    wait_for(c, lambda s: len(s["disc"]["tracks"]) == 2 and s["disc"]["tracks"][1]["status"] in ("queued", "downloading"))
+    assert c.set_copies(3)["ok"]
+    assert c.start_burn()["step"] == "burning"  # Burn, while one is still downloading
+    release.set()
+    snap = wait_for(c, lambda s: s["phase"] == "download_problems" and s["run"] is None)
+    assert snap["copies"] == 3
+    assert c.start_burn(skip_failed=True)["step"] == "burning"  # "Burn without it"
+    wait_for(c, waiting_for_copy(2))
+    assert c.snapshot()["run"]["copies"] == 3
+    c.stop_copies()
+    assert wait_for(c, done)["done"]["wanted"] == 3
+
+
+def test_a_wiped_cd_rw_too_small_for_the_next_copy_says_so(tmp_path):
+    c, settings, _ = make(tmp_path, auto_start=False, verify=False)
+    for v in ["aaa", "bbb", "ccc", "ddd", "eee", "fff", "ggg", "hhh"]:
+        c.add_link(YT + v)
+    snap = wait_for(c, lambda s: len(s["disc"]["tracks"]) == 8 and all_ready(s))
+    assert snap["capacity"]["used"] > 21 * 60
+    real = c._engines.burner.drives
+    c._engines.burner.drives = lambda: [dataclasses.replace(d, rewritable=True) for d in real()]
+    c.set_copies(2)
+    assert c.start_burn()["step"] == "burning"
+    wait_for(c, waiting_for_copy(2))
+    settings.set("demo_mini_disc", True)  # copy 2 goes on a used 21-minute CD-RW: its size shows once it's wiped
+    assert c.erase_and_burn()["step"] == "burning"
+    snap = wait_for(c, lambda s: s["notice"] and "holds" in s["notice"]["text"])
+    assert snap["notice"]["tone"] == "error"
+    snap = wait_for(c, lambda s: s["phase"] == "no_disc" and s["run"] and s["run"]["waiting"])
+    assert snap["run"]["burned"] == 1  # it waits for a bigger disc rather than burning too much onto it
+    c.stop_copies()
+    assert wait_for(c, done)["done"]["copies"] == 1
+
+
+def test_burn_more_leaves_out_what_the_first_burn_left_out(tmp_path):
+    c, _, _ = make(tmp_path, auto_start=True, verify=False)
+    c.add_link(YT + "aaa")
+    c.add_link(YT + "private1")
+    wait_for(c, lambda s: len(s["disc"]["tracks"]) == 2 and s["disc"]["tracks"][1]["status"] == "error")
+    assert c.start_burn(skip_failed=True)["step"] == "burning"
+    first = wait_for(c, done)["done"]
+    assert Api(c).burn_more(1)["step"] == "no_disc"  # "Burn 1 more" on the Done screen, not "Some songs need you"
+    c._engines.burner.close_tray("D:")
+    assert c.continue_burn()["step"] == "burning"
+    snap = wait_for(c, lambda s: s["phase"] == "done" and s["done"] is not first)
+    assert len(snap["done"]["tracks"]) == 1
+
+
+def test_a_burn_ending_keeps_the_audio_a_disc_image_still_needs(tmp_path):
+    gate = threading.Event()
+
+    class SlowImage(Ffmpeg):
+        def to_cd_audio(self, src, dest, fmt, gain=0.0, duration=0.0, cancel=None, **kw):
+            if fmt == "raw" and dest.name == "track.raw":  # the disc image's conversion, not the burn's
+                gate.wait(20)
+            return super().to_cd_audio(src, dest, fmt, gain, duration, cancel=cancel, **kw)
+
+    c, _, _ = make(tmp_path, auto_start=False, verify=False, keep_audio=False)
+    c._ffmpeg = SlowImage()
+    c.add_link(YT + "aaa")
+    c.add_link(YT + "bbb")
+    wait_for(c, all_ready)
+    assert c.export_image(str(tmp_path / "mix.cue"))["ok"]  # saving a disc image...
+    assert c.start_burn()["step"] == "burning"  # ...and burning meanwhile
+    wait_for(c, done)
+    gate.set()
+    snap = wait_for(c, lambda s: s["notice"] and s["notice"]["text"].startswith(("Saved a disc image", "Couldn")), timeout=30)
+    assert snap["notice"]["text"] == "Saved a disc image of 2 tracks, as “mix.cue” and “mix.bin”."
+
+
+def test_the_publisher_sends_one_state_at_a_time_and_the_newest_last():
+    shown, active, most = [], [0], [0]
+    guard = threading.Lock()
+
+    def push(snapshot):
+        with guard:
+            active[0] += 1
+            most[0] = max(most[0], active[0])
+        if snapshot["n"] == 1:
+            time.sleep(0.3)  # the window busy (a file dialog open, say)
+        shown.append(snapshot["n"])
+        with guard:
+            active[0] -= 1
+
+    publisher = StatePublisher(push, min_interval=0.05)
+    publisher.publish({"n": 1})
+    time.sleep(0.1)
+    publisher.publish({"n": 2})
+    time.sleep(0.6)
+    assert most[0] == 1 and shown == [1, 2]
+
+
+@needs_ffmpeg
+def test_a_picture_that_wont_read_leaves_a_burned_discs_cover_alone(tmp_path):
+    c, _, lib = make(tmp_path, auto_start=False, verify=False)
+    api = Api(c)
+
+    class Window:
+        picked = None
+
+        def create_file_dialog(self, kind, allow_multiple, file_types):
+            return self.picked
+
+    window = Window()
+    api._attach(window)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    window.picked = (str(picture(tmp_path / "holiday.png")),)
+    assert api.choose_cover("disc")["ok"]
+    assert c.start_burn()["step"] == "burning"
+    burned = wait_for(c, done)["done"]["id"]
+    kept = c.cover_path(burned).read_bytes()
+    c.dismiss()
+    c.new_disc()
+    assert c.open_disc(burned)["ok"]
+    cover = c.snapshot()["disc"]["cover"]
+
+    (tmp_path / "notes.txt").write_text("not a picture")
+    window.picked = (str(tmp_path / "notes.txt"),)
+    assert not api.choose_cover("disc")["ok"]
+    snap = c.snapshot()
+    assert (snap["disc"]["id"], snap["disc"]["cover"]) == (burned, cover)  # nothing changed
+    assert c.cover_path(burned).read_bytes() == kept and not list((tmp_path / "covers").glob("*.part.jpg"))
+
+    # A picture that does read makes it a disc of its own, and the burned one keeps its cover
+    window.picked = (str(picture(tmp_path / "beach.png", color="blue")),)
+    assert api.choose_cover("disc")["ok"]
+    snap = c.snapshot()
+    assert snap["disc"]["id"] != burned and c.cover_path(snap["disc"]["id"]).read_bytes() != kept
+    assert c.cover_path(burned).read_bytes() == kept and lib.get(burned)["cover"]
+
+
+def test_a_new_disc_waits_for_the_copies_to_finish(tmp_path):
+    c, _, lib = make(tmp_path, auto_start=False, verify=False)
+    c.add_link(YT + "one")
+    wait_for(c, all_ready)
+    assert c.save_disc()["ok"]
+    kept = lib.summaries()[0]["id"]
+    c.set_copies(2)
+    assert c.start_burn()["step"] == "burning"
+    wait_for(c, waiting_for_copy(2))
+    for refused in (c.new_disc(), c.open_disc(kept), c.edit_disc()):
+        assert refused == {"ok": False, "message": "Wait for these copies to finish first."}
+    c.stop_copies()
+    wait_for(c, done)
+    c.dismiss()
+    assert c.new_disc()["ok"]
+
+
+def test_file_names_never_name_a_windows_device():
+    from burnit.controller import file_name
+
+    assert [file_name(t) for t in ("Aux", "con.", "aux.mp3", "COM1", "Auxiliary", "01 Aux", "a/b: c?")] == [
+        "Aux_", "con_", "aux_.mp3", "COM1_", "Auxiliary", "01 Aux", "a b c"]

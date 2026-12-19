@@ -134,7 +134,7 @@ class AppServer:
         return app
 
     def _check(self, token: str) -> None:
-        if not secrets.compare_digest(token, self.token):
+        if not secrets.compare_digest(token.encode("utf-8", "surrogateescape"), self.token.encode()):  # str needs ASCII
             bottle.abort(404, "not found")
 
     @staticmethod

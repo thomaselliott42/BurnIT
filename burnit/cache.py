@@ -39,14 +39,16 @@ class AudioCache:
         self.tidy()
 
     def tidy(self) -> None:
-        """Half-written files left by a crash or a forced quit. Only one BurnIT runs at a time
-        (see instance.py), so none of these is still being written."""
+        """Half-written files left by a crash or a forced quit, and the in-between ones (see
+        scratch_dir). Only one BurnIT runs at a time (see instance.py), so none of these is still
+        being written."""
         for p in [*self.folder.glob("*.part"), *self.pictures.glob("*.part.jpg")]:
             try:
                 p.unlink()
             except OSError:
                 pass
         shutil.rmtree(self.play, ignore_errors=True)
+        shutil.rmtree(self.work, ignore_errors=True)
 
     def path(self, key: str) -> Path:
         """Where a song's audio is. If it isn't there yet, where it would be as FLAC."""

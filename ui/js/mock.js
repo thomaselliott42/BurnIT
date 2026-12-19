@@ -1082,6 +1082,9 @@
         var keep = {};
         s.disc.tracks.forEach(function (t) { keep[t.key] = true; });
         Object.keys(audioKeys).forEach(function (k) { if (!keep[k]) { delete audioKeys[k]; } });
+        // As Python: the songs' pictures go too, but the library's discs keep theirs
+        library.forEach(function (e) { e.tracks.forEach(function (t) { keep[t.key] = true; }); });
+        Object.keys(artKeys).forEach(function (k) { if (!keep[k]) { delete artKeys[k]; } });
         notify('Cleared the downloaded audio. This disc’s tracks were kept.');
         return ok();
       }

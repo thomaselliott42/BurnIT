@@ -16,6 +16,7 @@ class StatePublisher:
         self._push = push
         self._min_interval = min_interval
         self._lock = threading.Lock()
+        self._sending = threading.Lock()  # one push at a time, so they reach the window in order
         self._pending: dict | None = None
         self._timer: threading.Timer | None = None
         self._last_sent = 0.0
@@ -31,9 +32,12 @@ class StatePublisher:
             self._timer.start()
 
     def _flush(self) -> None:
-        with self._lock:
-            snapshot, self._pending = self._pending, None
-            self._timer = None
-            self._last_sent = time.monotonic()
-        if snapshot is not None:
-            self._push(snapshot)
+        # A push can take a while (the window is busy). One that starts meanwhile waits for it,
+        # then sends the newest state: an older one never lands after a newer one.
+        with self._sending:
+            with self._lock:
+                snapshot, self._pending = self._pending, None
+                self._timer = None
+                self._last_sent = time.monotonic()
+            if snapshot is not None:
+                self._push(snapshot)

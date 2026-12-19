@@ -13,12 +13,14 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import zlib
 from pathlib import Path
 from typing import Callable
 
 from .engines import Cancelled, EngineError
+from .storage import replace
 
 CD_RATE = 44100
 SECTOR = 2352  # bytes in one CD audio sector: 1/75 of a second of 16-bit stereo
@@ -84,6 +86,25 @@ class Ffmpeg:
         errors: list[str] = []
         reader = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
         reader.start()
+        stopped: list[str] = []
+
+        def watch() -> None:  # ffmpeg can block without a word: a file still coming down from the
+            deadline = time.monotonic() + timeout  # cloud, a sleeping network drive, a scratched CD
+            while proc.poll() is None:
+                if cancel is not None and cancel.is_set():
+                    stopped.append("cancel")
+                elif time.monotonic() > deadline:
+                    stopped.append("timeout")
+                else:
+                    if cancel is not None:
+                        cancel.wait(0.25)
+                    else:
+                        time.sleep(0.25)
+                    continue
+                proc.kill()
+                return
+
+        threading.Thread(target=watch, daemon=True).start()
         try:
             for line in proc.stdout:
                 if cancel is not None and cancel.is_set():
@@ -95,7 +116,11 @@ class Ffmpeg:
                     except ValueError:
                         continue
                     progress(max(0.0, min(1.0, seconds / duration)))
-            proc.wait(timeout=timeout)
+            proc.wait()  # never long: the watch above ends it at the deadline
+            if stopped and proc.returncode != 0:
+                if stopped[0] == "cancel":
+                    raise Cancelled()
+                raise EngineError("engine", "ffmpeg stopped responding, so it was stopped. Try again.")
         except BaseException:
             if proc.poll() is None:
                 proc.kill()
@@ -138,18 +163,21 @@ class Ffmpeg:
             return empty
         return parse_probe(result.stderr)
 
-    def square_picture(self, src: Path, dest: Path, size: int, stream: int = 0, letterboxed: bool = False) -> None:
+    def square_picture(self, src: Path, dest: Path, size: int, stream: int = 0, letterboxed: bool = False,
+                       whole: bool = False) -> None:
         """A picture (or a song file's artwork: its stream-th picture) cut square from the middle,
         size pixels across, as a JPEG at dest. letterboxed: a 4:3 picture is a 16:9 one with black
-        bars above and below (as YouTube's smaller thumbnails are), and they're cut off first."""
+        bars above and below (as YouTube's smaller thumbnails are), and they're cut off first.
+        whole: refuse a damaged picture (a download cut short) instead of filling in what's missing."""
         trim = "crop=iw:'if(between(ih/iw,0.74,0.76),iw*9/16,ih)'," if letterboxed else ""
+        strict = ["-err_detect", "explode"] if whole else []
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.stem + ".part.jpg")
         try:
-            self.run(["-y", "-i", str(src), "-map", f"0:v:{int(stream)}", "-frames:v", "1",
+            self.run(["-y", *strict, "-i", str(src), "-map", f"0:v:{int(stream)}", "-frames:v", "1",
                       "-vf", f"{trim}crop='min(iw,ih)':'min(iw,ih)',scale={int(size)}:{int(size)}",
                       "-pix_fmt", "yuvj420p", "-update", "1", "-f", "image2", str(tmp)], timeout=60)
-            os.replace(tmp, dest)
+            replace(tmp, dest)
         except (EngineError, OSError, subprocess.SubprocessError) as e:
             try:
                 tmp.unlink()

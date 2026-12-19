@@ -1,4 +1,4 @@
-pywebview>=6.1
+pywebview>=6.1,<7  # drops.py reaches inside it
 bottle>=0.12
 imageio-ffmpeg>=0.5
 certifi

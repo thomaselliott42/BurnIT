@@ -215,14 +215,16 @@
     if (n && n.id !== ui.lastNotice) { ui.lastNotice = n.id; toast(n.text, n.tone); }
   }
 
-  /* Put text on the clipboard. The clipboard API where there is one; otherwise the old way, from a
-     hidden text box. Both need a click to be happening. */
-  function copyText(text) {
+  /* Put text on the clipboard, then say so (said), or that it couldn't (failed). The clipboard
+     API where there is one; otherwise, or if it says no, the old way, from a hidden text box.
+     Both need a click to be happening. */
+  function copyText(text, said, failed) {
+    function after(done) { toast(done ? said : failed, done ? '' : 'error'); }
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).catch(function () { if (!copyOld(text)) { toast('Couldn’t copy the details.', 'error'); } });
-      return true;
+      navigator.clipboard.writeText(text).then(function () { after(true); }, function () { after(copyOld(text)); });
+      return;
     }
-    return copyOld(text);
+    after(copyOld(text));
   }
   function copyOld(text) {
     var box = document.createElement('textarea');
@@ -244,7 +246,8 @@
     toastEl.hidden = false;
     if (tone === 'error') { B.sound.play('error'); }
     clearTimeout(ui.toastTimer);
-    ui.toastTimer = setTimeout(function () { toastEl.hidden = true; }, 4500);
+    // Long enough to read: a long message (the songs a folder skipped, say) stays longer
+    ui.toastTimer = setTimeout(function () { toastEl.hidden = true; }, Math.min(12000, Math.max(4500, 60 * text.length)));
   }
 
   /* ---------- sound that follows the state ---------- */
@@ -571,9 +574,7 @@
     burnImage: function () { return send('burn_image'); },
     copyLog: function () {
       function copy(text) {
-        var done = copyText(text);
-        toast(done ? 'Copied. Paste it into a message to whoever’s helping.' : 'Couldn’t copy the details. Try once more.',
-          done ? '' : 'error');
+        copyText(text, 'Copied. Paste it into a message to whoever’s helping.', 'Couldn’t copy the details. Try once more.');
       }
       if (ui.burnLog) { copy(ui.burnLog); return; }
       return send('burn_log', [], true).then(function (r) {  // not fetched yet: try anyway
@@ -608,14 +609,7 @@
     },
     openFolder: function () { return send('open_data_folder'); },
     clearCache: function () { B.listen.stop(); return send('clear_cache'); },
-    copyTracklist: function () {
-      var text = tracklistText();
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(function () { toast('Tracklist copied.'); }, function () { toast('Couldn’t reach the clipboard.', 'error'); });
-      } else {
-        toast('Couldn’t reach the clipboard.', 'error');
-      }
-    },
+    copyTracklist: function () { copyText(tracklistText(), 'Tracklist copied.', 'Couldn’t copy the tracklist. Try once more.'); },
     // The Done screen's cover, drawn here as a picture: Python saves it, or prints it on a case insert.
     saveCover: function () { return sendCover('save_cover', 'done'); },
     printInsert: function () { return sendCover('print_insert', 'done'); },
@@ -711,6 +705,8 @@
     if (RENAMES[input]) {
       if (e.key === 'Enter') { e.preventDefault(); finishRename(t, true); }
       if (e.key === 'Escape') { e.preventDefault(); finishRename(t, false); }
+    } else if (e.key === 'Escape') {  // a question on screen: the safe answer
+      if (ui.removingLib) { actions.removeLibraryNo(); } else if (ui.confirmCancel) { actions.cancelNo(); } else if (ui.changingSpeed) { actions.keepSpeed(); }
     }
   });
 

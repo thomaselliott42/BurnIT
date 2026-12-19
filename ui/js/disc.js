@@ -110,8 +110,9 @@
   function collage(colors, seed, pics) {
     pics = pics || [];
     var html = pics.length ? pics.map(function (url) {
-      return '<div class="q' + (pics.length === 1 ? ' whole' : '') + '" style="background:#161827 url(\'' + B.esc(url) +
-        '\') center / cover no-repeat"></div>';
+      // In double quotes, which the URLs never hold (encodeURIComponent encodes them): a ' would end url('...')
+      return '<div class="q' + (pics.length === 1 ? ' whole' : '') + '" style="background:#161827 url(&quot;' + B.esc(url) +
+        '&quot;) center / cover no-repeat"></div>';
     }).join('') : quarters(colors, seed).map(function (q) {
       return '<div class="q" style="background:' + q.ground + '">' +
         '<div class="s" style="' + shapeCss(q.shape) + ';background:' + q.color + '"></div></div>';

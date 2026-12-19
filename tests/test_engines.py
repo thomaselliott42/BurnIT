@@ -135,7 +135,9 @@ def test_downloading_reports_progress_and_caches_flac(tmp_path):
     assert dest.is_file() and FFMPEG.duration(dest) == pytest.approx(6.0, abs=0.1)
     assert seen[0] == 0 and 0.85 < max(seen) <= 1.0 and seen == sorted(seen)
     assert meta and "lufs" in meta
-    assert not (tmp_path / "work").exists() or not any((tmp_path / "work").iterdir())
+    work = tmp_path / "work"  # nothing left but yt-dlp's own temporary folder (see YtDlp._env), empty
+    assert not work.exists() or [p.name for p in work.iterdir()] in ([], ["tmp"])
+    assert not (work / "tmp").exists() or not any((work / "tmp").iterdir())
 
 
 def probe_text(path: Path) -> str:
@@ -927,3 +929,141 @@ def picture_size(ffmpeg, path):
     text = subprocess.run([ffmpeg.exe, "-hide_banner", "-i", str(path)], capture_output=True, text=True).stderr
     width, height = re.search(r"Video: .*?, (\d+)x(\d+)", text).groups()
     return int(width), int(height)
+
+
+def test_a_download_cut_short_is_never_taken_as_finished(tmp_path):
+    import socket
+
+    from burnit.engines import tools
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def serve():  # says 1000 bytes are coming, sends 300, then hangs up without a word
+        conn, _ = listener.accept()
+        conn.recv(4096)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n" + b"x" * 300)
+        conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    dest = tmp_path / "yt-dlp.new"
+    with pytest.raises(EngineError, match="cut short"):
+        tools.fetch(f"http://127.0.0.1:{listener.getsockname()[1]}/yt-dlp", dest, timeout=10)
+    listener.close()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_setup_that_fails_unexpectedly_says_so_and_carries_on(tmp_path):
+    from burnit.engines.tools import ToolManager
+
+    manager = ToolManager(tmp_path / "tools")
+    got = []
+
+    def ytdlp(progress, status):
+        raise PermissionError(13, "The file is in use")  # a virus scanner looking at the new program, say
+
+    def deno(progress, status):
+        got.append("deno")
+        manager.deno.write_bytes(b"deno")
+
+    manager._get_ytdlp, manager._get_deno = ytdlp, deno
+    with pytest.raises(EngineError, match="Couldn’t set up yt-dlp"):
+        manager.install(lambda items: None)
+    status = {item["id"]: item["status"] for item in manager.status()}
+    assert status["yt-dlp"] == "error" and got == ["deno"]  # the setup screen offers Try again, and Deno still came
+
+
+def test_a_settings_file_held_open_for_a_moment_isnt_taken_for_a_damaged_one(tmp_path, monkeypatch):
+    import builtins
+
+    from burnit import storage
+
+    path = tmp_path / "library.json"
+    storage.write_json(path, {"discs": [1, 2]})
+    tries = []
+
+    def busy(*args, **kwargs):  # held by a backup program for the first two tries
+        tries.append(1)
+        if len(tries) <= 2:
+            raise PermissionError(13, "in use")
+        return builtins.open(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "open", busy, raising=False)
+    monkeypatch.setattr(storage.time, "sleep", lambda s: None)
+    assert storage.read_json(path, {}) == {"discs": [1, 2]} and path.exists()
+    monkeypatch.undo()
+    path.write_text("{ not json")
+    assert storage.read_json(path, {"discs": []}) == {"discs": []}
+    assert not path.exists() and (tmp_path / "library.json.bad").exists()  # damaged: set aside
+
+
+@posix_only
+def test_a_folder_that_cant_be_locked_still_lets_burnit_start(tmp_path, monkeypatch):
+    import errno
+    import fcntl
+
+    from burnit.instance import InstanceLock
+
+    def unsupported(fd, how):  # a network drive with no locks
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", unsupported)
+    assert InstanceLock(tmp_path).acquire()
+
+
+def test_drops_reach_pywebview_or_just_stop(monkeypatch):
+    from burnit.drops import install
+
+    webview_dom = pytest.importorskip("webview.dom")
+    before = webview_dom._dnd_state.get("paths")
+    try:
+        drops = install()
+        webview_dom._dnd_state["paths"] += [("a.mp3", "/Users/x/a.mp3")]  # as pywebview adds what the system dropped
+        assert drops.take("/Users/x/a.mp3")
+    finally:
+        webview_dom._dnd_state["paths"] = before
+    monkeypatch.setitem(sys.modules, "webview.dom", None)  # a pywebview without it: BurnIT still starts
+    assert not install().take("/Users/x/a.mp3")
+
+
+def test_leftover_work_files_go_at_the_next_start(tmp_path):
+    from burnit.cache import AudioCache
+
+    cache = AudioCache(tmp_path)
+    left = cache.work / "dl-abc" / "song.webm.part"
+    left.parent.mkdir(parents=True)
+    left.write_bytes(b"half a download")
+    AudioCache(tmp_path)
+    assert not cache.work.exists()
+
+
+@posix_only
+@pytest.mark.skipif(not Ffmpeg().available, reason="ffmpeg isn't available")
+def test_ffmpeg_is_stopped_when_what_it_reads_never_comes(tmp_path):
+    import time
+
+    ffmpeg = Ffmpeg()
+    os.mkfifo(tmp_path / "stuck.wav")  # like a file still coming down from the cloud
+    start = time.monotonic()
+    with pytest.raises(EngineError, match="stopped responding"):
+        ffmpeg.run(["-y", "-i", str(tmp_path / "stuck.wav"), "-f", "null", "-"], timeout=1)
+    assert time.monotonic() - start < 5
+    cancel = threading.Event()
+    threading.Timer(0.5, cancel.set).start()
+    with pytest.raises(Cancelled):
+        ffmpeg.run(["-y", "-i", str(tmp_path / "stuck.wav"), "-f", "null", "-"], cancel=cancel, timeout=60)
+    assert time.monotonic() - start < 8
+
+
+@pytest.mark.skipif(not Ffmpeg().available, reason="ffmpeg isn't available")
+def test_a_thumbnail_cut_short_is_refused_rather_than_patched(tmp_path):
+    ffmpeg = Ffmpeg()
+    whole = tmp_path / "whole.jpg"
+    ffmpeg.run(["-y", "-f", "lavfi", "-i", "testsrc=s=1280x720", "-frames:v", "1", str(whole)])
+    cut = tmp_path / "cut.jpg"
+    cut.write_bytes(whole.read_bytes()[: whole.stat().st_size * 6 // 10])
+    with pytest.raises(EngineError):
+        ffmpeg.square_picture(cut, tmp_path / "art.jpg", 720, letterboxed=True, whole=True)
+    ffmpeg.square_picture(whole, tmp_path / "art.jpg", 720, letterboxed=True, whole=True)
+    assert picture_size(ffmpeg, tmp_path / "art.jpg") == (720, 720)

@@ -137,7 +137,7 @@
   function saveButtons(st) {
     if (st.image) { return ''; }  // burning a disc image: there's no music to save
     return '<button class="btn-ghost" data-action="exportFolder">Save as a CD-ready folder</button>' +
-      (st.disc.mode === 'mp3' ? '' : '<button class="btn-ghost" data-action="exportImage">Save as disc image</button>');
+      (st.disc.mode === 'mp3' ? '' : '<button class="btn-ghost" data-action="exportImage">Save as a disc image</button>');
   }
 
   /* Minutes on an audio CD: what the blank disc in the drive holds, or before one is in, the setting. */
@@ -214,7 +214,7 @@
         if (d.media === 'wrong') { return { text: 'The disc in ' + d.id + ' isn’t a CD' }; }
         return { text: 'No disc in drive ' + d.id };
       },
-      heroLabel: function (st) { return { text: st.disc.tracks.length ? 'Back to ' + st.disc.name : 'Start a new disc' }; },
+      heroLabel: function (st) { return { text: st.disc.tracks.length ? 'Back to “' + st.disc.name + '”' : 'Start a new disc' }; },
       editLabel: function (st, ui) { return { text: st.reading_disc || ui.editing ? 'Reading the disc…' : 'Edit a disc' }; },
       editBtn: function (st, ui) { return { disabled: !!(st.reading_disc || ui.editing), attrs: { 'aria-busy': String(!!(st.reading_disc || ui.editing)) } }; },
       shelfNote: function (st) {
@@ -224,7 +224,7 @@
     },
     regions: {
       heroNote: function (st) {
-        var note = 'Edit a disc reads the CD in your drive, so you can drop songs, add new ones and burn a fresh copy.';
+        var note = 'Edit a disc reads the CD in your drive, so you can remove songs, add new ones and burn a fresh copy.';
         if (!st.disc.tracks.length) { return note; }
         return esc(note) + ' <button class="link-btn" data-action="newDisc">Or start a new disc</button>';
       },
@@ -304,7 +304,7 @@
             '<div class="readout"><div><span class="big-num" data-bind="used"></span><span class="muted small" data-bind="cap"></span></div>' +
               '<span class="chip big" data-bind="left"></span></div>' +
             '<div data-region="overMsg"></div>' +
-            '<p class="muted small">A CD is written from the centre out, so each ring is one track. Outer rings look thinner because every lap out there holds more music. Faint rings aren’t downloaded yet.</p>' +
+            '<p class="muted small">A CD is written from the centre out, so each ring is one track. Outer rings look thinner because every lap out there holds more music. Faint rings aren’t ready yet.</p>' +
             '<p class="muted small tip" data-needle aria-live="off">' + I.disc + 'Click the disc to play the song there. Hold and drag it to scratch back and forth through what’s playing, or spin it fast to skip ahead.</p>' +
           '</section>' +
           '<section class="card grow" aria-labelledby="urls-h">' +
@@ -355,11 +355,11 @@
         var saved = st.library.some(function (e) { return e.id === st.disc.id && !e.burned_at; });
         var kept = st.disc.tracks.filter(function (t) { return t.status !== 'error'; });
         var cover = B.disc.collage(kept.slice(0, 4).map(function (t) { return t.color; }), st.disc.id, B.disc.pictures(st.disc));
-        return '<span class="later-cover" title="' + (st.disc.cover ? 'Your own cover' : 'The cover, from the songs’ pictures') + '">' + cover + '</span>' +
+        return '<span class="later-cover" title="' + (st.disc.cover ? 'Your own cover' : st.disc.art.length ? 'The cover, from the songs’ pictures' : 'The cover') + '">' + cover + '</span>' +
           '<span class="muted small">' + (saved ? 'It’s saved in your library for later.' : 'Not burning it yet?') + '</span>' +
           '<button class="btn-ghost btn-small" data-action="saveForLater">' + I.download + (saved ? 'Save changes' : 'Save for later') + '</button>' +
           '<button class="btn-ghost btn-small" data-action="chooseDiscCover">' + I.folder + (st.disc.cover ? 'Change the cover' : 'Use your own cover') + '</button>' +
-          (st.disc.cover ? '<button class="btn-ghost btn-small" data-action="removeDiscCover">Use the songs’ covers</button>' : '') +
+          (st.disc.cover ? '<button class="btn-ghost btn-small" data-action="removeDiscCover">Use the songs’ pictures</button>' : '') +
           '<button class="btn-ghost btn-small" data-action="saveDiscCover">' + I.image + 'Save the cover</button>' +
           '<button class="btn-ghost btn-small" data-action="printDiscInsert">' + I.printer + 'Print a case insert</button>';
       },
@@ -490,7 +490,7 @@
       },
       laserNote: function (st) {
         var step = burnInfo(st).b.step;
-        return { text: step === 'burn' ? 'The pink dot is the laser, working its way out from the centre.' : step === 'finalise' ? 'Writing the table of contents.' : step === 'erase' ? 'Wiping from the centre out.' : step === 'verify' ? 'Reading a little of every track back.' : 'Faint rings are still being got ready.' };
+        return { text: step === 'burn' ? 'The pink dot is the laser, working its way out from the centre.' : step === 'finalise' ? 'Writing the table of contents.' : step === 'erase' ? 'Wiping from the centre out.' : step === 'verify' ? 'Reading a little of every track back.' : 'Faint rings aren’t ready yet.' };
       },
       pct: function (st) { return { text: burnInfo(st).b.percent + '%' }; },
       eta: function (st) {
@@ -566,23 +566,48 @@
   };
 
   /* ------------------------------------------------------------------ Burn complete */
-  function actionRow(tone, icon, title, sub, action, label, more) {
+  /* A row of the Done screen's side card. title and sub are this file's own words (sub may hold a link button). */
+  function actionRow(tone, icon, title, sub, action, label) {
     return '<div class="action-row"><span class="tile ' + tone + '" aria-hidden="true">' + icon + '</span>' +
       '<span class="t2"><span class="row-title" style="font-size:15px">' + title + '</span><span class="muted small">' + sub + '</span></span>' +
-      (more || '') + '<button class="btn-ghost btn-small" data-action="' + action + '">' + label + '</button></div>';
+      '<button class="btn-ghost btn-small" data-action="' + action + '" aria-label="' + label + ': ' + title + '">' + label + '</button></div>';
   }
 
   /* What the Done screen's cover is made of, in words. */
   function coverWords(d) {
     var art = (d.art || []).length;
     return d.cover ? 'your own cover.' : art >= 4 ? 'this cover, made from four of its songs’ pictures.'
-      : art ? 'this cover, its first song’s picture.' : 'this cover, made from ' + (d.count >= 4 ? 'the first four tracks.' : 'its tracks.');
+      : art ? 'this cover, made from a song’s picture.' : 'this cover, made from ' + (d.count >= 4 ? 'the first four tracks.' : 'its tracks.');
+  }
+
+  function doneDisc(st) {
+    return st.done || { name: '', tracks: [], colors: [], total: 0, took: 0, count: 0, speed: '16', mode: 'audio' };
   }
 
   S.done = {
     title: 'Burn complete', nav: 'burn',
+    // Redrawn as the cover changes: your own picked or taken off, or the songs' pictures arriving
+    regions: {
+      doneCover: function (st) { var d = doneDisc(st); return B.disc.collage(d.colors, d.id, B.disc.pictures(d)); },
+      doneStats: function (st) {
+        var d = doneDisc(st), iso = d.mode === 'iso';
+        var copies = (d.wanted || 1) < 2 ? '' : (d.copies === d.wanted ? d.copies + ' copies' : d.copies + ' of ' + d.wanted + ' copies' + (d.skipped ? ' (' + d.skipped + ' skipped)' : '')) + ' of ';
+        return esc(iso ? capital(copies + 'the disc image, burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) + '.')
+          : copies + B.plural(d.count, 'track') + ', ' + fmt(d.total) + ', burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) +
+            '. It’s saved in your library with ' + coverWords(d));
+      },
+      extras: function (st) {
+        var d = doneDisc(st);
+        return actionRow('plain', I.folder, d.cover ? 'Your own cover' : 'Use your own cover',
+            d.cover ? 'Or <button class="link-btn" data-action="removeCover">use the songs’ pictures</button>' : 'A picture of yours instead',
+            'chooseCover', d.cover ? 'Change' : 'Choose') +
+          actionRow('pink', I.image, 'Save the cover', 'To print or share', 'saveCover', 'Save') +
+          actionRow('info', I.printer, 'Print a case insert', 'To cut out for a jewel case', 'printInsert', 'Print') +
+          actionRow('ok', I.copy, 'Copy the tracklist', 'For a message or a post', 'copyTracklist', 'Copy');
+      }
+    },
     shell: function (st) {
-      var d = st.done || { name: '', tracks: [], colors: [], total: 0, took: 0, count: 0, speed: '16', mode: 'audio' };
+      var d = doneDisc(st);
       var iso = d.mode === 'iso';  // a disc image, burned as it is: not music, and not in the library
       var rows = d.tracks.map(function (t, i) {
         return '<tr><td><span class="badge" style="background:' + B.color(t.color) + '">' + (i + 1) + '</span></td>' +
@@ -590,18 +615,14 @@
           '<td class="num">' + esc(iso && st.image ? megabytes(st.image.bytes) : fmt(t.duration)) + '</td></tr>';
       }).join('');
       var badges = 'Burnt' + (d.checked ? ' · verified' : '') + (st.settings.eject ? ' · ejected' : '');
-      var copies = (d.wanted || 1) < 2 ? '' : (d.copies === d.wanted ? d.copies + ' copies' : d.copies + ' of ' + d.wanted + ' copies' + (d.skipped ? ' (' + d.skipped + ' skipped)' : '')) + ' of ';
-      var stats = iso ? capital(copies + 'the disc image, burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) + '.')
-        : copies + B.plural(d.count, 'track') + ', ' + fmt(d.total) + ', burned at ' + speedLabel(d.speed) + ' in ' + B.fmtWords(d.took) +
-        '. It’s saved in your library with ' + coverWords(d);
       return '<div class="page">' +
         '<section class="card hero" style="gap:48px">' +
           '<div class="hero-art">' + stars() +
-            '<div class="pop" style="width:300px;height:300px"><div class="spinner" style="width:100%;height:100%" data-spin="done"' + (iso ? '' : ' data-grab') + '>' + B.disc.collage(d.colors, d.id, B.disc.pictures(d)) + '</div></div></div>' +
+            '<div class="pop" style="width:300px;height:300px"><div class="spinner" style="width:100%;height:100%" data-spin="done"' + (iso ? '' : ' data-grab') + '><div class="fill" data-region="doneCover"></div></div></div></div>' +
           '<div class="hero-text" style="gap:16px">' +
             '<p class="chip caps ok">' + I.check + badges + '</p>' +
             '<h1 class="h1-xl" style="font-size:48px">' + esc(d.name) + ' is ready</h1>' +
-            '<p class="lede">' + esc(stats) + '</p>' +
+            '<p class="lede" data-region="doneStats"></p>' +
             '<div class="btn-row"><button class="btn" data-action="burnMore" data-count="1">' + I.disc + 'Burn another copy</button>' +
               '<button class="btn-ghost" data-action="' + (iso ? 'leaveImage' : 'finish') + '">Back to library</button></div>' +
             '<p class="row-sub">Or burn <button class="link-btn" data-action="burnMore" data-count="2">2 more</button>, ' +
@@ -617,14 +638,7 @@
             '<tbody>' + rows + '</tbody>' +
             (iso ? '' : '<tfoot><tr><td><br></td><th scope="row">Total' + (d.mode === 'audio' ? ', with 2-second gaps' : '') + '</th><td class="num">' + fmt(d.total) + '</td></tr></tfoot>') + '</table>' +
           '</section>' +
-          (iso ? '' : '<section class="card side" aria-labelledby="extras-h"><h2 id="extras-h">Make it official</h2><div>' +
-            actionRow('plain', I.folder, d.cover ? 'Your own cover' : 'Use your own cover',
-              d.cover ? 'Pick another, or remove it' : 'A picture of yours instead', 'chooseCover',
-              d.cover ? 'Change' : 'Choose', d.cover ? '<button class="btn-ghost btn-small" data-action="removeCover">Remove</button>' : '') +
-            actionRow('pink', I.image, 'Save the cover', 'The cover as a picture, to print or share', 'saveCover', 'Save') +
-            actionRow('info', I.printer, 'Print a case insert', 'The cover and tracklist, to cut out for a jewel case', 'printInsert', 'Print') +
-            actionRow('ok', I.copy, 'Copy the tracklist', 'Paste it into a message or a post', 'copyTracklist', 'Copy') +
-          '</div></section>') +
+          (iso ? '' : '<section class="card side" aria-labelledby="extras-h"><h2 id="extras-h">Make it official</h2><div data-region="extras"></div></section>') +
         '</div></div>';
     }
   };
@@ -733,15 +747,15 @@
             '<div class="field"><span class="label">Library folder</span><div class="form-row">' +
               '<span class="path">' + esc(st.data_folder || 'Not set') + '</span>' +
               '<button class="btn-ghost btn-small" data-action="openFolder">Open folder</button></div></div>' +
-            '<div class="switch-list">' + switchRow('keep_audio', 'Keep downloaded audio', 'Burning again is instant and discs can be spun to hear them, but it uses disk space') + '</div>' +
+            '<div class="switch-list">' + switchRow('keep_audio', 'Keep downloaded audio', 'Burning again is instant, but it uses disk space') + '</div>' +
             '<div class="btn-row"><button class="btn-ghost btn-small btn-danger" data-action="clearCache">Clear downloaded audio</button></div>' +
           '</section>' +
           '<section class="card" aria-labelledby="set-look"><h2 id="set-look">Look and sound</h2>' +
             '<div class="switch-list">' +
               switchRow('sounds', 'Sound effects', 'Clicks, the tray, the laser and a chime at the end') +
               switchRow('burn_preview', 'Play each song while it burns', 'A few seconds of the track the laser is on') +
-              switchRow('disc_music', 'Music while a disc spins', 'The disc on the Burn and Done screens plays its songs while it turns by itself') +
-              switchRow('spin_sound', 'Disc spin sound', 'The scratchy sound a disc makes when you spin it where there’s no music. Music still plays.') +
+              switchRow('disc_music', 'Music while a disc spins', 'A disc plays its own songs as it turns by itself') +
+              switchRow('spin_sound', 'Disc spin sound', 'A scratchy sound when you spin a disc where there’s no music') +
               switchRow('animations', 'Spinning discs', 'Also stops if your system is set to reduce motion') +
             '</div>' +
             '<div class="field"><span class="label" id="lbl-accent">Accent colour</span><div class="swatches" role="group" aria-labelledby="lbl-accent">' +

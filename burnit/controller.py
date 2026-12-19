@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 from urllib.parse import urlparse
 
-from . import APP_NAME, __version__, capacity, cdtext, image, insert
+from . import APP_NAME, __version__, capacity, cdtext, image, insert, storage
 from .audio import Ffmpeg, gain_for
 from .awake import NoKeepAwake
 from .burnlog import BurnLog, describe_drive
@@ -104,9 +104,14 @@ def fmt_length(seconds: float) -> str:
 
 
 def file_name(text: str, limit: int = 60) -> str:
-    """Safe on every file system: no slashes, colons, quotes or trailing dots."""
+    """Safe on every file system: no slashes, colons, quotes or trailing dots, and never one of
+    the names Windows keeps for devices (a disc called “Aux” would be a path to one)."""
     text = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", text or "")
-    return " ".join(text.split())[:limit].strip(" .") or "Track"
+    name = " ".join(text.split())[:limit].strip(" .") or "Track"
+    return DEVICE_NAMES.sub(r"\1_\2", name)  # “Aux_”, “aux_.mp3”
+
+
+DEVICE_NAMES = re.compile(r"(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\s*(?:\..*)?)$")
 
 
 # Music files BurnIT takes from this computer. Videos count too: their soundtrack is used.
@@ -674,6 +679,8 @@ class Controller:
         with self._lock:
             if self._phase == BURNING:
                 return refuse("Wait for this burn to finish first.")
+            if self._run is not None:  # copies waiting for their next disc: stop them first (see dismiss)
+                return refuse("Wait for these copies to finish first.")
             self._disc = Disc(mode=self._settings.get("default_mode"))
             self._phase, self._done, self._failure = IDLE, None, None
         self._changed()
@@ -690,6 +697,8 @@ class Controller:
         with self._lock:
             if self._phase == BURNING:
                 return refuse("Wait for this burn to finish first.")
+            if self._run is not None:
+                return refuse("Wait for these copies to finish first.")
             disc = Disc(name=str(entry.get("name") or "Untitled mix"), mode=entry.get("mode", "audio"),
                         id=str(entry.get("id") or disc_id), cover=str(entry.get("cover") or ""))
             if disc.cover and not self._has_cover(disc.id):
@@ -796,6 +805,8 @@ class Controller:
         with self._lock:
             if self._phase == BURNING:
                 return refuse("Wait for this burn to finish first.")
+            if self._run is not None:
+                return refuse("Wait for these copies to finish first.")
             if self._reading:
                 return refuse("Already reading the disc.")
             self._reading = True
@@ -999,7 +1010,7 @@ class Controller:
         if self._image is not None:
             self._changed()
             return ok(step=result)
-        return self.start_burn()
+        return self.start_burn(self._skip_failed)  # a song left out of the disc burned is left out again
 
     def burn_image(self, chosen: str) -> dict:
         """Burn a disc image (an .iso, picked in Python's own dialog) onto a CD as it is: a data
@@ -1126,7 +1137,7 @@ class Controller:
         except (EngineError, OSError) as e:
             self._notify(f"Couldn’t save the folder: {getattr(e, 'message', e)}", "error")
             return
-        self._notify(f"Saved {len(tracks)} tracks to {target}")
+        self._notify(f"Saved {len(tracks)} track{'' if len(tracks) == 1 else 's'} to the folder “{target.name}”.")
 
     def image_name(self) -> dict:
         """Before the save dialog opens: whether this disc can be saved as a disc image, and the
@@ -1213,7 +1224,7 @@ class Controller:
             self._notify(f"Couldn’t save the disc image: {getattr(e, 'message', e)}", "error")
             return
         count = f"{len(tracks)} track{'' if len(tracks) == 1 else 's'}"
-        self._notify(f"Saved a disc image of {count}: {cue.name} and {bin_path.name} in {cue.parent}")
+        self._notify(f"Saved a disc image of {count}, as “{cue.name}” and “{bin_path.name}”.")
 
     # ------------------------------------------------------------------ the cover and a case insert
 
@@ -1320,17 +1331,29 @@ class Controller:
             disc_id, why = self._cover_of(which)
         if not disc_id:
             return refuse(why)
-        if which == "disc":
-            disc_id = self._own_id(disc_id)
-        dest = self._cover_file(disc_id)
-        if dest is None:
+        if self._cover_file(disc_id) is None:
             return refuse("BurnIT doesn’t know which disc that cover is for.")
         if not is_file(chosen):
             return refuse(missing_file(chosen))
+        made = self._covers / f"{uuid.uuid4().hex[:10]}.part.jpg"  # first, so a picture that won't read changes nothing
         try:
-            self._ffmpeg.square_picture(Path(chosen), dest, COVER_SIZE)
-        except EngineError:
-            return refuse(f"BurnIT couldn’t read “{Path(chosen).name}” as a picture. Try a JPEG or PNG.")
+            try:
+                self._ffmpeg.square_picture(Path(chosen), made, COVER_SIZE)
+            except EngineError:
+                return refuse(f"BurnIT couldn’t read “{Path(chosen).name}” as a picture. Try a JPEG or PNG.")
+            if which == "disc":
+                disc_id = self._own_id(disc_id)
+                if not disc_id:
+                    return refuse("The disc changed meanwhile. Try once more.")
+            try:
+                storage.replace(made, self._cover_file(disc_id))  # Windows: the window may be showing the old one
+            except OSError as e:
+                return refuse(f"Couldn’t keep that picture: {e.strerror or e}.")
+        finally:
+            try:
+                made.unlink()
+            except OSError:
+                pass
         self._show_cover(disc_id, uuid.uuid4().hex[:8])
         self._notify("Your picture is the disc’s cover now.")
         return ok()
@@ -1343,6 +1366,8 @@ class Controller:
             return refuse(why)
         if which == "disc":
             disc_id = self._own_id(disc_id)
+            if not disc_id:
+                return refuse("The disc changed meanwhile. Try once more.")
         self._show_cover(disc_id, "")
         self._delete_cover(disc_id)
         self._notify("The cover is made from the songs’ pictures again.")
@@ -1351,13 +1376,17 @@ class Controller:
     def _own_id(self, disc_id: str) -> str:
         """A disc opened from a burned one shares its id, and so its cover, until it's saved or
         burned as a disc of its own (see _keep_as). Its cover changing makes it one now, so the
-        burned disc keeps its cover. Returns the disc's id."""
+        burned disc keeps its cover. Returns the disc's id, or "" if it's another disc meanwhile."""
         own = self._keep_as(disc_id)
-        if own != disc_id:
-            with self._lock:
-                if self._disc.id != disc_id:
-                    return disc_id  # another disc meanwhile: leave it
-                self._disc.id = own
+        if own == disc_id:
+            return own
+        with self._lock:
+            cover = self._disc.cover if self._disc.id == disc_id else ""
+        cover = self._carry_cover(disc_id, own, cover)  # it keeps showing its cover till then
+        with self._lock:
+            if self._disc.id != disc_id:
+                return ""
+            self._disc.id, self._disc.cover = own, cover
         return own
 
     def _show_cover(self, disc_id: str, cover: str) -> None:
@@ -1386,16 +1415,16 @@ class Controller:
         return self._cover_file(disc_id) if self._has_cover(disc_id) else None
 
     def _carry_cover(self, from_id: str, to_id: str, cover: str) -> str:
-        """A disc kept under another id (see _keep_as) takes a copy of its cover. Returns its cover."""
-        if not cover or from_id == to_id:
-            return cover
+        """A disc kept under another id (see _keep_as) takes a copy of its cover. Returns its
+        cover, or "" if it has none (or its picture has gone)."""
         source, dest = self._cover_file(from_id), self._cover_file(to_id)
-        try:
-            if source is None or dest is None:
-                return ""
-            shutil.copyfile(source, dest)
-        except OSError:
+        if not cover or source is None or dest is None or not source.is_file():
             return ""
+        if from_id != to_id:
+            try:
+                shutil.copyfile(source, dest)
+            except OSError:
+                return ""
         return cover
 
     def _delete_cover(self, disc_id: str) -> None:
@@ -1463,7 +1492,7 @@ class Controller:
             else:
                 subprocess.Popen(["xdg-open", str(folder)])
         except OSError:
-            return refuse(f"Couldn’t open {folder}")
+            return refuse("Couldn’t open the library folder.")
         return ok()
 
     def clear_cache(self) -> dict:
@@ -2178,7 +2207,9 @@ class Controller:
                 shutil.rmtree(work, ignore_errors=True)
             with self._lock:
                 if self._run is run:  # still this one's: no outcome ended it (and no new run began)
-                    self._end_run()
+                    # Stopped before any copy was burned (a download failed, or it didn't fit): the
+                    # copies asked for stay, for "Burn without it" or "Try again".
+                    self._run = None
                     if self._phase == NO_DISC and run.get("waiting"):  # stopped while asking for a disc
                         self._phase = IDLE
             self._changed()
@@ -2338,7 +2369,8 @@ class Controller:
     def _wipe(self, drive_id: str, burn_log: BurnLog, cancel: threading.Event) -> tuple:
         """Quick-erase the CD-RW in the drive. Returns ("wiped",) with it blank and in the drive,
         ("reinsert",) when it came out (a Mac's drutil pushes it out: the window asks for it back,
-        and _wait_for_disc waits), ("cancelled", False) or ("failed", EngineError, False)."""
+        and _wait_for_disc waits) or turned out too small for the music (it's ejected, and the
+        window asks for another), ("cancelled", False) or ("failed", EngineError, False)."""
         burn_log.step("Wiping the CD-RW")
         try:
             self._engines.burner.erase(drive_id, lambda f: self._set_burn(percent=int(100 * f)), cancel,
@@ -2350,10 +2382,17 @@ class Controller:
         self._refresh_drives()
         with self._lock:
             drive = next((d for d in self._drives if d.id == drive_id), None)
+            small = ""
             if drive is not None and drive.media == "blank":
-                return ("wiped",)
-            self._set_notice("The disc is wiped. Put it back in to burn.")
+                small = self._too_small(drive)  # a used disc's size is only known once it's wiped
+                if not small:
+                    return ("wiped",)
+                self._set_notice(small, "error")
+            else:
+                self._set_notice("The disc is wiped. Put it back in to burn.")
             self._ask_for_next_disc()
+        if small:
+            self._eject(drive_id)  # too small: out it comes, for a bigger one
         return ("reinsert",)
 
     def _end_run(self) -> None:
@@ -2644,6 +2683,8 @@ class Controller:
             # or of a file that's gone (a USB stick taken out, say), can't.
             gone = [t for t in written if t.source == "disc" or (t.source == "file" and not is_file(t.path))]
             kept = {t.key for t in gone}
+            with self._lock:
+                kept.update(*self._exporting)  # a folder or disc image being saved still needs these
             for t in written:
                 if t.key not in kept:
                     self._cache.remove(t.key)
@@ -2763,11 +2804,13 @@ class Controller:
                 self._engines.tools.install(progress)
             else:
                 changed = self._engines.tools.update(progress)
-        except EngineError as e:
+        except Exception as e:  # anything unforeseen too: the setup screen is never left waiting
+            if not isinstance(e, EngineError):
+                log.exception("the tools couldn't be set up")
             with self._lock:
                 self._tools = self._engines.tools.status()
             if not quiet:
-                self._notify(e.message, "error")
+                self._notify(e.message if isinstance(e, EngineError) else f"Setup stopped: {e}. Try again.", "error")
             else:
                 self._changed()
             return

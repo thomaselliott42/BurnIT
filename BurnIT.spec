@@ -104,7 +104,7 @@ if sys.platform == "darwin":
             "CFBundleDisplayName": APP_NAME,
             "CFBundleShortVersionString": __version__,
             "NSHighResolutionCapable": True,
-            "LSMinimumSystemVersion": "11.0",
+            "LSMinimumSystemVersion": "12.0",  # imageio-ffmpeg's ffmpeg needs Monterey
             "NSHumanReadableCopyright": "Made with BurnIT",
         },
     )
