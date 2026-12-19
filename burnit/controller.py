@@ -2297,13 +2297,13 @@ class Controller:
                 self._finish_cancel(ruined)
                 return
             self._note("== Stopped: no copies were burned")
+            self._refresh_drives()
             with self._lock:
                 if self._phase in (BURNING, NO_DISC, BURN_FAILED):
                     self._phase = IDLE
                 self._burn, self._failure, self._burning_spans, self._image = None, None, [], None
                 self._set_notice("Stopped. No copies were burned.")
                 self._end_run()
-            self._refresh_drives()
             self._changed()
             return
         speed = results[-1][0]
@@ -2429,6 +2429,7 @@ class Controller:
                 for t in written:
                     if t.key not in kept and t.status == READY:
                         t.status = SAVED
+        self._refresh_drives()  # the disc just burned isn't blank any more, by the time it says so
         with self._lock:
             if not saved:
                 self._set_notice("The disc is fine, but BurnIT couldn’t save it to your library. "
@@ -2450,7 +2451,6 @@ class Controller:
             else:
                 self._phase = DONE
             self._burn, self._burning_spans = None, []
-        self._refresh_drives()
         self._changed()
 
     def _note(self, text: str) -> None:
@@ -2461,10 +2461,10 @@ class Controller:
 
     def _finish_cancel(self, ruined: bool) -> None:
         self._note(f"== Cancelled{' (the disc can’t be used now)' if ruined else ' (the disc wasn’t touched)'}")
+        self._refresh_drives()
         with self._lock:
             self._phase, self._burn, self._image = IDLE, None, None
             self._burning_spans = []
-        self._refresh_drives()
         if ruined:
             self._notify("Burn stopped. That CD-R can’t be used now, so grab a fresh one.")
         else:
@@ -2478,6 +2478,7 @@ class Controller:
         with self._lock:
             several = slot is not None and len((self._burn or {}).get("burners") or []) > 1
         self._note(f"== Failed{when}{' in ' + slot['drive'] if several else ''}: {error.message}")
+        self._refresh_drives()  # the ruined disc isn't blank any more, by the time the window says so
         with self._lock:
             b = slot or self._burn or {}
             if slot:
@@ -2504,7 +2505,6 @@ class Controller:
             }
             self._phase, self._burn = BURN_FAILED, None
             self._burning_spans = []
-        self._refresh_drives()
         self._changed()
 
     def _slow_down(self, on: tuple[str, str], b: dict, which: str) -> None:

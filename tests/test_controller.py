@@ -6,6 +6,7 @@ import html
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -273,7 +274,7 @@ def test_every_burn_leaves_a_log_of_what_the_drive_said(tmp_path):
     wait_for(c, lambda s: s["phase"] == "burn_failed")
     logs = list((tmp_path / "logs").glob("burn-*.log"))
     assert len(logs) == 1
-    text = logs[0].read_text()
+    text = logs[0].read_text(encoding="utf-8")
     assert c.burn_log() == {"ok": True, "text": text}
     for expected in ("DVD-RW drive (pretend)", "holding a blank disc", "an audio CD", "Settings: speed 16",
                      "2 tracks:", *titles, "== Converting the audio", "== Burning at speed 16",
@@ -489,7 +490,7 @@ def test_each_drive_remembers_the_speed_that_works_for_it(tmp_path):
     assert settings.get("burn_speed") == "max"  # still where drives with no record start
 
     # Remembered between runs, in the data folder.
-    saved = json.loads((tmp_path / "drive-speeds.json").read_text())
+    saved = json.loads((tmp_path / "drive-speeds.json").read_text(encoding="utf-8"))
     record = saved["drives"]["DVD-RW drive (pretend)"]
     assert record["good"] == "16" and record["bad"] == ["max", "24"]
     assert record["makers"]["Pretend Media"]["speed"] == "16"
@@ -1485,7 +1486,7 @@ def test_a_disc_image_is_burned_as_it_is(tmp_path):
     assert d["tracks"][0]["artist"] == "Disc image · 176 MB"
     assert d["unchecked"] == "BurnIT can only check music CDs."
     assert lib.summaries() == []  # not music: it isn't kept in the library
-    assert "Disc image: " + str(iso) in c.burn_log()["text"]
+    assert "Disc image: " + str(iso).replace(str(Path.home()), "~") in c.burn_log()["text"]  # home is "~" in logs
     assert [t["key"] for t in snap["disc"]["tracks"]] == ["keep"]  # the disc being made is left alone
 
     assert c.burn_more(1) == {"ok": True, "step": "no_disc"}  # the same image again, on a new disc
