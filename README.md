@@ -197,6 +197,7 @@ ui/ (HTML, CSS, JS)  ──commands──▶  burnit/api.py ─▶ burnit/contro
 | `burnit/procs.py` | Starting helper programs, and stopping them along with everything they started |
 | `burnit/awake.py` | Keeping the computer awake while a disc burns |
 | `burnit/instance.py` | Only one BurnIT at a time for each data folder |
+| `burnit/paths.py` | Where BurnIT keeps its files |
 | `burnit/engines/ytdlp.py` | Real downloads through yt-dlp, and its errors in plain English |
 | `burnit/engines/alternatives.py` | How "Find another copy" picks a replacement |
 | `burnit/engines/tools.py` | Fetching and updating yt-dlp and Deno, checked against published checksums |
@@ -213,6 +214,11 @@ as FLAC, which is lossless. Their loudness is measured on the way in, so "Even o
 single clean gain change at burn time, with no squashing. Turning off "Keep
 downloaded audio" deletes downloads after a burn. Songs copied off a CD are always kept, because
 they can't be downloaded again.
+
+On Windows the library, settings and covers are in `AppData\Roaming\BurnIT`, and the downloaded
+audio and download tools in `AppData\Local\BurnIT`, so a work PC never copies gigabytes of songs
+to a server at sign-in. On macOS everything is in `~/Library/Application Support/BurnIT`, and on
+Linux in `~/.local/share/BurnIT`.
 
 ### Safety choices
 
